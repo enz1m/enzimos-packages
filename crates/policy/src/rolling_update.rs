@@ -29,7 +29,7 @@ const ARCHIVE_REPOS: [&str; 2] = ["enzimos-os", "enzimos"];
 pub enum Source {
     /// Independently admitted offline cohort.
     Tuf,
-    /// Authorized desktop adoption from a TUF-enrolled installation.
+    /// Authorized desktop adoption from an original installation.
     Migration,
     /// Full upgrade using the installed Pacman configuration.
     Rolling,

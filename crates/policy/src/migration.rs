@@ -279,7 +279,7 @@ pub(crate) struct Config {
     old_mirrors: Vec<u8>,
     repositories: Vec<u8>,
     mirrors: Vec<u8>,
-    enrollment: Vec<u8>,
+    enrollment: Option<Vec<u8>>,
 }
 
 impl Config {
@@ -306,14 +306,19 @@ impl Config {
             old_mirrors: read(MIRRORLIST)?,
             repositories: read(REPOS)?,
             mirrors,
-            enrollment: read(LEGACY_SOURCE)?,
+            enrollment: files::read_optional(
+                &root.join(LEGACY_SOURCE.trim_start_matches('/')),
+                LIMIT,
+                Some(0),
+                true,
+            )?,
         })
     }
 
     pub(crate) fn binding(&self) -> Value {
         value!({"pacman":json::sha256(&self.original),"previous_mirrors":json::sha256(&self.old_mirrors),
             "mirrors":json::sha256(&self.mirrors),"repositories":json::sha256(&self.repositories),
-            "tuf_enrollment":json::sha256(&self.enrollment)})
+            "tuf_enrollment":self.enrollment.as_deref().map(json::sha256)})
     }
 
     pub(crate) fn resolve(&self, dir: &Path) -> Result<Vec<u8>> {
@@ -371,11 +376,15 @@ impl Config {
     }
 
     pub(crate) fn install(&self, root: &Path) -> Result<()> {
-        for (name, bytes) in [
-            (CONFIG, &self.original),
-            (MIRRORLIST, &self.old_mirrors),
-            (LEGACY_SOURCE, &self.enrollment),
-        ] {
+        let saved_configs = [
+            (CONFIG, Some(self.original.as_slice())),
+            (MIRRORLIST, Some(self.old_mirrors.as_slice())),
+            (LEGACY_SOURCE, self.enrollment.as_deref()),
+        ];
+        for (name, bytes) in saved_configs
+            .into_iter()
+            .filter_map(|(name, bytes)| bytes.map(|bytes| (name, bytes)))
+        {
             let mut saved = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
