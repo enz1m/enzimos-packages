@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Refresh and resolve the full rolling transaction against a disposable package database.
-use crate::{generation_stage, operation};
+use crate::{generation_stage, migration, operation};
 use enzimos_platform::{Error, Result, alpm_sections, files, json, process, require};
 use serde_json::{Value, json as value};
 use std::{
@@ -12,8 +12,13 @@ use std::{
 };
 
 const CONFIG: &str = "/etc/enzimos/updates.json";
+pub(crate) const DESKTOP: &str = "enzimos-desktop-runtime";
 const PACMAN: &str = "/usr/bin/pacman";
 pub(crate) const TRANSACTION: &str = "/usr/lib/enzimos-native/enzimos-rolling-transaction";
+pub(crate) const MIGRATION_TRANSACTION: &str =
+    "/usr/lib/enzimos-migration/enzimos-rolling-transaction";
+/// The alternate coordinator installed without replacing the running TUF coordinator.
+pub const MIGRATION_BACKEND: &str = "/usr/lib/enzimos-migration/enzimos-system-backend";
 const DB: &str = "/var/lib/pacman";
 const STATUS: &str = "rolling-status.json";
 const MAX: usize = 2 * 1024 * 1024;
@@ -24,8 +29,21 @@ const ARCHIVE_REPOS: [&str; 2] = ["enzimos-os", "enzimos"];
 pub enum Source {
     /// Independently admitted offline cohort.
     Tuf,
+    /// Authorized desktop adoption from a TUF-enrolled installation.
+    Migration,
     /// Full upgrade using the installed Pacman configuration.
     Rolling,
+}
+
+impl Source {
+    /// The discriminator used in review and status documents.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Tuf => "tuf-cohort",
+            Self::Migration => "migration",
+            Self::Rolling => "rolling",
+        }
+    }
 }
 
 fn decode_source(document: &Value) -> Result<Source> {
@@ -56,9 +74,14 @@ fn decode_source(document: &Value) -> Result<Source> {
 /// Fails on an invalid selection or an unsafe configuration path.
 pub fn source() -> Result<Source> {
     let bytes = files::read_optional(Path::new(CONFIG), 128 * 1024, Some(0), false)?;
-    bytes.map_or(Ok(Source::Tuf), |bytes| {
+    let configured = bytes.map_or(Ok(Source::Tuf), |bytes| {
         decode_source(&json::decode(&bytes, 128 * 1024)?)
-    })
+    })?;
+    if configured == Source::Tuf && migration::enabled()? {
+        Ok(Source::Migration)
+    } else {
+        Ok(configured)
+    }
 }
 
 fn text(bytes: &[u8]) -> Result<&str> {
@@ -283,6 +306,7 @@ pub(crate) struct Check {
     pub(crate) db: PathBuf,
     pub(crate) configuration: PathBuf,
     gpg: PathBuf,
+    pub(crate) migration: Option<migration::Config>,
     pub(crate) review: Value,
 }
 
@@ -316,6 +340,14 @@ impl Check {
         command(&command_args)
     }
 
+    pub(crate) fn transaction_path(&self) -> &'static str {
+        if self.migration.is_some() {
+            MIGRATION_TRANSACTION
+        } else {
+            TRANSACTION
+        }
+    }
+
     pub(crate) fn transaction(
         &self,
         mode: &str,
@@ -329,18 +361,27 @@ impl Check {
                     .ok_or_else(|| Error("rolling path encoding".into()))?,
             );
         }
-        process::run(TRANSACTION, &args, &[], Duration::from_secs(1800), MAX)
+        if self.migration.is_some() {
+            args.push("migration");
+        }
+        process::run(
+            self.transaction_path(),
+            &args,
+            &[],
+            Duration::from_secs(1800),
+            MAX,
+        )
     }
 
     pub(crate) fn observe() -> Result<Self> {
+        let source = source()?;
         require(
-            source()? == Source::Rolling,
-            "rolling source is not configured",
+            source != Source::Tuf,
+            "Pacman update source is not configured",
         )?;
         let local = database()?;
         let epoch = files::identity(&local.metadata()?);
         let installed = inventory()?;
-        let (configuration, repos) = config()?;
         // Pacman's configured DownloadUser needs traverse access to sync download directories.
         // The workspace remains writable only by root and GnuPG's directory is private.
         let workspace = tempfile::Builder::new()
@@ -348,6 +389,19 @@ impl Check {
             .tempdir_in("/run")?;
         let path = workspace.path();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        let migration = if source == Source::Migration {
+            Some(migration::Config::observe(Path::new("/"))?)
+        } else {
+            None
+        };
+        let (configuration, repos) = if let Some(migration) = &migration {
+            let configuration = migration.resolve(path)?;
+            let repos = repositories(text(&configuration)?)?;
+            migration.validate_repositories(&repos)?;
+            (configuration, repos)
+        } else {
+            config()?
+        };
         let db = path.join("db");
         let gpg = path.join("gnupg");
         let config_path = path.join("pacman.conf");
@@ -364,7 +418,8 @@ impl Check {
             db,
             configuration: config_path,
             gpg,
-            review: value!({"schema":1,"source":"rolling","inventory_sha256":json::sha256(installed.as_bytes()),
+            migration,
+            review: value!({"schema":1,"source":source.name(),"inventory_sha256":json::sha256(installed.as_bytes()),
                 "config_sha256":json::sha256(&configuration),"keyring_sha256":keyring_sha256}),
         };
         success(this.run(&["-Sy"])?)?;
@@ -410,6 +465,16 @@ impl Check {
                 });
                 this.review["packages"] = plan["packages"].clone();
                 this.review["removals"] = plan["removals"].clone();
+                if let Some(migration) = &this.migration {
+                    let desktop = packages
+                        .iter()
+                        .find(|row| row["name"] == DESKTOP)
+                        .ok_or_else(|| {
+                            Error("migration requires installation of the desktop runtime".into())
+                        })?;
+                    this.review["adoption"] = migration::live_plan(desktop)?;
+                    this.review["migration_config"] = migration.binding();
+                }
             }
             Some(3) => {
                 let diagnostic = this.run(&["-Su", "--print"])?;
@@ -422,18 +487,23 @@ impl Check {
                     this.review["status"] = value!("postponed");
                     this.review["conflicts"] = value!(conflicts);
                 } else {
-                    return Err(Error(process::refusal(TRANSACTION, &output)));
+                    return Err(Error(process::refusal(this.transaction_path(), &output)));
                 }
             }
-            _ => return Err(Error(process::refusal(TRANSACTION, &output))),
+            _ => return Err(Error(process::refusal(this.transaction_path(), &output))),
         }
+        let config_current = if let Some(migration) = &this.migration {
+            migration::Config::observe(Path::new("/"))?.binding() == migration.binding()
+        } else {
+            config()?.0 == configuration
+        };
         require(
             files::identity(&database()?.metadata()?) == epoch
                 && inventory()? == installed
-                && config()?.0 == configuration
+                && config_current
                 && this.review["keyring_sha256"]
                     == keyring(Path::new("/etc/pacman.d/gnupg"), None)?
-                && source()? == Source::Rolling,
+                && self::source()? == source,
             "installed package inventory or configuration changed during rolling check",
         )?;
         Ok(this)
@@ -570,6 +640,14 @@ pub(crate) fn write_status(review: &Value) -> Result<Value> {
     Ok(review)
 }
 
+/// Activate the original installation's reviewed migration Settings executable.
+///
+/// # Errors
+/// Fails if the installed desktop does not match the package's original inventory.
+pub fn activate_migration() -> Result<Value> {
+    migration::activate()
+}
+
 /// Refresh the installed rolling source and publish an inventory-bound result.
 ///
 /// # Errors
@@ -580,11 +658,14 @@ pub fn check() -> Result<Value> {
 }
 
 pub(crate) fn check_locked() -> Result<Value> {
+    let source = source()?;
     match Check::observe() {
         Ok(check) => write_status(&check.review),
         Err(error) => {
-            write_status(&value!({"schema":1,"source":"rolling","status":"failed",
-                "message":enzimos_platform::diagnostic::bounded(&error.0)}))?;
+            write_status(
+                &value!({"schema":1,"source":source.name(),"status":"failed",
+                "message":enzimos_platform::diagnostic::bounded(&error.0)}),
+            )?;
             Err(error)
         }
     }
@@ -596,7 +677,8 @@ pub(crate) fn check_locked() -> Result<Value> {
 /// Fails if the status is unreadable or unsafe.
 pub fn status() -> Result<Value> {
     let path = Path::new(operation::CONTROL).join("updates").join(STATUS);
-    let missing = value!({"schema":1,"source":"rolling","status":"not-checked"});
+    let source = source()?;
+    let missing = value!({"schema":1,"source":source.name(),"status":"not-checked"});
     if !path.parent().is_some_and(Path::is_dir) {
         return Ok(missing);
     }
@@ -604,10 +686,10 @@ pub fn status() -> Result<Value> {
         return Ok(missing);
     };
     let review = json::decode(&bytes, MAX)?;
-    require(
-        review["source"] == "rolling" && review["schema"] == 1,
-        "rolling status schema differs",
-    )?;
+    require(review["schema"] == 1, "rolling status schema differs")?;
+    if review["source"] != source.name() {
+        return Ok(missing);
+    }
     if matches!(review["status"].as_str(), Some("up-to-date" | "available"))
         && !(review["packages"].is_array() && review["removals"].is_array())
     {

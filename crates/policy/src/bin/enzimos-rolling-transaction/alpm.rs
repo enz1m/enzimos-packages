@@ -54,6 +54,12 @@ unsafe extern "C" {
     ) -> *mut Db;
     pub(super) fn alpm_db_add_server(db: *mut Db, url: *const c_char) -> c_int;
     pub(super) fn alpm_db_add_cache_server(db: *mut Db, url: *const c_char) -> c_int;
+    pub(super) fn alpm_get_localdb(handle: *mut Handle) -> *mut Db;
+    pub(super) fn alpm_remove_pkg(handle: *mut Handle, package: *mut Pkg) -> c_int;
+    pub(super) fn alpm_db_get_pkg(db: *mut Db, name: *const c_char) -> *mut Pkg;
+    pub(super) fn alpm_add_pkg(handle: *mut Handle, package: *mut Pkg) -> c_int;
+    pub(super) fn alpm_option_add_overwrite_file(handle: *mut Handle, glob: *const c_char)
+    -> c_int;
     pub(super) fn alpm_db_get_name(db: *const Db) -> *const c_char;
     pub(super) fn alpm_option_add_architecture(handle: *mut Handle, value: *const c_char) -> c_int;
     pub(super) fn alpm_option_add_cachedir(handle: *mut Handle, value: *const c_char) -> c_int;

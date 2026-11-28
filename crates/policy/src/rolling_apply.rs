@@ -3,8 +3,8 @@
 use crate::{
     boot_options,
     boot_volume::Volume,
-    catalog, fallback, generation_publish_runtime, generation_stage, operation,
-    rolling_update::{self, Check, Source, TRANSACTION},
+    catalog, fallback, generation_publish_runtime, generation_stage, migration, operation,
+    rolling_update::{self, Check, DESKTOP, MIGRATION_TRANSACTION, Source, TRANSACTION},
     root_rebind_boot,
     storage_runtime::{Guard, TopMount},
     subvolume,
@@ -42,7 +42,7 @@ fn receipt(guard: &Guard) -> Result<Option<Value>> {
     json::fields(&body, "schema source generation boot_id status")?;
     require(
         body["schema"] == 1
-            && body["source"] == "rolling"
+            && matches!(body["source"].as_str(), Some("migration" | "rolling"))
             && matches!(
                 body["status"].as_str(),
                 Some("prepared-not-rebooted" | "prepared-manual-boot")
@@ -73,7 +73,7 @@ pub fn status() -> Result<Value> {
 /// Fails if the recorded trial cannot be observed or confirmed.
 pub fn confirm_trial(lock: &files::Lock) -> Result<Value> {
     let no_trial = value!({"status":"no-running-rolling-trial"});
-    if rolling_update::source()? != Source::Rolling {
+    if rolling_update::source()? == Source::Tuf {
         return Ok(no_trial);
     }
     let guard = Guard::observe()?;
@@ -107,10 +107,8 @@ pub fn confirm_trial(lock: &files::Lock) -> Result<Value> {
 /// # Errors
 /// Fails if a fresh check is needed or the managed root is unavailable.
 pub fn review(_lock: &files::Lock) -> Result<Value> {
-    require(
-        rolling_update::source()? == Source::Rolling,
-        "job-plan-changed",
-    )?;
+    let source = rolling_update::source()?;
+    require(source != Source::Tuf, "job-plan-changed")?;
     let guard = Guard::observe()?;
     let mut review = status()?;
     require(
@@ -124,8 +122,8 @@ pub fn review(_lock: &files::Lock) -> Result<Value> {
     let boot_id = operation::boot_id()?;
     guard.recheck()?;
     Ok(
-        value!({"schema":1,"source":"rolling","boot_id":boot_id,"storage":guard.configuration,
-        "rolling_review":review}),
+        value!({"schema":1,"source":source.name(),"boot_id":boot_id,"storage":guard.configuration,
+        "rolling_review":review_binding(&review)?}),
     )
 }
 
@@ -137,6 +135,30 @@ pub fn review_digest(review: &Value) -> Result<String> {
     let mut review = review.clone();
     json::object_mut(&mut review)?.remove("checked_at");
     Ok(json::sha256(&json::canonical(&review)?))
+}
+
+fn review_binding(review: &Value) -> Result<Value> {
+    if review["source"] == Source::Migration.name() {
+        Ok(value!({"status":review["status"],"sha256":review_digest(review)?}))
+    } else {
+        Ok(review.clone())
+    }
+}
+
+/// Return the digest displayed to the operator for a prepared package job.
+///
+/// # Errors
+/// Rejects a migration binding with an invalid schema or digest.
+pub fn plan_review_digest(observation: &Value) -> Result<String> {
+    let review = &observation["rolling_review"];
+    if observation["source"] == Source::Migration.name() {
+        json::fields(review, "status sha256")?;
+        let digest = text(review, "sha256")?;
+        crate::identity::sha(digest)?;
+        Ok(digest.to_owned())
+    } else {
+        review_digest(review)
+    }
 }
 
 fn open_cache() -> Result<tempfile::TempDir> {
@@ -161,7 +183,7 @@ fn download(check: &Check, cache: &Path) -> Result<Value> {
         return Err(Error("job-plan-changed".into()));
     }
     if !output.status.success() {
-        return Err(Error(process::refusal(TRANSACTION, &output)));
+        return Err(Error(process::refusal(check.transaction_path(), &output)));
     }
     let mut archives = std::collections::BTreeMap::new();
     for member in fs::read_dir(cache)? {
@@ -345,11 +367,17 @@ fn run_worker(
         &args,
         &[],
         Duration::from_secs(1800),
-        MAX,
+        if command == ["/usr/bin/pacman", "-Ql"] {
+            32 * 1024 * 1024
+        } else {
+            MAX
+        },
         &[],
         checkpoint,
     )?;
-    if command[0] == TRANSACTION && matches!(output.status.code(), Some(3 | 4)) {
+    if matches!(command[0], TRANSACTION | MIGRATION_TRANSACTION)
+        && matches!(output.status.code(), Some(3 | 4))
+    {
         return Err(Error("job-plan-changed".into()));
     }
     if !output.status.success()
@@ -525,6 +553,9 @@ fn prepare_generation(
     // This hook manages the separate TUF authority mount. Rolling Pacman still
     // runs the vendor's archlinux-keyring hooks against the staging keyring.
     std::os::unix::fs::symlink("/dev/null", inputs.join("90-enzimos-authority.hook"))?;
+    // The Arch hook reads ESP paths absent from the staged root. stage_boot
+    // builds both initramfs images from the reviewed, staged kernel modules.
+    std::os::unix::fs::symlink("/dev/null", inputs.join("90-mkinitcpio-install.hook"))?;
 
     let mut target = MountedRoot::mount(guard, name, &observed_birth)?;
     let staged = (|| {
@@ -540,24 +571,62 @@ fn prepare_generation(
             lock.recheck()?;
             guard.recheck()
         };
+        let mut command = vec![
+            check.transaction_path(),
+            "commit",
+            "/run/rolling-inputs/pacman.conf",
+            "/var/lib/pacman",
+            GPG,
+            "/run/rolling-cache",
+            "/run/rolling-inputs/review.json",
+        ];
+        let adoption = &check.review["adoption"];
+        let owners = |checkpoint: &mut dyn FnMut() -> Result<()>| {
+            run_worker(
+                &target.path,
+                cache,
+                &inputs,
+                &["/usr/bin/pacman", "-Ql"],
+                checkpoint,
+            )
+        };
+        let preserved = if let Some(config) = &check.migration {
+            let desktop = json::array(&check.review["packages"])?
+                .iter()
+                .find(|row| row["name"] == DESKTOP)
+                .ok_or_else(|| Error("missing reviewed desktop archive".into()))?;
+            require(
+                migration::Config::observe(&target.path)?.binding() == config.binding()
+                    && migration::plan(&target.path, &owners(&mut checkpoint)?, desktop)?
+                        == *adoption,
+                "job-plan-changed",
+            )?;
+            command.push("migration");
+            migration::preserved_paths(adoption)?
+        } else {
+            Vec::new()
+        };
+        let preserved_dir = work.path().join("preserved");
+        fs::create_dir(&preserved_dir)?;
+        for (index, name) in preserved.iter().enumerate() {
+            let original = target.path.join(name);
+            fs::copy(&original, preserved_dir.join(index.to_string()))?;
+            fs::remove_file(original)?;
+        }
         progress("transferring")?;
-        run_worker(
-            &target.path,
-            cache,
-            &inputs,
-            &[
-                TRANSACTION,
-                "commit",
-                "/run/rolling-inputs/pacman.conf",
-                "/var/lib/pacman",
-                GPG,
-                "/run/rolling-cache",
-                "/run/rolling-inputs/review.json",
-            ],
-            &mut checkpoint,
-        )?;
+        run_worker(&target.path, cache, &inputs, &command, &mut checkpoint)?;
         let installed = generation_stage::inventory(&root)?;
         verify_installed(&previous, &installed, &check.review)?;
+        if let Some(config) = &check.migration {
+            for (index, name) in preserved.iter().enumerate() {
+                fs::copy(
+                    preserved_dir.join(index.to_string()),
+                    target.path.join(name),
+                )?;
+            }
+            migration::finish(&target.path, &owners(&mut checkpoint)?, adoption)?;
+            config.install(&target.path)?;
+        }
         let kernels = observe_kernels(&target.path, cache, &inputs, &mut checkpoint)?;
         require(
             kernels == *expected_kernels,
@@ -684,8 +753,11 @@ fn stage_failed(id: &str, error: Error) -> Result<Value> {
 
 fn failed_before_publication(id: &str, error: &Error) -> Result<Value> {
     let message = enzimos_platform::diagnostic::bounded(&error.0);
-    rolling_update::write_status(&value!({"schema":1,"source":"rolling","status":"failed",
-        "message":message}))?;
+    let source = rolling_update::source()?;
+    rolling_update::write_status(
+        &value!({"schema":1,"source":source.name(),"status":"failed",
+        "message":message}),
+    )?;
     Ok(
         value!({"generation":id,"status":"failed-no-change","message":message,"reboot_requested":false}),
     )
@@ -715,14 +787,14 @@ pub fn apply(
         Ok(check) => check,
         Err(error) => {
             rolling_update::write_status(
-                &value!({"schema":1,"source":"rolling","status":"failed",
+                &value!({"schema":1,"source":expected["source"],"status":"failed",
                 "message":enzimos_platform::diagnostic::bounded(&error.0)}),
             )?;
             return Err(error);
         }
     };
     rolling_update::write_status(&check.review)?;
-    if expected["rolling_review"] != check.review {
+    if expected["rolling_review"] != review_binding(&check.review)? {
         return Ok(unchanged(id, "review-changed"));
     }
     if check.review["status"] == "postponed" {
@@ -782,7 +854,7 @@ pub fn apply(
         "installed package inventory changed before rolling publication",
     )?;
     let publication = staged.publish(id, guard, lock, authorize)?;
-    let receipt = value!({"schema":1,"source":"rolling","generation":id,"boot_id":expected["boot_id"],
+    let receipt = value!({"schema":1,"source":expected["source"],"generation":id,"boot_id":expected["boot_id"],
         "status":publication["status"]});
     files::atomic_relative_retained(
         guard.control(),
@@ -811,6 +883,24 @@ mod tests {
         assert_eq!(review_digest(&review).unwrap(), digest);
         review["removals"][0]["version"] = value!("1-2");
         assert_ne!(review_digest(&review).unwrap(), digest);
+    }
+
+    #[test]
+    fn migration_records_bind_all_paths_without_embedding_them() {
+        let mut review = value!({"source":"migration","status":"available","adoption":{
+            "overwrite": (0..610).map(|i| format!("usr/share/enzimos/legacy/{i}")).collect::<Vec<_>>(),
+            "preserve":{"etc/pam.d/enzui-lock":"reviewed"},
+        }});
+        let binding = review_binding(&review).unwrap();
+        assert!(json::canonical(&review).unwrap().len() > 8192);
+        assert!(json::canonical(&binding).unwrap().len() < 256);
+        let observation = value!({"source":"migration","rolling_review":binding});
+        assert_eq!(
+            plan_review_digest(&observation).unwrap(),
+            review_digest(&review).unwrap()
+        );
+        review["adoption"]["preserve"]["etc/pam.d/enzui-lock"] = value!("changed");
+        assert_ne!(binding, review_binding(&review).unwrap());
     }
 
     #[test]

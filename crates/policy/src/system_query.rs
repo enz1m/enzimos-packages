@@ -376,17 +376,26 @@ pub fn system() -> Result<Value> {
     use crate::rolling_update::Source;
     let status = match crate::rolling_update::source() {
         Ok(Source::Tuf) => None,
-        Ok(Source::Rolling) => Some(crate::rolling_apply::status()),
+        Ok(Source::Rolling | Source::Migration) => Some(crate::rolling_apply::status()),
         Err(error) => Some(Err(error)),
     };
     if let Some(status) = status {
         result["updates"] = match status {
             Ok(status) => {
-                let mut update = value!({"source":"rolling","status":status["status"],
+                let mut update = value!({"source":status["source"],"status":status["status"],
                     "count":status["packages"].as_array().map_or(0, Vec::len),
                     "removal_count":status["removals"].as_array().map_or(0, Vec::len),
                     "message":status["message"]});
                 if status["status"] == "available" {
+                    if status["source"] == "migration" {
+                        update["iso"] = status["adoption"]["iso"].clone();
+                        update["overwrite_count"] =
+                            value!(json::array(&status["adoption"]["overwrite"])?.len());
+                        update["retire_count"] =
+                            value!(json::object(&status["adoption"]["retire"])?.len());
+                        update["preserve_count"] =
+                            value!(json::object(&status["adoption"]["preserve"])?.len());
+                    }
                     update["rolling_review_sha256"] =
                         value!(crate::rolling_apply::review_digest(&status)?);
                 }

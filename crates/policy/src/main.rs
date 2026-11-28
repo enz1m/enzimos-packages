@@ -80,7 +80,10 @@ fn run(args: &[String]) -> Result<Value> {
         ("delivery", "cancel") => &["id", "grant-sha256"],
         ("delivery", "status") => &["id"],
         ("fallback", "create") => &["id"],
-        ("update", "plan" | "apply" | "rolling-check" | "rolling-status") => &[],
+        (
+            "update",
+            "plan" | "apply" | "rolling-check" | "rolling-status" | "activate-migration",
+        ) => &[],
         ("backup", "capture-stage-review" | "init" | "retain") => &[],
         ("backup-setup", "reset-uncertain") => &[],
         ("backup", "restore-system" | "restore-complete") => &["snapshot", "target-uuid"],
@@ -288,6 +291,9 @@ fn run(args: &[String]) -> Result<Value> {
             "status" => enzimos_policy::delivery_cancel::status(&options["id"]),
             _ => unreachable!(),
         };
+    }
+    if (scope, action) == ("update", "activate-migration") {
+        return enzimos_policy::rolling_update::activate_migration();
     }
     if (scope, action) == ("update", "rolling-check") {
         return enzimos_policy::rolling_update::check();
@@ -671,7 +677,8 @@ fn run(args: &[String]) -> Result<Value> {
                         &mut progress,
                     )
                 }
-                enzimos_policy::rolling_update::Source::Rolling => {
+                enzimos_policy::rolling_update::Source::Rolling
+                | enzimos_policy::rolling_update::Source::Migration => {
                     enzimos_policy::rolling_apply::apply(
                         &lock,
                         &enzimos_policy::rolling_apply::review(&lock)?,
@@ -683,7 +690,8 @@ fn run(args: &[String]) -> Result<Value> {
             }
         }
         ("update", "plan") => match enzimos_policy::rolling_update::source()? {
-            enzimos_policy::rolling_update::Source::Rolling => {
+            enzimos_policy::rolling_update::Source::Rolling
+            | enzimos_policy::rolling_update::Source::Migration => {
                 enzimos_policy::rolling_apply::review(&lock)
             }
             enzimos_policy::rolling_update::Source::Tuf => {

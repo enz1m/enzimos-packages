@@ -137,6 +137,7 @@ mod media_plan;
 pub mod media_receipt;
 pub mod media_rescue;
 pub mod memory;
+mod migration;
 pub mod module_inventory;
 pub mod module_view;
 mod module_view_record;

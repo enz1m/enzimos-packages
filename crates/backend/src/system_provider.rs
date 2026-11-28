@@ -142,7 +142,19 @@ impl Native {
     pub fn open() -> Result<Self> {
         enzimos_policy::namespaces::initial()?;
         enzimos_policy::operation::root_only()?;
-        let path = Path::new(EXECUTABLE);
+        let actual = std::fs::read_link("/proc/self/exe")?;
+        let path = Path::new(
+            if actual == Path::new(enzimos_policy::rolling_update::MIGRATION_BACKEND) {
+                require(
+                    enzimos_policy::rolling_update::source()?
+                        == enzimos_policy::rolling_update::Source::Migration,
+                    "migration backend requires an activated bridge",
+                )?;
+                enzimos_policy::rolling_update::MIGRATION_BACKEND
+            } else {
+                EXECUTABLE
+            },
+        );
         let directory = files::directory(
             path.parent()
                 .ok_or_else(|| Error("missing parent".into()))?,
@@ -243,7 +255,7 @@ impl Native {
             "update-apply" => {
                 let lock = enzimos_policy::operation::lock()?;
                 if enzimos_policy::rolling_update::source()?
-                    == enzimos_policy::rolling_update::Source::Rolling
+                    != enzimos_policy::rolling_update::Source::Tuf
                 {
                     return enzimos_policy::rolling_apply::review(&lock);
                 }
@@ -807,7 +819,8 @@ impl Provider for Native {
                 commit()
             };
             let result = match enzimos_policy::rolling_update::source()? {
-                enzimos_policy::rolling_update::Source::Rolling => {
+                enzimos_policy::rolling_update::Source::Rolling
+                | enzimos_policy::rolling_update::Source::Migration => {
                     enzimos_policy::rolling_apply::apply(
                         &lock,
                         expected,

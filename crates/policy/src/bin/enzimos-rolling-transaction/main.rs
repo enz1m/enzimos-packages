@@ -20,7 +20,7 @@ use std::{
 
 const MAX: usize = 2 * 1024 * 1024;
 
-struct Session(NonNull<Handle>);
+struct Session(NonNull<Handle>, Option<NonNull<Db>>);
 
 impl Drop for Session {
     fn drop(&mut self) {
@@ -85,7 +85,10 @@ impl Session {
         // SAFETY: Initialize copies the paths; callbacks are static and use no context.
         unsafe {
             let handle = alpm_initialize(c"/".as_ptr(), c_string(db)?.as_ptr(), &mut err);
-            let s = Self(NonNull::new(handle).ok_or_else(|| Error(alpm_error(err)))?);
+            let mut s = Self(
+                NonNull::new(handle).ok_or_else(|| Error(alpm_error(err)))?,
+                None,
+            );
             s.check(alpm_option_set_logcb(handle, log, ptr::null_mut()))?;
             s.check(alpm_option_set_questioncb(handle, answer, ptr::null_mut()))?;
             s.check(alpm_option_set_gpgdir(handle, c_string(gpg)?.as_ptr()))?;
@@ -113,7 +116,46 @@ impl Session {
         }
     }
 
-    fn configure(&self, configuration: &str, commit: bool) -> Result<()> {
+    fn adopt_desktop(&self) -> Result<()> {
+        // SAFETY: The registered repository and package belong to this live handle.
+        unsafe {
+            let db = self
+                .1
+                .ok_or_else(|| Error("migration repository was not registered".into()))?;
+            let package = alpm_db_get_pkg(db.as_ptr(), c"enzimos-desktop-runtime".as_ptr());
+            require(
+                !package.is_null(),
+                "managed desktop missing from migration repository",
+            )?;
+            self.check(alpm_add_pkg(self.0.as_ptr(), package))?;
+            let local = alpm_get_localdb(self.0.as_ptr());
+            require(!local.is_null(), "migration local database is unavailable")?;
+            let bridge = alpm_db_get_pkg(local, c"enzimos-migration-bridge".as_ptr());
+            require(!bridge.is_null(), "installed migration bridge is missing")?;
+            self.check(alpm_remove_pkg(self.0.as_ptr(), bridge))
+        }
+    }
+
+    fn overwrite(&self, review: &Value) -> Result<()> {
+        for path in json::array(&review["adoption"]["overwrite"])? {
+            let path = json::string(path)?;
+            require(
+                (path.starts_with("etc/") || path.starts_with("usr/"))
+                    && path.split('/').all(|p| !matches!(p, "" | "." | ".."))
+                    && path
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_./+@ -".contains(&b)),
+                "migration overwrite must be a literal path",
+            )?;
+            // SAFETY: The live handle copies the exact path.
+            self.check(unsafe {
+                alpm_option_add_overwrite_file(self.0.as_ptr(), c_string(path)?.as_ptr())
+            })?;
+        }
+        Ok(())
+    }
+
+    fn configure(&mut self, configuration: &str, commit: bool) -> Result<()> {
         let handle = self.0.as_ptr();
         let mut global = Repo::default();
         let mut repos = Vec::<Repo<'_>>::new();
@@ -215,6 +257,9 @@ impl Session {
                 if db.is_null() {
                     return self.check(-1);
                 }
+                if repo.name == "enzimos-os" {
+                    self.1 = NonNull::new(db);
+                }
                 for (url, cache) in repo.servers {
                     let url = c_string(url)?;
                     self.check(if cache {
@@ -274,7 +319,11 @@ fn same_transaction(plan: &Value, review: &Value) -> bool {
 
 fn run() -> Result<ExitCode> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    let [mode, conf, db, gpg, cache, expected] = args.as_slice() else {
+    let (args, migration) = match args.as_slice() {
+        [common @ .., flag] if flag == "migration" && common.len() == 6 => (common, true),
+        common => (common, false),
+    };
+    let [mode, conf, db, gpg, cache, expected] = args else {
         return Err(Error(
             "Expected mode, configuration, DB, keyring, cache and review paths".into(),
         ));
@@ -293,6 +342,9 @@ fn run() -> Result<ExitCode> {
     unsafe {
         session.check(alpm_trans_init(handle, flags))?;
         session.check(alpm_sync_sysupgrade(handle, 0))?;
+        if migration {
+            session.adopt_desktop()?;
+        }
         let mut diagnostics = ptr::null_mut();
         if let Err(error) = session.check(alpm_trans_prepare(handle, &mut diagnostics)) {
             eprintln!("Cannot prepare rolling transaction: {}", error.0);
@@ -320,6 +372,13 @@ fn run() -> Result<ExitCode> {
             if !same_transaction(&plan, &review) {
                 eprintln!("Rolling transaction differs from the reviewed additions or removals");
                 return Ok(ExitCode::from(4));
+            }
+            require(
+                review["source"] == if migration { "migration" } else { "rolling" },
+                "review source and transaction mode differ",
+            )?;
+            if migration && mode == "commit" {
+                session.overwrite(&review)?;
             }
             session.check(alpm_trans_commit(handle, &mut diagnostics))?;
         }

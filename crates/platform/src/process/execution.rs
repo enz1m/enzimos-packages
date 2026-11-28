@@ -60,6 +60,7 @@ pub(super) fn run_observed_context(
             || program == "/usr/lib/enzimos-native/enzimos-media-auth"
             || program == "/usr/lib/enzimos-native/enzimos-update-worker"
             || program == "/usr/lib/enzimos-native/enzimos-rolling-transaction"
+            || program == "/usr/lib/enzimos-migration/enzimos-rolling-transaction"
             || program == "/usr/lib/enzimos-backend/enzimos-secret-validator",
         "fixed executable path required",
     )?;
