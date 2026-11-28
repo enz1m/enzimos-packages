@@ -121,10 +121,25 @@ pub fn review(_lock: &files::Lock) -> Result<Value> {
     json::object_mut(&mut review)?.remove("checked_at");
     let boot_id = operation::boot_id()?;
     guard.recheck()?;
+    let rolling_review = if review["source"] == Source::Migration.name() {
+        review_binding(&review)?
+    } else {
+        review
+    };
     Ok(
         value!({"schema":1,"source":source.name(),"boot_id":boot_id,"storage":guard.configuration,
-        "rolling_review":review_binding(&review)?}),
+        "rolling_review":rolling_review}),
     )
+}
+
+/// Construct a rolling review that fits in a durable Settings job record.
+///
+/// # Errors
+/// Fails if the current review is unavailable or its binding is invalid.
+pub fn review_for_job(lock: &files::Lock) -> Result<Value> {
+    let mut plan = review(lock)?;
+    plan["rolling_review"] = plan_review_binding(&plan)?;
+    Ok(plan)
 }
 
 /// Identify a rolling check independently of when the refresh ran.
@@ -138,27 +153,25 @@ pub fn review_digest(review: &Value) -> Result<String> {
 }
 
 fn review_binding(review: &Value) -> Result<Value> {
-    if review["source"] == Source::Migration.name() {
-        Ok(value!({"status":review["status"],"sha256":review_digest(review)?}))
-    } else {
-        Ok(review.clone())
+    Ok(value!({"status":review["status"],"sha256":review_digest(review)?}))
+}
+
+fn plan_review_binding(observation: &Value) -> Result<Value> {
+    let review = &observation["rolling_review"];
+    if observation["source"] != Source::Migration.name() && review.get("sha256").is_none() {
+        return review_binding(review);
     }
+    json::fields(review, "status sha256")?;
+    crate::identity::sha(text(review, "sha256")?)?;
+    Ok(review.clone())
 }
 
 /// Return the digest displayed to the operator for a prepared package job.
 ///
 /// # Errors
-/// Rejects a migration binding with an invalid schema or digest.
+/// Rejects compact bindings with an invalid schema or digest.
 pub fn plan_review_digest(observation: &Value) -> Result<String> {
-    let review = &observation["rolling_review"];
-    if observation["source"] == Source::Migration.name() {
-        json::fields(review, "status sha256")?;
-        let digest = text(review, "sha256")?;
-        crate::identity::sha(digest)?;
-        Ok(digest.to_owned())
-    } else {
-        review_digest(review)
-    }
+    Ok(text(&plan_review_binding(observation)?, "sha256")?.to_owned())
 }
 
 fn open_cache() -> Result<tempfile::TempDir> {
@@ -789,7 +802,9 @@ pub fn apply(
     crate::identity::safe_id(id)?;
     authorize()?;
     lock.recheck()?;
-    if review(lock)? != *expected {
+    let mut expected = expected.clone();
+    expected["rolling_review"] = plan_review_binding(&expected)?;
+    if review_for_job(lock)? != expected {
         return Ok(unchanged(id, "review-changed"));
     }
     progress("capturing")?;
@@ -912,6 +927,38 @@ mod tests {
             review_digest(&review).unwrap()
         );
         review["adoption"]["preserve"]["etc/pam.d/enzui-lock"] = value!("changed");
+        assert_ne!(binding, review_binding(&review).unwrap());
+    }
+
+    #[test]
+    fn rolling_records_bind_large_package_lists_and_keep_legacy_digests() {
+        let packages: Vec<_> = (0..96)
+            .map(|index| {
+                value!({"name":format!("package-{index}"),"version":"2-1",
+                    "sha256":format!("{index:064x}")})
+            })
+            .collect();
+        let mut review = value!({"source":"rolling","status":"available","packages":packages});
+        let binding = review_binding(&review).unwrap();
+        assert!(json::canonical(&review).unwrap().len() > 8192);
+        assert!(json::canonical(&binding).unwrap().len() < 256);
+
+        let expected = review_digest(&review).unwrap();
+        let planned = value!({"source":"rolling","rolling_review":binding});
+        assert_eq!(plan_review_digest(&planned).unwrap(), expected);
+
+        let legacy_review = value!({"source":"rolling","status":"available","packages":[]});
+        let legacy = value!({"source":"rolling","rolling_review":legacy_review});
+        assert_eq!(
+            plan_review_digest(&legacy).unwrap(),
+            review_digest(&legacy_review).unwrap()
+        );
+        assert_eq!(
+            plan_review_binding(&legacy).unwrap(),
+            review_binding(&legacy_review).unwrap()
+        );
+
+        review["packages"][0]["sha256"] = value!("1".repeat(64));
         assert_ne!(binding, review_binding(&review).unwrap());
     }
 

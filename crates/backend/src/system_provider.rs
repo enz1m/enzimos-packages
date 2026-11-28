@@ -261,7 +261,7 @@ impl Native {
                 if enzimos_policy::rolling_update::source()?
                     != enzimos_policy::rolling_update::Source::Tuf
                 {
-                    return enzimos_policy::rolling_apply::review(&lock);
+                    return enzimos_policy::rolling_apply::review_for_job(&lock);
                 }
                 // Retire old generations first so a reviewable plan is not
                 // refused merely because the daily retention has not run.
