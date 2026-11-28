@@ -556,6 +556,9 @@ fn prepare_generation(
     // The Arch hook reads ESP paths absent from the staged root. stage_boot
     // builds both initramfs images from the reviewed, staged kernel modules.
     std::os::unix::fs::symlink("/dev/null", inputs.join("90-mkinitcpio-install.hook"))?;
+    // The staged modules-load settings take effect on boot. The package hook
+    // restarts the live systemd service, which is outside the staging sandbox.
+    std::os::unix::fs::symlink("/dev/null", inputs.join("36-systemd-modules-load.hook"))?;
 
     let mut target = MountedRoot::mount(guard, name, &observed_birth)?;
     let staged = (|| {
