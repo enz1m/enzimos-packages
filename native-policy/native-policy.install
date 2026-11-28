@@ -18,7 +18,7 @@ post_upgrade() {
     systemctl preset enzimos-generation-retention.timer
   fi
   # History measurement is preset only on fresh installs.
-  if ! systemd-detect-virt --chroot --quiet; then
+  if [[ -d /run/systemd/system ]]; then
     systemctl try-reload-or-restart apparmor.service
   fi
 }
