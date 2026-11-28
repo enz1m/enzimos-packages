@@ -18,7 +18,7 @@ pub(super) struct References<'a> {
 }
 impl<'a> References<'a> {
     pub(super) fn observe(guard: &'a Guard, receipt: &Observation) -> Result<Self> {
-        let records = crate::transition_idle::inspect_boot_continuation(guard, receipt)?;
+        let records = crate::transition_idle::inspect_boot_continuation(guard, receipt, None)?;
         let id = enzimos_platform::json::string(&receipt.value()?["intent"]["id"])?.to_owned();
         let generation = id
             .strip_prefix("boot-")
@@ -95,7 +95,8 @@ impl<'a> References<'a> {
             .require_unmentioned_with_conclusions(&self.generation, &self.conclusions)?;
         self.pins.recheck()?;
         require(
-            crate::transition_idle::inspect_boot_continuation(self.guard, receipt)? == self.records,
+            crate::transition_idle::inspect_boot_continuation(self.guard, receipt, None)?
+                == self.records,
             "original independent continuation transition changed",
         )?;
         // Remove only the retained selected receipt from this pure reference
@@ -122,6 +123,13 @@ impl<'a> References<'a> {
         receipt.recheck()
     }
     pub(super) fn recheck_owned(&self, journal: &ContinuationJournal) -> Result<()> {
+        self.recheck_owned_with_catalog(journal, None)
+    }
+    pub(super) fn recheck_owned_with_catalog(
+        &self,
+        journal: &ContinuationJournal,
+        pending: Option<&enzimos_platform::publication::Prepared>,
+    ) -> Result<()> {
         self.guard.recheck()?;
         journal.recheck()?;
         require(
@@ -142,8 +150,11 @@ impl<'a> References<'a> {
         let mut expected = self.records.clone();
         expected["boot_retirement"][&self.id] = journal.current()?.clone();
         require(
-            crate::transition_idle::inspect_boot_continuation(self.guard, journal.observation()?)?
-                == expected,
+            crate::transition_idle::inspect_boot_continuation(
+                self.guard,
+                journal.observation()?,
+                pending,
+            )? == expected,
             "independent transition changed outside actual continuation publication",
         )?;
         enzimos_platform::json::object_mut(&mut expected["boot_retirement"])?.remove(&self.id);

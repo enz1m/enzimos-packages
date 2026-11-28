@@ -453,12 +453,12 @@ impl Transaction {
         )
     }
     /// One actual original replacement retains its predecessor and output
-    /// through completion, with fresh caller/source checks before publication.
+    /// through completion, with fresh caller/source checks scoped to its pending writer.
     pub(crate) fn commit_owned_authorized(
         &mut self,
-        authorize: &mut dyn FnMut() -> Result<()>,
+        authorize: &mut dyn FnMut(Option<&enzimos_platform::publication::Prepared>) -> Result<()>,
     ) -> Result<()> {
-        authorize()?;
+        authorize(None)?;
         self.recheck()?;
         require(
             self.owned.is_none(),
@@ -473,18 +473,22 @@ impl Transaction {
             .try_clone()?;
         let mut bytes = json::canonical(&self.data)?;
         bytes.push(b'\n');
-        let pending = enzimos_platform::publication::Prepared::write_authorized(
+        authorize(None)?;
+        let pending = enzimos_platform::publication::Prepared::write(
             &self.directory.join("catalog.json"),
             &bytes,
             0,
-            authorize,
         )?;
         pending.require_original(&original)?;
         self.original
             .as_ref()
             .ok_or_else(|| enzimos_platform::Error("missing value".into()))?
             .require_original_publication(&pending)?;
-        let committed = pending.commit_retained_authorized(true, authorize)?;
+        authorize(Some(&pending))?;
+        pending.recheck()?;
+        authorize(Some(&pending))?;
+        let committed = pending.commit_retained(true)?;
+        authorize(None)?;
         committed.require_destination(&self.held, Path::new("catalog.json"))?;
         let record = crate::control_record::Retained::admit_original(
             &self.held,
@@ -501,7 +505,7 @@ impl Transaction {
         self.owned = Some(committed);
         self.before = Some(self.data.clone());
         self.recheck()?;
-        authorize()
+        authorize(None)
     }
     /// Exact owned catalog temporary is admitted only by the live writer while
     /// every other transition record is freshly checked by the original snapshot.

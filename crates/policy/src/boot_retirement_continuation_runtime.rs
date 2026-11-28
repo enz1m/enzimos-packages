@@ -435,13 +435,15 @@ impl Runtime<'_, '_> {
                     .ok_or_else(|| enzimos_platform::Error("missing value".into()))?;
                 let authorize = &mut self.authorize;
                 self.admission.catalog.data = after;
-                self.admission.catalog.commit_owned_authorized(&mut || {
-                    guard.recheck()?;
-                    lock.recheck()?;
-                    references.recheck_owned(journal)?;
-                    loaders.recheck_live_boot()?;
-                    authorize()
-                })?;
+                self.admission
+                    .catalog
+                    .commit_owned_authorized(&mut |pending| {
+                        guard.recheck()?;
+                        lock.recheck()?;
+                        references.recheck_owned_with_catalog(journal, pending)?;
+                        loaders.recheck_live_boot()?;
+                        authorize()
+                    })?;
                 self.catalog_done = true;
                 self.verify()
             }

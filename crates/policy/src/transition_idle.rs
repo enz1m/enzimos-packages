@@ -799,6 +799,7 @@ impl Snapshot {
 pub(crate) fn inspect_boot_continuation(
     guard: &Guard,
     receipt: &crate::control_record::Observation,
+    catalog_pending: Option<&enzimos_platform::publication::Prepared>,
 ) -> Result<Value> {
     use enzimos_platform::{files, mount_identity};
     use std::{os::fd::AsFd, path::Path};
@@ -823,7 +824,7 @@ pub(crate) fn inspect_boot_continuation(
             && mount_identity::id(receipt.descriptor()?.as_fd(), true)? == guard.control_mount_id(),
         "pending exception requires actual original named Root receipt",
     )?;
-    let observed = observe_inner(
+    let observed = observe_inner_catalog(
         guard,
         None,
         None,
@@ -835,6 +836,7 @@ pub(crate) fn inspect_boot_continuation(
         None,
         Some(id),
         None,
+        catalog_pending,
     )?;
     require(
         observed["boot_retirement"][id] == *row,

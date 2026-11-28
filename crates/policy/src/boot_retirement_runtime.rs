@@ -455,7 +455,7 @@ impl Runtime<'_, '_, '_, '_> {
                 self.context
                     .transaction
                     .owned_mut()?
-                    .commit_owned_authorized(&mut || {
+                    .commit_owned_authorized(&mut |_| {
                         guard.recheck()?;
                         lock.recheck()?;
                         references.require_unmentioned(&generation)?;
