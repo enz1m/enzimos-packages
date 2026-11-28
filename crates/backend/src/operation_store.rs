@@ -336,6 +336,14 @@ impl<G: Fn() -> Result<()>> Store<G> {
         self.recheck_all()
     }
     pub(crate) fn publish(&mut self, id: &str, next: Value) -> Result<()> {
+        self.publish_with_transition(id, next, record::transition)
+    }
+    fn publish_with_transition(
+        &mut self,
+        id: &str,
+        next: Value,
+        operation_transition: impl FnOnce(&Value, &Value) -> Result<()>,
+    ) -> Result<()> {
         self.recheck_all()?;
         self.validate(&next)?;
         require(
@@ -346,7 +354,7 @@ impl<G: Fn() -> Result<()>> Store<G> {
         let bytes = record::canonical(&next)?;
         let file = if let Some(previous) = self.epochs.get(id) {
             match self.kind {
-                Kind::Operations => record::transition(&previous.body, &next)?,
+                Kind::Operations => operation_transition(&previous.body, &next)?,
                 Kind::History => super::jobs::transition(&previous.body, &next)?,
                 #[cfg(feature = "update-worker")]
                 Kind::Backup => super::backup_setup_record::transition(&previous.body, &next)?,
@@ -466,6 +474,8 @@ impl<G: Fn() -> Result<()>> Store<G> {
     }
 }
 
+#[cfg(feature = "update-worker")]
+mod legacy_tuf;
 #[cfg(test)]
 mod tests;
 
@@ -660,6 +670,57 @@ impl References {
 }
 #[cfg(feature = "update-worker")]
 impl<G: Fn() -> Result<()>> Store<G> {
+    pub(crate) fn reconcile_legacy_tuf(&mut self) -> Result<()> {
+        use enzimos_policy::{control_registry, operation, rolling_update, storage_runtime};
+        if !self
+            .epochs
+            .values()
+            .any(|entry| legacy_tuf::candidate(&entry.body))
+            || rolling_update::source()? != rolling_update::Source::Rolling
+        {
+            return Ok(());
+        }
+
+        let lock = operation::lock_wait(std::time::Duration::from_secs(8))?;
+        let guard = storage_runtime::Guard::observe()?;
+        let receipts = control_registry::read(
+            &guard,
+            "update-applies",
+            128,
+            enzimos_policy::update_apply_record::validate,
+        )?;
+        for (id, receipt) in receipts {
+            let Some(request_id) = id.strip_prefix("api-") else {
+                continue;
+            };
+            if self.epochs.contains_key(request_id) {
+                guard.recheck()?;
+                lock.recheck()?;
+                self.reconcile_legacy_tuf_receipt(
+                    request_id,
+                    &receipt,
+                    &guard.configuration["filesystem_uuid"],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn reconcile_legacy_tuf_receipt(
+        &mut self,
+        id: &str,
+        receipt: &Value,
+        filesystem_uuid: &Value,
+    ) -> Result<()> {
+        let before = self.epochs[id].body.clone();
+        let Some(next) = legacy_tuf::resolved(&before, receipt, filesystem_uuid)? else {
+            return Ok(());
+        };
+        self.publish_with_transition(id, next, |original, _| {
+            require(original == &before, "legacy TUF operation changed")
+        })
+    }
+
     pub(crate) fn reference_snapshot(&self, exempt: Option<&str>) -> Result<References> {
         self.recheck_all()?;
         require(

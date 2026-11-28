@@ -101,10 +101,13 @@ impl Api<Native> {
         let provider = Arc::new(Native::open()?);
         let original = std::sync::Arc::clone(&provider);
         let guard: Box<dyn Fn() -> Result<()> + Send + Sync> = Box::new(move || original.recheck());
-        let store = Store::open(
+        let mut store = Store::open(
             &Path::new(enzimos_policy::operation::CONTROL).join("backend-operations"),
             guard,
         )?;
+        if let Err(error) = store.reconcile_legacy_tuf() {
+            eprintln!("enzimos-system-backend: legacy TUF reconciliation: {error}");
+        }
         let original = std::sync::Arc::clone(&provider);
         let history_guard: super::history_jobs::Guard = Box::new(move || original.recheck());
         let history = super::jobs::JobStore::open(
