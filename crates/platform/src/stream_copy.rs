@@ -36,12 +36,26 @@ pub(crate) fn hash_borrowed_with_checkpoint(
     owner: Option<u32>,
     authorize: &mut dyn FnMut() -> Result<()>,
 ) -> Result<(u64, String)> {
+    hash_borrowed_with_links(file, max, owner, 1, authorize)
+}
+
+pub(crate) fn hash_unlinked(file: &File, max: u64, owner: u32) -> Result<(u64, String)> {
+    hash_borrowed_with_links(file, max, Some(owner), 0, &mut || Ok(()))
+}
+
+fn hash_borrowed_with_links(
+    file: &File,
+    max: u64,
+    owner: Option<u32>,
+    links: u64,
+    authorize: &mut dyn FnMut() -> Result<()>,
+) -> Result<(u64, String)> {
     authorize()?;
     use std::os::unix::fs::FileExt;
     let before = file.metadata()?;
     require(
         before.is_file()
-            && before.nlink() == 1
+            && before.nlink() == links
             && before.len() <= max
             && owner.is_none_or(|u| before.uid() == u && before.mode() & 0o022 == 0),
         "unsafe borrowed manifest file",

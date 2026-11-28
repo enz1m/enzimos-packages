@@ -4,6 +4,7 @@ use crate::{Result, files, mount_identity, require, stream_copy};
 use std::{
     ffi::CString,
     fs::File,
+    mem::MaybeUninit,
     os::{
         fd::{AsFd, AsRawFd},
         unix::{ffi::OsStrExt, fs::MetadataExt},
@@ -39,6 +40,18 @@ fn renamed(before: files::FileIdentity, after: files::FileIdentity) -> bool {
         && before.9 == after.9
         && before.10 == after.10
 }
+
+#[allow(unsafe_code, reason = "Linux syscall ABI (fstatfs).")]
+fn fat_filesystem(file: &File) -> Result<bool> {
+    let mut status = MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: The descriptor is open and status points to writable storage.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), status.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: A successful fstatfs initialized status.
+    Ok(unsafe { status.assume_init() }.f_type == libc::MSDOS_SUPER_MAGIC)
+}
+
 /// A file or directory renamed to a quarantine name in its parent, retained until
 /// [`Quarantined::unlink`].
 pub struct Quarantined {
@@ -352,15 +365,21 @@ impl Quarantined {
         self.parent.sync_all()?;
         let epoch = files::identity(&self.file.metadata()?);
         let before = self.epoch;
+        let mtime_changed = (before.3, before.4) != (epoch.3, epoch.4);
         require(
             epoch.10 == 0
-                && (
-                    before.0, before.1, before.2, before.3, before.4, before.7, before.8, before.9,
-                ) == (
-                    epoch.0, epoch.1, epoch.2, epoch.3, epoch.4, epoch.7, epoch.8, epoch.9,
-                ),
+                && (before.0, before.1, before.2, before.7, before.8, before.9)
+                    == (epoch.0, epoch.1, epoch.2, epoch.7, epoch.8, epoch.9)
+                && (!mtime_changed || fat_filesystem(&self.file)?),
             "retired original changed beyond owned unlink",
         )?;
+        // Linux FAT updates mtime on unlink; rmdir has already checked directory emptiness.
+        if mtime_changed && let Some(digest) = &self.digest {
+            require(
+                stream_copy::hash_unlinked(&self.file, self.maximum, self.owner)?.1 == *digest,
+                "retired original contents changed",
+            )?;
+        }
         let removed = Removed {
             original: self,
             epoch,
