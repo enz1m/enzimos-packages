@@ -5,7 +5,7 @@ use enzimos_platform::{Error, Result, json, require};
 use serde_json::{Value, json as value};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-pub(crate) const PHASES: [&str; 11] = [
+const PHASES: [&str; 11] = [
     "intent",
     "artifacts",
     "ready",
@@ -18,6 +18,27 @@ pub(crate) const PHASES: [&str; 11] = [
     "bios-selected",
     "complete",
 ];
+const TRIAL_PHASES: [&str; 10] = [
+    "intent",
+    "artifacts",
+    "ready",
+    "linux-entry",
+    "lts-entry",
+    "bios",
+    "published",
+    "registry",
+    "trial-ready",
+    "complete",
+];
+
+fn phases(record: &Value) -> &[&'static str] {
+    if record["rolling_trial"] == true {
+        &TRIAL_PHASES
+    } else {
+        &PHASES
+    }
+}
+
 pub(crate) fn entries(
     generation: &str,
     material: &Value,
@@ -87,14 +108,19 @@ pub(crate) fn bios(generation: &str, material: &Value, before: &str) -> Result<S
 pub(crate) fn validate(record: &Value, generation: &str) -> Result<()> {
     json::fields(
         record,
-        "schema generation phase filesystem_uuid created_boot material bios_before defaults_before certificate_sha256 journal_sha256",
+        if record.get("rolling_trial").is_some() {
+            require(record["rolling_trial"] == true, "rolling trial flag")?;
+            "schema generation phase filesystem_uuid created_boot material bios_before defaults_before certificate_sha256 rolling_trial journal_sha256"
+        } else {
+            "schema generation phase filesystem_uuid created_boot material bios_before defaults_before certificate_sha256 journal_sha256"
+        },
     )?;
     require(
         record["schema"] == 1
             && record["generation"] == generation
             && record["phase"]
                 .as_str()
-                .is_some_and(|p| PHASES.contains(&p)),
+                .is_some_and(|p| phases(record).contains(&p)),
         "generation publication schema, identity or phase",
     )?;
     identity::safe_id(generation)?;
@@ -164,12 +190,17 @@ pub(crate) fn transition(before: Option<&Value>, after: &Value, generation: &str
     validate(after, generation)?;
     if let Some(before) = before {
         validate(before, generation)?;
-        let position = PHASES
+        require(
+            before["rolling_trial"] == after["rolling_trial"],
+            "publication activation policy changed",
+        )?;
+        let phases = phases(before);
+        let position = phases
             .iter()
             .position(|p| before["phase"] == *p)
             .ok_or_else(|| enzimos_platform::Error("missing element".into()))?;
         require(
-            position + 1 < PHASES.len() && after["phase"] == PHASES[position + 1],
+            position + 1 < phases.len() && after["phase"] == phases[position + 1],
             "publication phase cannot replay, skip or resume implicitly",
         )?;
         for (key, value) in enzimos_platform::json::object(before)? {

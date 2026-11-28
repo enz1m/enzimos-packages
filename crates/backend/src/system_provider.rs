@@ -838,6 +838,7 @@ impl Provider for Native {
                     );
                 }
                 Some("prepared-not-rebooted") => "prepared-not-rebooted",
+                Some("prepared-manual-boot") => "prepared-manual-boot",
                 _ => return Err(Error("unknown native update result".into())),
             };
             return Ok(value!({"generation":result["generation"], "status":status,

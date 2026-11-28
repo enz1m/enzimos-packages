@@ -217,10 +217,29 @@ impl Runtime<'_> {
 pub fn publish_locked(source: &Stage, generation: &str, lock: &files::Lock) -> Result<Value> {
     publish_authorized(source, generation, lock, &mut || lock.recheck())
 }
-#[allow(unsafe_code, reason = "Linux syscall ABI (fstatvfs).")]
 pub(crate) fn publish_authorized(
     source: &Stage,
     generation: &str,
+    lock: &files::Lock,
+    authorize: &mut dyn FnMut() -> Result<()>,
+) -> Result<Value> {
+    publish(source, generation, false, lock, authorize)
+}
+
+pub(crate) fn publish_trial(
+    source: &Stage,
+    generation: &str,
+    lock: &files::Lock,
+    authorize: &mut dyn FnMut() -> Result<()>,
+) -> Result<Value> {
+    publish(source, generation, true, lock, authorize)
+}
+
+#[allow(unsafe_code, reason = "Linux syscall ABI (fstatvfs).")]
+fn publish(
+    source: &Stage,
+    generation: &str,
+    trial: bool,
     lock: &files::Lock,
     authorize: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Value> {
@@ -250,6 +269,12 @@ pub(crate) fn publish_authorized(
     volume.writable()?;
     root_rebind_boot::generations(&volume, &registry.data)?;
     let metadata = root_rebind_boot::texts(&volume)?;
+    let uefi_trial = trial
+        && crate::rolling_boot::predecessor(
+            json::string(&snapshot.guard.configuration["root_subvol"])?,
+            &volume,
+            &metadata,
+        )?;
     require(
         metadata.len() <= 126,
         "both new loader entries must fit before publication intent",
@@ -273,10 +298,12 @@ pub(crate) fn publish_authorized(
     )?;
     let owner = crate::secure_owner_source::Owner::observe()?;
     let certificate = owner.certificate_hash();
-    let record = journal::seal(
-        value!({"schema":1,"generation":generation,"phase":"intent","created_boot":operation::boot_id()?,"filesystem_uuid":snapshot.guard.configuration["filesystem_uuid"],"material":source.material,
-        "bios_before":metadata["limine/limine.conf"],"defaults_before":metadata["loader/loader.conf"],"certificate_sha256":certificate}),
-    )?;
+    let mut intent = value!({"schema":1,"generation":generation,"phase":"intent","created_boot":operation::boot_id()?,"filesystem_uuid":snapshot.guard.configuration["filesystem_uuid"],"material":source.material,
+        "bios_before":metadata["limine/limine.conf"],"defaults_before":metadata["loader/loader.conf"],"certificate_sha256":certificate});
+    if trial {
+        intent["rolling_trial"] = value!(true);
+    }
+    let record = journal::seal(intent)?;
     let entries = journal::entries(generation, &source.material, certificate.as_deref())?;
     for name in entries.keys() {
         require(
@@ -472,30 +499,50 @@ pub(crate) fn publish_authorized(
     runtime.verify()?;
     runtime.registry.commit()?;
     runtime.checkpoint("registry")?;
-    runtime.write(
-        "loader/loader.conf",
-        recovery_boot::replace_default(
-            enzimos_platform::json::string(&runtime.record["defaults_before"])?,
-            "default ",
-            &format!("enzimos-{generation}-linux.conf"),
-        )?,
-        true,
-    )?;
-    runtime.checkpoint("uefi-selected")?;
-    let number = boot_entries::number(&bios, &format!("enzimOS {generation} linux"))?;
-    runtime.write(
-        "limine/limine.conf",
-        recovery_boot::replace_default(&bios, "default_entry: ", &number.to_string())?,
-        true,
-    )?;
-    runtime.checkpoint("bios-selected")?;
+    if trial {
+        if uefi_trial {
+            let loader =
+                crate::rolling_boot::with_reboot_on_error(&runtime.metadata["loader/loader.conf"])?;
+            if loader != runtime.metadata["loader/loader.conf"] {
+                runtime.write("loader/loader.conf", loader, true)?;
+            }
+        }
+        runtime.checkpoint("trial-ready")?;
+    } else {
+        runtime.write(
+            "loader/loader.conf",
+            recovery_boot::replace_default(
+                enzimos_platform::json::string(&runtime.record["defaults_before"])?,
+                "default ",
+                &format!("enzimos-{generation}-linux.conf"),
+            )?,
+            true,
+        )?;
+        runtime.checkpoint("uefi-selected")?;
+        let number = boot_entries::number(&bios, &format!("enzimOS {generation} linux"))?;
+        runtime.write(
+            "limine/limine.conf",
+            recovery_boot::replace_default(&bios, "default_entry: ", &number.to_string())?,
+            true,
+        )?;
+        runtime.checkpoint("bios-selected")?;
+    }
     runtime.artifacts(&directory)?;
     root_rebind_boot::generations(&runtime.volume, &runtime.registry.data)?;
     for text in observed.values() {
         signed_entry::verify(&boot_entries::fields(text, false)?)?;
     }
     runtime.checkpoint("complete")?;
+    if uefi_trial {
+        runtime.verify()?;
+        crate::rolling_boot::arm(generation, &runtime.volume)?;
+    }
+    let status = if trial && !uefi_trial {
+        "prepared-manual-boot"
+    } else {
+        "prepared-not-rebooted"
+    };
     Ok(
-        value!({"generation":generation,"files":source.material["files"],"selected":"linux","status":"prepared-not-rebooted","installed_qualification":false}),
+        value!({"generation":generation,"files":source.material["files"],"selected":"linux","status":status,"installed_qualification":false}),
     )
 }

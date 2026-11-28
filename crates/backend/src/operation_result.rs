@@ -265,7 +265,11 @@ pub(crate) fn validate(record: &Value) -> Result<()> {
                     matches!(
                         r["status"].as_str(),
                         Some(
-                            "up-to-date" | "prepared-not-rebooted" | "postponed" | "review-changed"
+                            "up-to-date"
+                                | "prepared-not-rebooted"
+                                | "prepared-manual-boot"
+                                | "postponed"
+                                | "review-changed"
                         )
                     )
                 })

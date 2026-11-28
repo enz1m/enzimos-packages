@@ -97,7 +97,7 @@ fn run(args: &[String]) -> Result<Value> {
         ("backup-credentials", "enroll") => &["id"],
         ("home-history", "create" | "create-auto") => &[],
         ("home-retention", "plan") => &[],
-        ("generation", "confirm-current") => &[],
+        ("generation", "confirm-current" | "confirm-rolling") => &[],
         ("boot-inventory", "collect" | "collect-native") => &[],
         ("boot-retire", "plan") => &["generation"],
         ("boot-retire", "resume-review") => &["id"],
@@ -658,6 +658,7 @@ fn run(args: &[String]) -> Result<Value> {
             &options["generation"],
             &lock,
         ),
+        ("generation", "confirm-rolling") => enzimos_policy::rolling_apply::confirm_trial(&lock),
         ("generation", "confirm-current") => {
             enzimos_policy::generation_confirmation::confirm_locked(&lock)
         }

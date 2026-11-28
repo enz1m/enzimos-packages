@@ -34,7 +34,7 @@ fn path(path: &Path) -> Result<&str> {
         .ok_or_else(|| Error("rolling update path encoding".into()))
 }
 
-fn selected(guard: &Guard) -> Result<Option<Value>> {
+fn receipt(guard: &Guard) -> Result<Option<Value>> {
     let Some(file) = files::optional_relative(guard.control(), Path::new(RESULT))? else {
         return Ok(None);
     };
@@ -43,12 +43,15 @@ fn selected(guard: &Guard) -> Result<Option<Value>> {
     require(
         body["schema"] == 1
             && body["source"] == "rolling"
-            && body["status"] == "prepared-not-rebooted",
+            && matches!(
+                body["status"].as_str(),
+                Some("prepared-not-rebooted" | "prepared-manual-boot")
+            ),
         "invalid rolling result",
     )?;
     crate::identity::safe_id(text(&body, "generation")?)?;
     crate::identity::uuid(text(&body, "boot_id")?)?;
-    Ok((body["boot_id"] == operation::boot_id()?).then_some(body))
+    Ok(Some(body))
 }
 
 /// Return the current rolling review and whether a restart is pending.
@@ -56,10 +59,47 @@ fn selected(guard: &Guard) -> Result<Option<Value>> {
 /// # Errors
 /// Fails if the source, stored review or receipt cannot be read.
 pub fn status() -> Result<Value> {
-    if let Some(receipt) = selected(&Guard::observe()?)? {
+    if let Some(receipt) = receipt(&Guard::observe()?)?
+        && receipt["boot_id"] == operation::boot_id()?
+    {
         return Ok(receipt);
     }
     rolling_update::status()
+}
+
+/// Confirm the running replacement when it matches a pending rolling boot trial.
+///
+/// # Errors
+/// Fails if the recorded trial cannot be observed or confirmed.
+pub fn confirm_trial(lock: &files::Lock) -> Result<Value> {
+    let no_trial = value!({"status":"no-running-rolling-trial"});
+    if rolling_update::source()? != Source::Rolling {
+        return Ok(no_trial);
+    }
+    let guard = Guard::observe()?;
+    let Some(receipt) = receipt(&guard)? else {
+        return Ok(no_trial);
+    };
+    if receipt["boot_id"] == operation::boot_id()? {
+        return Ok(no_trial);
+    }
+    let bytes = files::read_kernel(Path::new("/proc/cmdline"), 65536)?;
+    let options = std::str::from_utf8(&bytes).map_err(|_| Error("boot options encoding".into()))?;
+    let generation = text(&receipt, "generation")?;
+    if matches!(boot_options::marker(options, "enzimos.generation"), Ok(current) if current == generation)
+    {
+        return crate::generation_confirmation::confirm_locked(lock);
+    }
+    let snapshot = Snapshot::online()?;
+    let record = &snapshot.records["boot_publications"][generation];
+    if record["rolling_trial"] == true {
+        crate::rolling_boot::restore_predecessor(
+            record,
+            text(&snapshot.guard.configuration, "root_subvol")?,
+            lock,
+        )?;
+    }
+    Ok(no_trial)
 }
 
 /// Construct a review bound to the currently eligible rolling check.
@@ -575,7 +615,13 @@ impl PreparedGeneration {
                 .map_err(|_| Error("running kernel options encoding".into()))?,
             text(&guard.configuration, "root_subvol")?,
         )?;
-        let options = boot_options::root_options(&live, name)?;
+        let with_panic_reboot = live
+            .split_whitespace()
+            .filter(|word| !word.starts_with("panic=") && !word.starts_with("initrd="))
+            .collect::<Vec<_>>()
+            .join(" ")
+            + " panic=10";
+        let options = boot_options::root_options(&with_panic_reboot, name)?;
         let identity = value!({"path":name,"id":self.root["id"],"uuid":self.root["uuid"],
         "ownership":"not-established"});
         let mut top = TopMount::open(guard)?;
@@ -591,7 +637,7 @@ impl PreparedGeneration {
             &identity,
         )?;
         let published =
-            generation_publish_runtime::publish_authorized(&stage, id, lock, &mut checkpoint);
+            generation_publish_runtime::publish_trial(&stage, id, lock, &mut checkpoint);
         drop(stage);
         drop(root);
         let closed = top.close();
@@ -689,6 +735,11 @@ pub fn apply(
     // rebinding the original root, so the original entry stays available.
     let volume = Volume::observe()?;
     volume.writable()?;
+    crate::rolling_boot::predecessor(
+        text(&guard.configuration, "root_subvol")?,
+        &volume,
+        &root_rebind_boot::texts(&volume)?,
+    )?;
     let catalog = catalog::Transaction::begin()?;
     require(
         json::object(&catalog.data["generations"])?.len()

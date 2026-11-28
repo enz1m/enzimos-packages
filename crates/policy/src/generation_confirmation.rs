@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Confirm a later, actually running managed boot without changing selection.
+//! Confirm a later managed boot and promote a verified rolling trial.
 use crate::{
     boot_entries, boot_options, boot_volume::Volume, catalog, generation_stage, namespaces,
     operation, recovery_activation_runtime as activation, root_rebind_boot, storage_runtime,
@@ -108,7 +108,7 @@ pub fn observation(
 ///
 /// Fails when a package transaction is active, the boot is not a managed generation, or the record
 /// cannot be written.
-pub fn confirm_locked(_lock: &files::Lock) -> Result<Value> {
+pub fn confirm_locked(lock: &files::Lock) -> Result<Value> {
     namespaces::initial()?;
     let snapshot = Snapshot::online()?;
     let pacman = files::directory(Path::new("/var/lib/pacman"), Some(0))?;
@@ -281,6 +281,18 @@ pub fn confirm_locked(_lock: &files::Lock) -> Result<Value> {
     snapshot.recheck()?;
     transaction.data = next;
     transaction.commit()?;
+    let trial = &snapshot.records["boot_publications"][&generation];
+    if trial["rolling_trial"] == true {
+        let first_kernel = record["first_confirmation"]["kernel"]
+            .as_str()
+            .unwrap_or(&kernel);
+        let flavor = if record["material"]["kernels"]["linux"] == first_kernel {
+            "linux"
+        } else {
+            "linux-lts"
+        };
+        crate::rolling_boot::promote(&volume, &texts, trial, flavor, lock)?;
+    }
     Ok(value!({"generation":generation,"confirmation":confirmation,"retirement_enabled":false}))
 }
 
