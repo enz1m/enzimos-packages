@@ -242,6 +242,11 @@ impl Native {
             }
             "update-apply" => {
                 let lock = enzimos_policy::operation::lock()?;
+                if enzimos_policy::rolling_update::source()?
+                    == enzimos_policy::rolling_update::Source::Rolling
+                {
+                    return enzimos_policy::rolling_apply::review(&lock);
+                }
                 // Retire old generations first so a reviewable plan is not
                 // refused merely because the daily retention has not run.
                 enzimos_policy::generation_retention::before_update_locked(&lock, &mut || {
@@ -795,20 +800,47 @@ impl Provider for Native {
         }
         if plan["operation"] == "update-apply" {
             let lock = enzimos_policy::operation::lock()?;
-            let result = enzimos_policy::update_apply_runtime::apply_reviewed_backend(
-                &lock,
-                &plan["observation"],
-                enzimos_platform::json::string(&plan["request_id"])?,
-                progress,
-                &mut || {
-                    self.recheck()?;
-                    commit()
-                },
-            )?;
-            self.recheck()?;
-            commit()?;
-            return Ok(value!({"generation":result["generation"],
-                "status":if result["status"] == "up-to-date-no-new-generation" {"up-to-date"} else {"prepared-not-rebooted"},
+            let expected = &plan["observation"];
+            let request_id = enzimos_platform::json::string(&plan["request_id"])?;
+            let mut authorize = || {
+                self.recheck()?;
+                commit()
+            };
+            let result = match enzimos_policy::rolling_update::source()? {
+                enzimos_policy::rolling_update::Source::Rolling => {
+                    enzimos_policy::rolling_apply::apply(
+                        &lock,
+                        expected,
+                        &format!("api-{request_id}"),
+                        progress,
+                        &mut authorize,
+                    )?
+                }
+                enzimos_policy::rolling_update::Source::Tuf => {
+                    enzimos_policy::update_apply_runtime::apply_reviewed_backend(
+                        &lock,
+                        expected,
+                        request_id,
+                        progress,
+                        &mut authorize,
+                    )?
+                }
+            };
+            authorize()?;
+            let status = match result["status"].as_str() {
+                Some("up-to-date-no-new-generation") => "up-to-date",
+                Some("postponed") => "postponed",
+                Some("review-changed") => "review-changed",
+                Some("failed-no-change") => {
+                    return Ok(
+                        value!({"generation":result["generation"],"status":"failed-no-change",
+                        "message":result["message"],"reboot_requested":false}),
+                    );
+                }
+                Some("prepared-not-rebooted") => "prepared-not-rebooted",
+                _ => return Err(Error("unknown native update result".into())),
+            };
+            return Ok(value!({"generation":result["generation"], "status":status,
                 "reboot_requested":false}));
         }
         progress("capturing")?;

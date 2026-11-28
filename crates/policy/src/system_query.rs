@@ -371,8 +371,31 @@ pub fn system() -> Result<Value> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => return Err(e.into()),
     };
-    let result = value!({"os":os_release(&release.bytes)?,"kernel":kernel,"firmware":if uefi {"uefi"} else {"bios"},
+    let mut result = value!({"os":os_release(&release.bytes)?,"kernel":kernel,"firmware":if uefi {"uefi"} else {"bios"},
         "packages":packages,"generations":generations(&data)?,"current_generation":current,"recovery_images_ready":ready});
+    use crate::rolling_update::Source;
+    let status = match crate::rolling_update::source() {
+        Ok(Source::Tuf) => None,
+        Ok(Source::Rolling) => Some(crate::rolling_apply::status()),
+        Err(error) => Some(Err(error)),
+    };
+    if let Some(status) = status {
+        result["updates"] = match status {
+            Ok(status) => {
+                let mut update = value!({"source":"rolling","status":status["status"],
+                    "count":status["packages"].as_array().map_or(0, Vec::len),
+                    "removal_count":status["removals"].as_array().map_or(0, Vec::len),
+                    "message":status["message"]});
+                if status["status"] == "available" {
+                    update["rolling_review_sha256"] =
+                        value!(crate::rolling_apply::review_digest(&status)?);
+                }
+                update
+            }
+            Err(error) => value!({"source":"rolling","status":"failed",
+                "message":enzimos_platform::diagnostic::bounded(&error.0)}),
+        };
+    }
     catalog_folder.recheck(&guard)?;
     recovery.recheck(&guard)?;
     release.recheck(&parent, Path::new("os-release"))?;

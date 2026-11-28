@@ -177,5 +177,12 @@ pub(crate) fn public(body: &Value) -> Result<Value> {
     ] {
         result.insert(name.into(), body[name].clone());
     }
+    let review = &body["plan"]["observation"]["rolling_review"];
+    if body["operation"] == "update-apply" && review["status"] == "available" {
+        result.insert(
+            "rolling_review_sha256".into(),
+            Value::String(enzimos_policy::rolling_apply::review_digest(review)?),
+        );
+    }
     Ok(Value::Object(result))
 }

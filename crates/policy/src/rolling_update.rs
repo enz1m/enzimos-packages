@@ -1,0 +1,674 @@
+// SPDX-License-Identifier: MIT
+//! Refresh and resolve the full rolling transaction against a disposable package database.
+use crate::{generation_stage, operation};
+use enzimos_platform::{Error, Result, alpm_sections, files, json, process, require};
+use serde_json::{Value, json as value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+const CONFIG: &str = "/etc/enzimos/updates.json";
+const PACMAN: &str = "/usr/bin/pacman";
+pub(crate) const TRANSACTION: &str = "/usr/lib/enzimos-native/enzimos-rolling-transaction";
+const DB: &str = "/var/lib/pacman";
+const STATUS: &str = "rolling-status.json";
+const MAX: usize = 2 * 1024 * 1024;
+const ARCHIVE_REPOS: [&str; 2] = ["enzimos-os", "enzimos"];
+
+/// The configured system update authority. Legacy schema-1 files select TUF.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// Independently admitted offline cohort.
+    Tuf,
+    /// Full upgrade using the installed Pacman configuration.
+    Rolling,
+}
+
+fn decode_source(document: &Value) -> Result<Source> {
+    require(
+        document["schema"] == 1,
+        "unknown update configuration schema",
+    )?;
+    match document.get("source").and_then(Value::as_str) {
+        Some("rolling") => {
+            json::fields(document, "schema source")?;
+            Ok(Source::Rolling)
+        }
+        Some("tuf-cohort") => {
+            json::fields(
+                document,
+                "schema source root state metadata_url targets_url channel lab_http",
+            )?;
+            Ok(Source::Tuf)
+        }
+        None if document.get("source").is_none() => Ok(Source::Tuf),
+        _ => Err(Error("unknown system update source".into())),
+    }
+}
+
+/// Read the root-owned selection.
+///
+/// # Errors
+/// Fails on an invalid selection or an unsafe configuration path.
+pub fn source() -> Result<Source> {
+    let bytes = files::read_optional(Path::new(CONFIG), 128 * 1024, Some(0), false)?;
+    bytes.map_or(Ok(Source::Tuf), |bytes| {
+        decode_source(&json::decode(&bytes, 128 * 1024)?)
+    })
+}
+
+fn text(bytes: &[u8]) -> Result<&str> {
+    std::str::from_utf8(bytes).map_err(|_| Error("Pacman returned invalid text".into()))
+}
+
+pub(crate) const PACMAN_CHILD: &str = "umask 022; exec \"$@\"";
+
+fn command(args: &[&str]) -> Result<process::Output> {
+    // Pacman hands downloads to alpm. The backend's private umask would make
+    // directories created by Pacman inaccessible to that unprivileged user.
+    let mut child = vec!["-c", PACMAN_CHILD, "pacman", PACMAN];
+    child.extend(args);
+    process::run("/usr/bin/bash", &child, &[], Duration::from_secs(600), MAX)
+}
+
+fn success(output: process::Output) -> Result<Vec<u8>> {
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(Error(process::refusal(PACMAN, &output)))
+    }
+}
+
+fn repositories(configuration: &str) -> Result<Vec<String>> {
+    let mut repo = "";
+    let mut levels = BTreeMap::<&str, BTreeSet<&str>>::new();
+    let mut names = Vec::new();
+    for line in configuration.lines() {
+        if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            crate::identity::safe_id(name)?;
+            require(
+                levels.insert(name, BTreeSet::new()).is_none(),
+                "duplicate Pacman repository",
+            )?;
+            repo = name;
+            if repo != "options" {
+                names.push(repo.to_owned());
+            }
+        } else if let Some((option, argument)) = line.split_once(" = ") {
+            match (repo, option) {
+                ("options", "IgnorePkg" | "IgnoreGroup" | "XferCommand") => {
+                    return Err(Error(format!(
+                        "rolling updates require Pacman without {option}"
+                    )));
+                }
+                ("options", "RootDir") => {
+                    require(argument == "/", "rolling Pacman RootDir differs")?
+                }
+                ("options", "DBPath") => require(
+                    argument.trim_end_matches('/') == DB,
+                    "rolling Pacman DBPath differs",
+                )?,
+                ("options", "GPGDir") => require(
+                    argument.trim_end_matches('/') == "/etc/pacman.d/gnupg",
+                    "rolling Pacman GPGDir differs",
+                )?,
+                (_, "SigLevel") => {
+                    let policy = levels
+                        .get_mut(repo)
+                        .ok_or_else(|| Error("Pacman options missing".into()))?;
+                    policy.extend(argument.split_ascii_whitespace());
+                }
+                (_, "Usage") => {
+                    require(argument == "All", "rolling repository has restricted usage")?
+                }
+                _ => {}
+            }
+        }
+    }
+    require(
+        levels.contains_key("options") && names.len() <= 32 && !names.is_empty(),
+        "rolling repository count bound",
+    )?;
+    for name in ["options"]
+        .into_iter()
+        .chain(names.iter().map(String::as_str))
+    {
+        let own = &levels[name];
+        let global = &levels["options"];
+        require(
+            own.iter().all(|level| {
+                matches!(
+                    *level,
+                    "PackageRequired"
+                        | "PackageTrustedOnly"
+                        | "DatabaseRequired"
+                        | "DatabaseOptional"
+                        | "DatabaseTrustedOnly"
+                )
+            }),
+            "rolling repository has unsupported signature policy",
+        )?;
+        require(
+            own.contains("PackageRequired") || global.contains("PackageRequired"),
+            "rolling packages must require trusted signatures",
+        )?;
+        if ARCHIVE_REPOS.contains(&name) {
+            require(
+                own.contains("DatabaseRequired") && !own.contains("DatabaseOptional"),
+                "enzimOS rolling repositories must require database signatures",
+            )?;
+        }
+    }
+    require(
+        ["core", "extra", "enzimos", "enzimos-os"]
+            .iter()
+            .all(|name| levels.contains_key(name)),
+        "required rolling repositories are missing",
+    )?;
+    Ok(names)
+}
+
+pub(crate) fn config() -> Result<(Vec<u8>, Vec<String>)> {
+    let bytes = operation::query(
+        "/usr/bin/pacman-conf",
+        &[],
+        Duration::from_secs(15),
+        MAX,
+        &[0],
+    )?;
+    let names = repositories(text(&bytes)?)?;
+    Ok((bytes, names))
+}
+
+pub(crate) fn inventory() -> Result<String> {
+    let local = database()?;
+    let epoch = files::identity(&local.metadata()?);
+    let body = generation_stage::inventory(&files::directory(Path::new("/"), Some(0))?)?;
+    require(
+        files::identity(&database()?.metadata()?) == epoch,
+        "installed package database changed while reading inventory",
+    )?;
+    Ok(body)
+}
+
+fn database() -> Result<File> {
+    let path = Path::new(DB);
+    let db = files::directory(path, Some(0))?;
+    require(
+        files::optional_relative(&db, Path::new("db.lck"))?.is_none(),
+        "a Pacman transaction is already active",
+    )?;
+    files::directory_relative(&db, Path::new("local"), Some(0))
+}
+
+pub(crate) fn keyring(source: &Path, destination: Option<&Path>) -> Result<String> {
+    let source = files::directory(source, Some(0))?;
+    let mut digests = BTreeMap::new();
+    for name in ["gpg.conf", "pubring.gpg", "pubring.kbx", "trustdb.gpg"] {
+        if let Some(file) = files::optional_relative(&source, Path::new(name))? {
+            // GnuPG's public keybox and trust DB are data. Its private keys and sockets stay in place.
+            let bytes = files::read_file(&file, 32 * 1024 * 1024, Some(0), false)?;
+            if let Some(destination) = destination {
+                fs::write(destination.join(name), &bytes)?;
+            }
+            digests.insert(name, json::sha256(&bytes));
+        }
+    }
+    require(
+        digests.contains_key("trustdb.gpg"),
+        "Pacman trust database is missing",
+    )?;
+    json::fingerprint(&value!(digests))
+}
+
+fn snapshot_database(local: &File, inventory: &str, dest: &Path) -> Result<()> {
+    fs::create_dir(dest)?;
+    let mut expected = BTreeMap::new();
+    for line in inventory.lines() {
+        let (name, version) = line
+            .split_once(' ')
+            .ok_or_else(|| Error("invalid package inventory".into()))?;
+        let file_name = format!("{name}-{version}");
+        require(
+            !file_name.contains(['/', '\\']),
+            "invalid local package identity",
+        )?;
+        require(
+            expected.insert(file_name, (name, version)).is_none(),
+            "duplicate local package",
+        )?;
+    }
+    for item in files::directory_names(local, expected.len() + 2)? {
+        let name = item
+            .to_str()
+            .ok_or_else(|| Error("invalid local database entry".into()))?;
+        if name == "ALPM_DB_VERSION" {
+            let file = files::open_relative(local, Path::new(name))?;
+            fs::write(
+                dest.join(name),
+                files::read_file(&file, 32, Some(0), false)?,
+            )?;
+            continue;
+        }
+        let (pkgname, version) = expected
+            .remove(name)
+            .ok_or_else(|| Error("local database changed during capture".into()))?;
+        let directory = files::directory_relative(local, Path::new(name), Some(0))?;
+        let desc = files::open_relative(&directory, Path::new("desc"))?;
+        let bytes = files::read_file(&desc, 512 * 1024, Some(0), false)?;
+        let fields = alpm_sections::parse(&bytes)?;
+        require(
+            fields.get("%NAME%").is_some_and(|v| v == &vec![pkgname])
+                && fields.get("%VERSION%").is_some_and(|v| v == &vec![version]),
+            "local database package changed during capture",
+        )?;
+        let target = dest.join(name);
+        fs::create_dir(&target)?;
+        fs::write(target.join("desc"), bytes)?;
+        let files = files::open_relative(&directory, Path::new("files"))?;
+        fs::write(
+            target.join("files"),
+            files::read_file(&files, 16 * 1024 * 1024, Some(0), false)?,
+        )?;
+    }
+    require(expected.is_empty(), "local database changed during capture")
+}
+
+pub(crate) struct Check {
+    _workspace: tempfile::TempDir,
+    pub(crate) db: PathBuf,
+    pub(crate) configuration: PathBuf,
+    gpg: PathBuf,
+    pub(crate) review: Value,
+}
+
+impl Check {
+    fn args(&self) -> Result<Vec<&str>> {
+        let path = |value: &Path| -> Result<()> {
+            require(value.to_str().is_some(), "rolling check path encoding")
+        };
+        for p in [&self.configuration, &self.db, &self.gpg] {
+            path(p)?;
+        }
+        Ok(vec![
+            "--config",
+            self.configuration.to_str().unwrap_or_default(),
+            "--dbpath",
+            self.db.to_str().unwrap_or_default(),
+            "--gpgdir",
+            self.gpg.to_str().unwrap_or_default(),
+            "--logfile",
+            "/dev/null",
+            "--noconfirm",
+            "--noprogressbar",
+            "--color",
+            "never",
+        ])
+    }
+
+    pub(crate) fn run(&self, args: &[&str]) -> Result<process::Output> {
+        let mut command_args = self.args()?;
+        command_args.extend(args);
+        command(&command_args)
+    }
+
+    pub(crate) fn transaction(
+        &self,
+        mode: &str,
+        cache: &Path,
+        expected: &Path,
+    ) -> Result<process::Output> {
+        let mut args = vec![mode];
+        for path in [&self.configuration, &self.db, &self.gpg, cache, expected] {
+            args.push(
+                path.to_str()
+                    .ok_or_else(|| Error("rolling path encoding".into()))?,
+            );
+        }
+        process::run(TRANSACTION, &args, &[], Duration::from_secs(1800), MAX)
+    }
+
+    pub(crate) fn observe() -> Result<Self> {
+        require(
+            source()? == Source::Rolling,
+            "rolling source is not configured",
+        )?;
+        let local = database()?;
+        let epoch = files::identity(&local.metadata()?);
+        let installed = inventory()?;
+        let (configuration, repos) = config()?;
+        // Pacman's configured DownloadUser needs traverse access to sync download directories.
+        // The workspace remains writable only by root and GnuPG's directory is private.
+        let workspace = tempfile::Builder::new()
+            .prefix("enzimos-rolling-")
+            .tempdir_in("/run")?;
+        let path = workspace.path();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        let db = path.join("db");
+        let gpg = path.join("gnupg");
+        let config_path = path.join("pacman.conf");
+        fs::create_dir(&db)?;
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o755))?;
+        fs::create_dir(db.join("sync"))?;
+        fs::set_permissions(db.join("sync"), fs::Permissions::from_mode(0o755))?;
+        files::create_directory(&gpg, 0o700, 0)?;
+        let keyring_sha256 = keyring(Path::new("/etc/pacman.d/gnupg"), Some(&gpg))?;
+        fs::write(&config_path, &configuration)?;
+        snapshot_database(&local, &installed, &db.join("local"))?;
+        let mut this = Self {
+            _workspace: workspace,
+            db,
+            configuration: config_path,
+            gpg,
+            review: value!({"schema":1,"source":"rolling","inventory_sha256":json::sha256(installed.as_bytes()),
+                "config_sha256":json::sha256(&configuration),"keyring_sha256":keyring_sha256}),
+        };
+        success(this.run(&["-Sy"])?)?;
+        let mut databases = BTreeMap::new();
+        let mut signatures = BTreeMap::new();
+        let sync = files::directory(&this.db.join("sync"), Some(0))?;
+        for repo in repos {
+            let archive = files::open_relative(&sync, Path::new(&format!("{repo}.db")))?;
+            databases.insert(
+                repo.clone(),
+                enzimos_platform::stream_copy::hash_borrowed(&archive, 128 * 1024 * 1024, Some(0))?
+                    .1,
+            );
+            let signature = files::optional_relative(&sync, Path::new(&format!("{repo}.db.sig")))?;
+            if let Some(signature) = signature {
+                signatures.insert(
+                    repo,
+                    json::sha256(&files::read_file(&signature, 1024 * 1024, Some(0), true)?),
+                );
+            } else {
+                require(
+                    !ARCHIVE_REPOS.contains(&repo.as_str()),
+                    "enzimOS sync database signature missing",
+                )?;
+            }
+        }
+        this.review["databases"] = value!(databases);
+        this.review["signatures"] = value!(signatures);
+        let output = this.transaction(
+            "resolve",
+            Path::new("/var/cache/pacman/pkg"),
+            Path::new("/dev/null"),
+        )?;
+        match output.status.code() {
+            Some(0) => {
+                let plan = json::decode(&output.stdout, MAX)?;
+                let packages = json::array(&plan["packages"])?;
+                let removals = json::array(&plan["removals"])?;
+                this.review["status"] = value!(if packages.is_empty() && removals.is_empty() {
+                    "up-to-date"
+                } else {
+                    "available"
+                });
+                this.review["packages"] = plan["packages"].clone();
+                this.review["removals"] = plan["removals"].clone();
+            }
+            Some(3) => {
+                let diagnostic = this.run(&["-Su", "--print"])?;
+                let conflicts = this.holds(
+                    text(&diagnostic.stderr)?,
+                    text(&diagnostic.stdout)?,
+                    &installed,
+                )?;
+                if let Some(conflicts) = conflicts {
+                    this.review["status"] = value!("postponed");
+                    this.review["conflicts"] = value!(conflicts);
+                } else {
+                    return Err(Error(process::refusal(TRANSACTION, &output)));
+                }
+            }
+            _ => return Err(Error(process::refusal(TRANSACTION, &output))),
+        }
+        require(
+            files::identity(&database()?.metadata()?) == epoch
+                && inventory()? == installed
+                && config()?.0 == configuration
+                && this.review["keyring_sha256"]
+                    == keyring(Path::new("/etc/pacman.d/gnupg"), None)?
+                && source()? == Source::Rolling,
+            "installed package inventory or configuration changed during rolling check",
+        )?;
+        Ok(this)
+    }
+
+    fn holds(&self, errors: &str, details: &str, installed: &str) -> Result<Option<Vec<Value>>> {
+        if !errors.lines().any(|line| {
+            line == "error: failed to prepare transaction (could not satisfy dependencies)"
+        }) {
+            return Ok(None);
+        }
+        let mut archive = BTreeSet::new();
+        for repo in ARCHIVE_REPOS {
+            let output = success(self.run(&["-Sl", repo])?)?;
+            for line in text(&output)?.lines() {
+                let mut fields = line.split_ascii_whitespace();
+                if let (Some(r), Some(name), Some(version)) =
+                    (fields.next(), fields.next(), fields.next())
+                {
+                    require(r == repo, "rolling archive repository output differs")?;
+                    archive.insert((name.to_owned(), version.to_owned()));
+                }
+            }
+        }
+        let local = installed
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .collect::<BTreeMap<_, _>>();
+        let mut rows = Vec::new();
+        for line in details.lines().filter(|line| line.starts_with(":: ")) {
+            if line == ":: Starting full system upgrade..." {
+                continue;
+            }
+            let Some((provider, next, dependency, consumer)) = conflict(line) else {
+                return Ok(None);
+            };
+            let (Some(old), Some(consumer_version)) = (local.get(provider), local.get(consumer))
+            else {
+                return Ok(None);
+            };
+            if !archive.contains(&(consumer.to_owned(), (*consumer_version).to_owned()))
+                || next == *old
+            {
+                return Ok(None);
+            }
+            let consumer_desc = files::read(
+                &self
+                    .db
+                    .join(format!("local/{consumer}-{consumer_version}/desc")),
+                512 * 1024,
+                Some(0),
+                false,
+            )?;
+            let provider_desc = files::read(
+                &self.db.join(format!("local/{provider}-{old}/desc")),
+                512 * 1024,
+                Some(0),
+                false,
+            )?;
+            let consumer_fields = alpm_sections::parse(&consumer_desc)?;
+            let provider_fields = alpm_sections::parse(&provider_desc)?;
+            let exact_owner = dependency
+                .split_once('=')
+                .is_some_and(|(name, version)| name == provider && version == *old);
+            let soname = soname_relation(dependency)
+                && provider_fields
+                    .get("%PROVIDES%")
+                    .is_some_and(|p| p.contains(&dependency));
+            if !(exact_owner || soname)
+                || !consumer_fields
+                    .get("%DEPENDS%")
+                    .is_some_and(|p| p.contains(&dependency))
+            {
+                return Ok(None);
+            }
+            rows.push(
+                value!({"consumer":consumer,"dependency":dependency,"provider":provider,
+                "installed":old,"replacement":next}),
+            );
+        }
+        Ok((!rows.is_empty()).then_some(rows))
+    }
+}
+
+fn soname_relation(dependency: &str) -> bool {
+    if let Some((name, abi)) = dependency.split_once('=') {
+        return name.ends_with(".so") && field(abi);
+    }
+    dependency.split_once(':').is_some_and(|(prefix, soname)| {
+        field(prefix)
+            && soname.split_once(".so.").is_some_and(|(name, suffix)| {
+                field(name) && !suffix.is_empty() && !suffix.contains(['=', '<', '>'])
+            })
+    })
+}
+
+fn conflict(line: &str) -> Option<(&str, &str, &str, &str)> {
+    let (old, rest) = line
+        .strip_prefix(":: installing ")?
+        .split_once(") breaks dependency '")?;
+    let (provider, ver) = old.split_once(" (")?;
+    let (dep, consumer) = rest.split_once("' required by ")?;
+    [provider, ver, dep, consumer]
+        .iter()
+        .all(|s| field(s))
+        .then_some((provider, ver, dep, consumer))
+}
+
+fn field(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 256
+        && s.bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'/' | b'\\'))
+}
+
+pub(crate) fn write_status(review: &Value) -> Result<Value> {
+    let state = files::ensure_directory(&Path::new(operation::CONTROL).join("updates"), 0o700, 0)?;
+    let mut review = review.clone();
+    review["checked_at"] = value!(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Error("system clock precedes epoch".into()))?
+            .as_secs()
+    );
+    files::atomic_relative_retained(
+        &state,
+        Path::new(STATUS),
+        &json::canonical(&review)?,
+        0o600,
+        Some(0),
+        true,
+        MAX,
+    )?;
+    Ok(review)
+}
+
+/// Refresh the installed rolling source and publish an inventory-bound result.
+///
+/// # Errors
+/// Fails on a network/Pacman/configuration error or if the installed inventory changes.
+pub fn check() -> Result<Value> {
+    let _lock = operation::lock()?;
+    check_locked()
+}
+
+pub(crate) fn check_locked() -> Result<Value> {
+    match Check::observe() {
+        Ok(check) => write_status(&check.review),
+        Err(error) => {
+            write_status(&value!({"schema":1,"source":"rolling","status":"failed",
+                "message":enzimos_platform::diagnostic::bounded(&error.0)}))?;
+            Err(error)
+        }
+    }
+}
+
+/// Return the last checked rolling status for the running inventory.
+///
+/// # Errors
+/// Fails if the status is unreadable or unsafe.
+pub fn status() -> Result<Value> {
+    let path = Path::new(operation::CONTROL).join("updates").join(STATUS);
+    let missing = value!({"schema":1,"source":"rolling","status":"not-checked"});
+    if !path.parent().is_some_and(Path::is_dir) {
+        return Ok(missing);
+    }
+    let Some(bytes) = files::read_optional(&path, MAX, Some(0), true)? else {
+        return Ok(missing);
+    };
+    let review = json::decode(&bytes, MAX)?;
+    require(
+        review["source"] == "rolling" && review["schema"] == 1,
+        "rolling status schema differs",
+    )?;
+    if matches!(review["status"].as_str(), Some("up-to-date" | "available"))
+        && !(review["packages"].is_array() && review["removals"].is_array())
+    {
+        return Ok(missing);
+    }
+    if review["inventory_sha256"]
+        .as_str()
+        .is_some_and(|hash| inventory().is_ok_and(|body| json::sha256(body.as_bytes()) == hash))
+        || review["status"] == "failed"
+    {
+        Ok(review)
+    } else {
+        Ok(missing)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selects_legacy_tuf_and_rejects_unknown_sources() {
+        assert_eq!(decode_source(&value!({"schema":1})).unwrap(), Source::Tuf);
+        assert_eq!(
+            decode_source(&value!({"schema":1,"source":"rolling"})).unwrap(),
+            Source::Rolling
+        );
+        assert!(decode_source(&value!({"schema":1,"source":null})).is_err());
+        assert!(decode_source(&value!({"schema":1,"source":"rolling","channel":"main"})).is_err());
+    }
+
+    #[test]
+    fn rejects_partial_and_unsigned_repository_configuration() {
+        let good = concat!(
+            "[options]\nSigLevel = PackageRequired\nSigLevel = PackageTrustedOnly\n",
+            "[enzimos-os]\nSigLevel = DatabaseRequired\n[enzimos]\nSigLevel = DatabaseRequired\n",
+            "[core]\n[extra]\n[multilib]\n",
+        );
+        assert_eq!(
+            repositories(good).unwrap(),
+            ["enzimos-os", "enzimos", "core", "extra", "multilib"]
+        );
+        assert!(repositories(&good.replace("DatabaseRequired", "DatabaseOptional")).is_err());
+        assert!(repositories(&good.replace("PackageRequired", "PackageOptional")).is_err());
+        assert!(repositories(&good.replace("[options]", "[options]\nIgnorePkg = glibc")).is_err());
+    }
+
+    #[test]
+    fn parses_pacman_dependency_conflict() {
+        assert!(soname_relation("libdemo.so=1-64"));
+        assert!(soname_relation("lib:libdemo.so.1"));
+        assert!(!soname_relation("language:version-1"));
+        assert_eq!(
+            conflict(
+                ":: installing libexample (2-1) breaks dependency 'libexample.so=1-64' required by desktop"
+            ),
+            Some(("libexample", "2-1", "libexample.so=1-64", "desktop"))
+        );
+        assert!(
+            conflict(":: unable to satisfy dependency 'libexample.so=1-64' required by desktop")
+                .is_none()
+        );
+    }
+}

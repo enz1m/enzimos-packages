@@ -185,6 +185,8 @@ pub mod recovery_unlock;
 pub mod recovery_workflow;
 mod restore_history;
 pub mod retirement_journal;
+pub mod rolling_apply;
+pub mod rolling_update;
 pub mod root_rebind_apply;
 mod root_rebind_boot;
 pub mod root_rebind_plan;

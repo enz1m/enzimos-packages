@@ -1,0 +1,787 @@
+// SPDX-License-Identifier: MIT
+//! Apply to a private bootable snapshot. Its predecessor stays selectable throughout.
+use crate::{
+    boot_options,
+    boot_volume::Volume,
+    catalog, fallback, generation_publish_runtime, generation_stage, operation,
+    rolling_update::{self, Check, Source, TRANSACTION},
+    root_rebind_boot,
+    storage_runtime::{Guard, TopMount},
+    subvolume,
+    transition_idle::Snapshot,
+    update_plan,
+};
+use enzimos_platform::{Error, Result, files, json, process, require, stream_copy};
+use serde_json::{Value, json as value};
+use std::{
+    fs,
+    os::{fd::AsFd, unix::fs::PermissionsExt},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+const RESULT: &str = "rolling-apply.json";
+const MAX: usize = 2 * 1024 * 1024;
+const BWRAP: &str = "/usr/bin/bwrap";
+const GPG: &str = "/etc/pacman.d/gnupg";
+
+fn text<'a>(doc: &'a Value, key: &str) -> Result<&'a str> {
+    json::string(&doc[key])
+}
+
+fn path(path: &Path) -> Result<&str> {
+    path.to_str()
+        .ok_or_else(|| Error("rolling update path encoding".into()))
+}
+
+fn selected(guard: &Guard) -> Result<Option<Value>> {
+    let Some(file) = files::optional_relative(guard.control(), Path::new(RESULT))? else {
+        return Ok(None);
+    };
+    let body = json::decode(&files::read_file(&file, 8192, Some(0), true)?, 8192)?;
+    json::fields(&body, "schema source generation boot_id status")?;
+    require(
+        body["schema"] == 1
+            && body["source"] == "rolling"
+            && body["status"] == "prepared-not-rebooted",
+        "invalid rolling result",
+    )?;
+    crate::identity::safe_id(text(&body, "generation")?)?;
+    crate::identity::uuid(text(&body, "boot_id")?)?;
+    Ok((body["boot_id"] == operation::boot_id()?).then_some(body))
+}
+
+/// Return the current rolling review and whether a restart is pending.
+///
+/// # Errors
+/// Fails if the source, stored review or receipt cannot be read.
+pub fn status() -> Result<Value> {
+    if let Some(receipt) = selected(&Guard::observe()?)? {
+        return Ok(receipt);
+    }
+    rolling_update::status()
+}
+
+/// Construct a review bound to the currently eligible rolling check.
+///
+/// # Errors
+/// Fails if a fresh check is needed or the managed root is unavailable.
+pub fn review(_lock: &files::Lock) -> Result<Value> {
+    require(
+        rolling_update::source()? == Source::Rolling,
+        "job-plan-changed",
+    )?;
+    let guard = Guard::observe()?;
+    let mut review = status()?;
+    require(
+        matches!(
+            review["status"].as_str(),
+            Some("available" | "up-to-date" | "postponed")
+        ),
+        "rolling update needs a fresh successful check",
+    )?;
+    json::object_mut(&mut review)?.remove("checked_at");
+    let boot_id = operation::boot_id()?;
+    guard.recheck()?;
+    Ok(
+        value!({"schema":1,"source":"rolling","boot_id":boot_id,"storage":guard.configuration,
+        "rolling_review":review}),
+    )
+}
+
+/// Identify a rolling check independently of when the refresh ran.
+///
+/// # Errors
+/// Fails if the review cannot be serialized as canonical JSON.
+pub fn review_digest(review: &Value) -> Result<String> {
+    let mut review = review.clone();
+    json::object_mut(&mut review)?.remove("checked_at");
+    Ok(json::sha256(&json::canonical(&review)?))
+}
+
+fn open_cache() -> Result<tempfile::TempDir> {
+    let cache = Path::new("/var/cache/pacman/pkg");
+    files::directory(cache, Some(0))?;
+    let staging = tempfile::Builder::new()
+        .prefix(".enzimos-rolling-")
+        .tempdir_in(cache)?;
+    fs::set_permissions(staging.path(), fs::Permissions::from_mode(0o755))?;
+    Ok(staging)
+}
+
+fn download(check: &Check, cache: &Path) -> Result<Value> {
+    let expected = cache
+        .parent()
+        .ok_or_else(|| Error("rolling cache directory".into()))?;
+    let mut binding = tempfile::NamedTempFile::new_in(expected)?;
+    use std::io::Write;
+    binding.write_all(&json::canonical(&check.review)?)?;
+    let output = check.transaction("download", cache, binding.path())?;
+    if matches!(output.status.code(), Some(3 | 4)) {
+        return Err(Error("job-plan-changed".into()));
+    }
+    if !output.status.success() {
+        return Err(Error(process::refusal(TRANSACTION, &output)));
+    }
+    let mut archives = std::collections::BTreeMap::new();
+    for member in fs::read_dir(cache)? {
+        let member = member?;
+        let name = member.file_name();
+        let name = name
+            .to_str()
+            .ok_or_else(|| Error("Pacman download name encoding".into()))?;
+        if name.ends_with(".sig") {
+            continue;
+        }
+        require(
+            name.contains(".pkg.tar."),
+            "unfinished rolling package download",
+        )?;
+        let original = files::open_relative(&files::directory(cache, Some(0))?, Path::new(name))?;
+        let digest = stream_copy::hash_borrowed(&original, 16 * 1024 * 1024 * 1024, Some(0))?.1;
+        require(
+            archives.insert(digest, original).is_none(),
+            "duplicate rolling archive",
+        )?;
+    }
+    let mut kernels = update_plan::installed_kernels()?;
+    for pkg in json::array(&check.review["packages"])? {
+        let package = text(pkg, "name")?;
+        let archive = archives.remove(text(pkg, "sha256")?).ok_or_else(|| {
+            Error(format!(
+                "downloaded archive differs from reviewed {package}"
+            ))
+        })?;
+        if matches!(package, "linux" | "linux-lts") {
+            kernels[package] = value!(crate::package_archive::kernel_release(&archive, package)?);
+        }
+    }
+    require(
+        archives.is_empty() && kernels["linux"] != kernels["linux-lts"],
+        "downloaded package set or kernel flavors differ from review",
+    )?;
+    Ok(kernels)
+}
+
+struct MountedRoot {
+    path: PathBuf,
+    mount: Option<u64>,
+}
+impl MountedRoot {
+    fn mount(guard: &Guard, name: &str, expected: &Value) -> Result<Self> {
+        let path =
+            Path::new("/run/enzimos").join(format!("rolling-root-{}", files::random_hex(16)?));
+        fs::create_dir(&path)?;
+        let source = format!("UUID={}", text(&guard.configuration, "filesystem_uuid")?);
+        let options = format!("subvol={name},nodev,nosuid");
+        operation::query(
+            "/usr/bin/mount",
+            &["-t", "btrfs", "-o", &options, &source, self::path(&path)?],
+            Duration::from_secs(30),
+            65536,
+            &[0],
+        )?;
+        let file = files::directory(&path, Some(0))?;
+        let mount = enzimos_platform::mount_identity::id(file.as_fd(), true)?;
+        let mut root = Self {
+            path,
+            mount: Some(mount),
+        };
+        let verified = subvolume::observe(file.as_fd(), name);
+        drop(file);
+        if !matches!(verified, Ok((observed, false)) if observed == *expected) {
+            root.close()?;
+            return Err(Error(
+                "rolling snapshot mount differs from its birth".into(),
+            ));
+        }
+        Ok(root)
+    }
+
+    fn close(&mut self) -> Result<()> {
+        let file = files::directory(&self.path, Some(0))?;
+        // The mount path was created privately in this process under the operation lock.
+        if let Some(mount) = self.mount {
+            require(
+                enzimos_platform::mount_identity::id(file.as_fd(), true)? == mount,
+                "rolling snapshot mount changed",
+            )?;
+        }
+        drop(file);
+        operation::query(
+            "/usr/bin/umount",
+            &["--", path(&self.path)?],
+            Duration::from_secs(30),
+            65536,
+            &[0],
+        )?;
+        fs::remove_dir(&self.path)?;
+        Ok(())
+    }
+}
+
+fn run_worker(
+    root: &Path,
+    cache: &Path,
+    work: &Path,
+    command: &[&str],
+    checkpoint: &mut dyn FnMut() -> Result<()>,
+) -> Result<Vec<u8>> {
+    let keyring = work.with_file_name("gnupg");
+    let mut args = vec![
+        "--unshare-ipc",
+        "--unshare-pid",
+        "--unshare-uts",
+        "--unshare-net",
+        "--die-with-parent",
+        "--new-session",
+        "--clearenv",
+        "--setenv",
+        "PATH",
+        "/usr/bin",
+        "--setenv",
+        "LC_ALL",
+        "C",
+        "--setenv",
+        "HOME",
+        "/root",
+        "--setenv",
+        "SNAP_PAC_SKIP",
+        "y",
+        "--bind",
+        path(root)?,
+        "/",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--ro-bind",
+        "/sys",
+        "/sys",
+        "--tmpfs",
+        "/run",
+        "--tmpfs",
+        "/tmp",
+        "--ro-bind",
+        path(cache)?,
+        "/run/rolling-cache",
+        "--ro-bind",
+        path(work)?,
+        "/run/rolling-inputs",
+        "--bind",
+        path(&keyring)?,
+        GPG,
+        "--chdir",
+        "/",
+    ];
+    // Pacman changes file ownership, sets file capabilities and chroots for
+    // hooks. Keep those privileges inside the stage and leave mount authority
+    // and block-device access outside.
+    for capability in [
+        "CAP_CHOWN",
+        "CAP_DAC_OVERRIDE",
+        "CAP_FOWNER",
+        "CAP_FSETID",
+        "CAP_SETGID",
+        "CAP_SETUID",
+        "CAP_SYS_CHROOT",
+        "CAP_SETFCAP",
+    ] {
+        args.extend(["--cap-add", capability]);
+    }
+    args.extend([
+        "--",
+        "/usr/bin/bash",
+        "-c",
+        rolling_update::PACMAN_CHILD,
+        "rolling-stage",
+    ]);
+    args.extend(command);
+    let parent = files::directory(Path::new("/usr/bin"), Some(0))?;
+    let bwrap = files::open_relative(&parent, Path::new("bwrap"))?;
+    let output = process::run_pinned_with_checkpoint(
+        BWRAP,
+        &bwrap,
+        &args,
+        &[],
+        Duration::from_secs(1800),
+        MAX,
+        &[],
+        checkpoint,
+    )?;
+    if command[0] == TRANSACTION && matches!(output.status.code(), Some(3 | 4)) {
+        return Err(Error("job-plan-changed".into()));
+    }
+    if !output.status.success()
+        || String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .any(|line| line.starts_with("error:"))
+    {
+        return Err(Error(process::refusal(command[0], &output)));
+    }
+    Ok(output.stdout)
+}
+
+fn copy_sync(check: &Check, root: &Path) -> Result<()> {
+    let directory = root.join("var/lib/pacman");
+    files::directory(&directory, Some(0))?;
+    let destination = files::ensure_directory(&directory.join("sync"), 0o755, 0)?;
+    let source = files::directory(&check.db.join("sync"), Some(0))?;
+    for (repo, hash) in json::object(&check.review["databases"])? {
+        crate::identity::safe_id(repo)?;
+        let database = format!("{repo}.db");
+        let signature = format!("{database}.sig");
+        for (name, expected, max) in [
+            (database, hash, 128 * 1024 * 1024),
+            (signature, &check.review["signatures"][repo], 1024 * 1024),
+        ] {
+            if expected.is_null() {
+                require(
+                    files::optional_relative(&source, Path::new(&name))?.is_none(),
+                    "unreviewed sync database signature",
+                )?;
+                if files::optional_relative(&destination, Path::new(&name))?.is_some() {
+                    fs::remove_file(directory.join("sync").join(&name))?;
+                }
+                continue;
+            }
+            let mut original = files::open_relative(&source, Path::new(&name))?;
+            let (size, digest) = stream_copy::hash_borrowed(&original, max, Some(0))?;
+            require(
+                digest == *expected,
+                "reviewed sync database or signature changed",
+            )?;
+            stream_copy::verified_reader(
+                &mut original,
+                &destination,
+                &name,
+                size,
+                &digest,
+                0o644,
+                0,
+                true,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn observe_kernels(
+    root: &Path,
+    cache: &Path,
+    work: &Path,
+    checkpoint: &mut dyn FnMut() -> Result<()>,
+) -> Result<Value> {
+    let mut observed = value!({});
+    for flavor in ["linux", "linux-lts"] {
+        let listing = run_worker(
+            root,
+            cache,
+            work,
+            &["/usr/bin/pacman", "-Qlq", flavor],
+            checkpoint,
+        )?;
+        observed[flavor] = value!(update_plan::kernel_listing(
+            std::str::from_utf8(&listing)
+                .map_err(|_| Error("rolling kernel listing encoding".into()))?
+        )?);
+    }
+    require(
+        observed["linux"] != observed["linux-lts"],
+        "rolling kernel flavors overlap",
+    )?;
+    Ok(observed)
+}
+
+fn stage_boot(
+    root: &Path,
+    stage: &Path,
+    cache: &Path,
+    work: &Path,
+    kernels: &Value,
+    checkpoint: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    for flavor in ["linux", "linux-lts"] {
+        let release = text(kernels, flavor)?;
+        let kernel = format!("/usr/lib/modules/{release}/vmlinuz");
+        let boot = format!("/boot/initramfs-{flavor}.img");
+        // Run with the target's configuration, hooks and modules even when the kernel
+        // was unchanged and its package hook generated nothing in the snapshot.
+        run_worker(
+            root,
+            cache,
+            work,
+            &["/usr/bin/mkinitcpio", "-k", &kernel, "-g", &boot],
+            checkpoint,
+        )?;
+        for (p, name) in [
+            (kernel.trim_start_matches('/'), format!("vmlinuz-{flavor}")),
+            (
+                boot.trim_start_matches('/'),
+                format!("initramfs-{flavor}.img"),
+            ),
+        ] {
+            let source = files::open_relative(&files::directory(root, Some(0))?, Path::new(p))?;
+            let (bytes, digest) = stream_copy::hash_borrowed(&source, 128 * 1024 * 1024, Some(0))?;
+            stream_copy::verified_with_checkpoint(
+                &mut source.try_clone()?,
+                &files::directory(stage, Some(0))?,
+                &name,
+                bytes,
+                &digest,
+                0,
+                checkpoint,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn unchanged(id: &str, status: &str) -> Value {
+    value!({"generation":id,"status":status,"reboot_requested":false})
+}
+
+fn prepare_generation(
+    id: &str,
+    guard: &Guard,
+    check: &Check,
+    cache: &Path,
+    expected_kernels: &Value,
+    lock: &files::Lock,
+    authorize: &mut dyn FnMut() -> Result<()>,
+    progress: &mut dyn FnMut(&str) -> Result<()>,
+) -> Result<PreparedGeneration> {
+    let mut observed_birth = Value::Null;
+    let captured = fallback::create_locked(id, lock, |phase, row| {
+        authorize()?;
+        lock.recheck()?;
+        require(
+            row["inventory_sha256"] == check.review["inventory_sha256"],
+            "installed package inventory changed before rolling snapshot",
+        )?;
+        if phase == "ready" {
+            observed_birth = row["root"].clone();
+        }
+        Ok(())
+    })?;
+    let name = text(&captured, "subvolume")?;
+    files::directory(Path::new(operation::STATE), Some(0))?;
+    let work = tempfile::Builder::new()
+        .prefix(".rolling-boot-")
+        .tempdir_in(operation::STATE)?;
+    let boot = work.path().join("boot");
+    files::create_directory(&boot, 0o700, 0)?;
+    let inputs = work.path().join("inputs");
+    fs::create_dir(&inputs)?;
+    // The live keyring is mounted from the authority subvolume and absent from the snapshot.
+    let keyring = work.path().join("gnupg");
+    files::create_directory(&keyring, 0o700, 0)?;
+    require(
+        rolling_update::keyring(Path::new(GPG), Some(&keyring))? == check.review["keyring_sha256"],
+        "Pacman trust changed after the rolling check",
+    )?;
+    fs::copy(&check.configuration, inputs.join("pacman.conf"))?;
+    fs::write(inputs.join("review.json"), json::canonical(&check.review)?)?;
+    // This hook manages the separate TUF authority mount. Rolling Pacman still
+    // runs the vendor's archlinux-keyring hooks against the staging keyring.
+    std::os::unix::fs::symlink("/dev/null", inputs.join("90-enzimos-authority.hook"))?;
+
+    let mut target = MountedRoot::mount(guard, name, &observed_birth)?;
+    let staged = (|| {
+        let root = files::directory(&target.path, Some(0))?;
+        let previous = generation_stage::inventory(&root)?;
+        require(
+            json::sha256(previous.as_bytes()) == check.review["inventory_sha256"],
+            "rolling snapshot does not match reviewed package inventory",
+        )?;
+        copy_sync(check, &target.path)?;
+        let mut checkpoint = || {
+            authorize()?;
+            lock.recheck()?;
+            guard.recheck()
+        };
+        progress("transferring")?;
+        run_worker(
+            &target.path,
+            cache,
+            &inputs,
+            &[
+                TRANSACTION,
+                "commit",
+                "/run/rolling-inputs/pacman.conf",
+                "/var/lib/pacman",
+                GPG,
+                "/run/rolling-cache",
+                "/run/rolling-inputs/review.json",
+            ],
+            &mut checkpoint,
+        )?;
+        let installed = generation_stage::inventory(&root)?;
+        verify_installed(&previous, &installed, &check.review)?;
+        let kernels = observe_kernels(&target.path, cache, &inputs, &mut checkpoint)?;
+        require(
+            kernels == *expected_kernels,
+            "staged kernels differ from reviewed archives",
+        )?;
+        stage_boot(
+            &target.path,
+            &boot,
+            cache,
+            &inputs,
+            &kernels,
+            &mut checkpoint,
+        )?;
+        subvolume::sync(root.as_fd())?;
+        Ok::<_, Error>(kernels)
+    })();
+    let closed = target.close();
+    closed?;
+    let kernels = staged?;
+    Ok(PreparedGeneration {
+        _work: work,
+        boot,
+        name: name.to_owned(),
+        root: observed_birth,
+        kernels,
+    })
+}
+
+struct PreparedGeneration {
+    _work: tempfile::TempDir,
+    boot: PathBuf,
+    name: String,
+    root: Value,
+    kernels: Value,
+}
+
+impl PreparedGeneration {
+    fn publish(
+        self,
+        id: &str,
+        guard: &Guard,
+        lock: &files::Lock,
+        authorize: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Value> {
+        let name = &self.name;
+        let mut checkpoint = || {
+            authorize()?;
+            lock.recheck()?;
+            guard.recheck()
+        };
+        checkpoint()?;
+        let bytes = files::read_kernel(Path::new("/proc/cmdline"), 65536)?;
+        let live = update_plan::options(
+            std::str::from_utf8(&bytes)
+                .map_err(|_| Error("running kernel options encoding".into()))?,
+            text(&guard.configuration, "root_subvol")?,
+        )?;
+        let options = boot_options::root_options(&live, name)?;
+        let identity = value!({"path":name,"id":self.root["id"],"uuid":self.root["uuid"],
+        "ownership":"not-established"});
+        let mut top = TopMount::open(guard)?;
+        let root_path = top.path().join(name);
+        let root = files::directory_relative(top.directory()?, Path::new(name), Some(0))?;
+        let stage = generation_stage::Stage::observe(
+            &self.boot,
+            id,
+            &self.kernels,
+            &options,
+            &root,
+            &root_path,
+            &identity,
+        )?;
+        let published =
+            generation_publish_runtime::publish_authorized(&stage, id, lock, &mut checkpoint);
+        drop(stage);
+        drop(root);
+        let closed = top.close();
+        let published = published?;
+        if let Err(error) = closed {
+            eprintln!(
+                "rolling update published; inspection mount cleanup: {}",
+                error.0
+            );
+        }
+        Ok(published)
+    }
+}
+
+fn verify_installed(previous: &str, installed: &str, review: &Value) -> Result<()> {
+    fn inventory(body: &str) -> std::collections::BTreeMap<&str, &str> {
+        body.lines().filter_map(|row| row.split_once(' ')).collect()
+    }
+
+    let mut expected = inventory(previous);
+    for row in json::array(&review["removals"])? {
+        let name = text(row, "name")?;
+        require(
+            expected.remove(name) == Some(text(row, "version")?),
+            "reviewed removal differs from the snapshot inventory",
+        )?;
+    }
+    for row in json::array(&review["packages"])? {
+        expected.insert(text(row, "name")?, text(row, "version")?);
+    }
+    require(
+        inventory(installed) == expected,
+        "installed rolling inventory differs from review",
+    )
+}
+
+fn stage_failed(id: &str, error: Error) -> Result<Value> {
+    if error.0 == "job-plan-changed" {
+        let _ = rolling_update::check_locked();
+        return Ok(unchanged(id, "review-changed"));
+    }
+    failed_before_publication(id, &error)
+}
+
+fn failed_before_publication(id: &str, error: &Error) -> Result<Value> {
+    let message = enzimos_platform::diagnostic::bounded(&error.0);
+    rolling_update::write_status(&value!({"schema":1,"source":"rolling","status":"failed",
+        "message":message}))?;
+    Ok(
+        value!({"generation":id,"status":"failed-no-change","message":message,"reboot_requested":false}),
+    )
+}
+
+/// Run a full upgrade of a separate root under the authorized operation lease.
+///
+/// # Errors
+/// Fails when the source or prepared package set changed or any stage fails.
+pub fn apply(
+    lock: &files::Lock,
+    expected: &Value,
+    id: &str,
+    progress: &mut dyn FnMut(&str) -> Result<()>,
+    authorize: &mut dyn FnMut() -> Result<()>,
+) -> Result<Value> {
+    crate::identity::safe_id(id)?;
+    authorize()?;
+    lock.recheck()?;
+    if review(lock)? != *expected {
+        return Ok(unchanged(id, "review-changed"));
+    }
+    progress("capturing")?;
+    let snapshot = Snapshot::online()?;
+    let guard = &snapshot.guard;
+    let check = match Check::observe() {
+        Ok(check) => check,
+        Err(error) => {
+            rolling_update::write_status(
+                &value!({"schema":1,"source":"rolling","status":"failed",
+                "message":enzimos_platform::diagnostic::bounded(&error.0)}),
+            )?;
+            return Err(error);
+        }
+    };
+    rolling_update::write_status(&check.review)?;
+    if expected["rolling_review"] != check.review {
+        return Ok(unchanged(id, "review-changed"));
+    }
+    if check.review["status"] == "postponed" {
+        return Ok(unchanged(id, "postponed"));
+    }
+    if check.review["status"] == "up-to-date" {
+        return Ok(unchanged(id, "up-to-date-no-new-generation"));
+    }
+    // Only a completed stage can reach publication. It adds entries without
+    // rebinding the original root, so the original entry stays available.
+    let volume = Volume::observe()?;
+    volume.writable()?;
+    let catalog = catalog::Transaction::begin()?;
+    require(
+        json::object(&catalog.data["generations"])?.len()
+            < crate::update_resources::BOOT_GENERATIONS,
+        "boot generation retention requires review",
+    )?;
+    root_rebind_boot::generations(&volume, &catalog.data)?;
+    catalog.recheck()?;
+    drop(catalog);
+    let cache = open_cache()?;
+    let kernels = match download(&check, cache.path()) {
+        Ok(kernels) => kernels,
+        Err(error) => return stage_failed(id, error),
+    };
+    authorize()?;
+    lock.recheck()?;
+    snapshot.recheck()?;
+    require(
+        json::sha256(rolling_update::inventory()?.as_bytes()) == check.review["inventory_sha256"],
+        "installed inventory changed while downloading the rolling transaction",
+    )?;
+    let staged = match prepare_generation(
+        id,
+        guard,
+        &check,
+        cache.path(),
+        &kernels,
+        lock,
+        authorize,
+        progress,
+    ) {
+        Ok(stage) => stage,
+        Err(error) => return stage_failed(id, error),
+    };
+    progress("finishing")?;
+    authorize()?;
+    lock.recheck()?;
+    require(
+        json::sha256(rolling_update::inventory()?.as_bytes()) == check.review["inventory_sha256"],
+        "installed package inventory changed before rolling publication",
+    )?;
+    let publication = staged.publish(id, guard, lock, authorize)?;
+    let receipt = value!({"schema":1,"source":"rolling","generation":id,"boot_id":expected["boot_id"],
+        "status":publication["status"]});
+    files::atomic_relative_retained(
+        guard.control(),
+        Path::new(RESULT),
+        &json::canonical(&receipt)?,
+        0o600,
+        Some(0),
+        true,
+        8192,
+    )?;
+    Ok(
+        value!({"generation":id,"status":publication["status"],"reboot_requested":false,
+        "installed_qualification":false}),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_review_binds_removals_across_refreshes() {
+        let mut review = value!({"packages":[],"removals":[{"name":"old","version":"1-1"}]});
+        let digest = review_digest(&review).unwrap();
+        review["checked_at"] = value!(123);
+        assert_eq!(review_digest(&review).unwrap(), digest);
+        review["removals"][0]["version"] = value!("1-2");
+        assert_ne!(review_digest(&review).unwrap(), digest);
+    }
+
+    #[test]
+    fn verifies_the_complete_inventory_after_replacements() {
+        let before = "old 1-1\nunchanged 9-2\nupgrade 1-1";
+        let review = value!({
+            "packages": [
+                {"name":"new","version":"2-1"},
+                {"name":"upgrade","version":"3-1"},
+            ],
+            "removals": [{"name":"old","version":"1-1"}],
+        });
+        assert!(verify_installed(before, "new 2-1\nunchanged 9-2\nupgrade 3-1", &review).is_ok());
+        assert!(verify_installed(before, "new 2-1\nold 1-1\nupgrade 3-1", &review).is_err());
+        assert!(verify_installed(before, "new 2-1\nupgrade 3-1", &review).is_err());
+        assert!(
+            verify_installed(
+                before,
+                "new 2-1\nold 1-1\nunchanged 9-2\nupgrade 3-1",
+                &review
+            )
+            .is_err()
+        );
+    }
+}

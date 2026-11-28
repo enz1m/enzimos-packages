@@ -80,7 +80,7 @@ fn run(args: &[String]) -> Result<Value> {
         ("delivery", "cancel") => &["id", "grant-sha256"],
         ("delivery", "status") => &["id"],
         ("fallback", "create") => &["id"],
-        ("update", "plan" | "apply") => &[],
+        ("update", "plan" | "apply" | "rolling-check" | "rolling-status") => &[],
         ("backup", "capture-stage-review" | "init" | "retain") => &[],
         ("backup-setup", "reset-uncertain") => &[],
         ("backup", "restore-system" | "restore-complete") => &["snapshot", "target-uuid"],
@@ -288,6 +288,12 @@ fn run(args: &[String]) -> Result<Value> {
             "status" => enzimos_policy::delivery_cancel::status(&options["id"]),
             _ => unreachable!(),
         };
+    }
+    if (scope, action) == ("update", "rolling-check") {
+        return enzimos_policy::rolling_update::check();
+    }
+    if (scope, action) == ("update", "rolling-status") {
+        return enzimos_policy::rolling_apply::status();
     }
     if (scope, action) == ("system", "status") {
         return enzimos_policy::system_query::system();
@@ -656,13 +662,35 @@ fn run(args: &[String]) -> Result<Value> {
             enzimos_policy::generation_confirmation::confirm_locked(&lock)
         }
         ("update", "apply") => {
-            enzimos_policy::update_apply_runtime::apply_locked_with_progress(&lock, &mut |phase| {
-                write_value(&value!({"phase":phase}))
-            })
+            let mut progress = |phase: &str| write_value(&value!({"phase":phase}));
+            match enzimos_policy::rolling_update::source()? {
+                enzimos_policy::rolling_update::Source::Tuf => {
+                    enzimos_policy::update_apply_runtime::apply_locked_with_progress(
+                        &lock,
+                        &mut progress,
+                    )
+                }
+                enzimos_policy::rolling_update::Source::Rolling => {
+                    enzimos_policy::rolling_apply::apply(
+                        &lock,
+                        &enzimos_policy::rolling_apply::review(&lock)?,
+                        &format!("api-{}", enzimos_platform::files::random_hex(16)?),
+                        &mut progress,
+                        &mut || lock.recheck(),
+                    )
+                }
+            }
         }
-        ("update", "plan") => Ok(enzimos_policy::update_plan::Plan::observe_locked(&lock)?
-            .document()
-            .clone()),
+        ("update", "plan") => match enzimos_policy::rolling_update::source()? {
+            enzimos_policy::rolling_update::Source::Rolling => {
+                enzimos_policy::rolling_apply::review(&lock)
+            }
+            enzimos_policy::rolling_update::Source::Tuf => {
+                Ok(enzimos_policy::update_plan::Plan::observe_locked(&lock)?
+                    .document()
+                    .clone())
+            }
+        },
         ("secure-boot", "sign") => enzimos_policy::secure_artifacts::sign_locked(
             std::path::Path::new(&options["source"]),
             None,

@@ -19,7 +19,6 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 unicode-general-category = "=1.1.0"
 rusqlite = { version = "=0.40.2", default-features = false, features = ["bundled", "backup", "hooks", "limits"] }
 
-[dev-dependencies]
 tempfile = "3"
 
 [[bin]]

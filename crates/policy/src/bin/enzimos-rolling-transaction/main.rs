@@ -1,0 +1,368 @@
+// SPDX-License-Identifier: MIT
+//! Resolve and conditionally commit the same prepared libalpm transaction.
+#![allow(
+    unsafe_code,
+    reason = "Narrow bindings to the system libalpm transaction API."
+)]
+
+mod alpm;
+
+use alpm::*;
+use enzimos_platform::{Error, Result, json, require};
+use serde_json::{Value, json as value};
+use std::{
+    ffi::{CStr, CString, c_char, c_uint, c_void},
+    fs,
+    io::{self, Write},
+    process::ExitCode,
+    ptr::{self, NonNull},
+};
+
+const MAX: usize = 2 * 1024 * 1024;
+
+struct Session(NonNull<Handle>);
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // SAFETY: This session owns the handle until drop; the release calls accept an idle handle.
+        unsafe {
+            alpm_trans_release(self.0.as_ptr());
+            alpm_release(self.0.as_ptr());
+        }
+    }
+}
+
+fn alpm_text(pointer: *const c_char) -> Result<String> {
+    require(!pointer.is_null(), "libalpm returned a missing field")?;
+    // SAFETY: Getters return NUL-terminated strings valid until the handle or process exits.
+    let text = unsafe { CStr::from_ptr(pointer) };
+    Ok(text
+        .to_str()
+        .map_err(|_| Error("invalid libalpm text".into()))?
+        .to_owned())
+}
+
+fn alpm_error(code: c_uint) -> String {
+    // SAFETY: libalpm accepts any error discriminant and returns a static diagnostic.
+    alpm_text(unsafe { alpm_strerror(code) }).unwrap_or_else(|_| "libalpm error".into())
+}
+
+fn c_string(s: &str) -> Result<CString> {
+    CString::new(s).map_err(|_| Error("NUL in Pacman configuration".into()))
+}
+
+unsafe extern "C" fn answer(_: *mut c_void, question: *mut Question) {
+    // SAFETY: All alpm question variants begin with a question kind and integer answer.
+    let question = unsafe { &mut *question };
+    question.answer = i32::from(matches!(question.kind, REPLACE_PKG | CONFLICT_PKG));
+}
+
+unsafe extern "C" fn log(_: *mut c_void, level: c_uint, format: *const c_char, args: *mut c_void) {
+    if level == LOG_ERROR {
+        let mut buffer = [0_u8; 4096];
+        // SAFETY: libalpm supplies the format and va_list for this callback invocation.
+        let count = unsafe { vsnprintf(buffer.as_mut_ptr().cast(), buffer.len(), format, args) };
+        if let Ok(count) = usize::try_from(count) {
+            let _ = writeln!(
+                io::stderr(),
+                "error: {}",
+                String::from_utf8_lossy(&buffer[..count.min(buffer.len() - 1)]).trim_end()
+            );
+        }
+    }
+}
+
+#[derive(Default)]
+struct Repo<'a> {
+    name: &'a str,
+    servers: Vec<(&'a str, bool)>,
+    database_optional: Option<bool>,
+}
+
+impl Session {
+    fn setup(configuration: &str, db: &str, gpg: &str, cache: &str, mode: &str) -> Result<Self> {
+        let mut err = 0;
+        // SAFETY: Initialize copies the paths; callbacks are static and use no context.
+        unsafe {
+            let handle = alpm_initialize(c"/".as_ptr(), c_string(db)?.as_ptr(), &mut err);
+            let s = Self(NonNull::new(handle).ok_or_else(|| Error(alpm_error(err)))?);
+            s.check(alpm_option_set_logcb(handle, log, ptr::null_mut()))?;
+            s.check(alpm_option_set_questioncb(handle, answer, ptr::null_mut()))?;
+            s.check(alpm_option_set_gpgdir(handle, c_string(gpg)?.as_ptr()))?;
+            s.check(alpm_option_add_cachedir(handle, c_string(cache)?.as_ptr()))?;
+            if mode != "commit" {
+                s.check(alpm_option_set_logfile(handle, c"/dev/null".as_ptr()))?;
+            }
+            s.configure(configuration, mode == "commit")?;
+            if mode == "commit" {
+                s.check(alpm_option_add_hookdir(
+                    handle,
+                    c"/run/rolling-inputs".as_ptr(),
+                ))?;
+            }
+            Ok(s)
+        }
+    }
+
+    fn check(&self, result: i32) -> Result<()> {
+        if result == 0 {
+            Ok(())
+        } else {
+            // SAFETY: The handle is live.
+            Err(Error(alpm_error(unsafe { alpm_errno(self.0.as_ptr()) })))
+        }
+    }
+
+    fn configure(&self, configuration: &str, commit: bool) -> Result<()> {
+        let handle = self.0.as_ptr();
+        let mut global = Repo::default();
+        let mut repos = Vec::<Repo<'_>>::new();
+        for line in configuration.lines() {
+            if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                if name != "options" {
+                    repos.push(Repo {
+                        name,
+                        ..Repo::default()
+                    });
+                }
+                continue;
+            }
+            let repo = repos.last_mut().unwrap_or(&mut global);
+            let (option, argument) = line.split_once(" = ").unwrap_or((line, ""));
+            match option {
+                "" => {}
+                "SigLevel" => match argument {
+                    "DatabaseRequired" => repo.database_optional = Some(false),
+                    "DatabaseOptional" => repo.database_optional = Some(true),
+                    "PackageRequired" | "PackageTrustedOnly" | "DatabaseTrustedOnly" => {}
+                    _ => return Err(Error(format!("Unsupported rolling SigLevel {argument}"))),
+                },
+                "Server" | "CacheServer" if !repo.name.is_empty() => {
+                    repo.servers.push((argument, option == "CacheServer"));
+                }
+                _ if repo.name.is_empty() => {
+                    let arg = c_string(argument)?;
+                    // SAFETY: The handle is live and each libalpm string setter copies its argument.
+                    self.check(unsafe {
+                        match option {
+                            "Architecture" => match argument {
+                                "auto" => alpm_option_add_architecture(handle, c"x86_64".as_ptr()),
+                                _ => alpm_option_add_architecture(handle, arg.as_ptr()),
+                            },
+                            "HookDir" => alpm_option_add_hookdir(handle, arg.as_ptr()),
+                            "DownloadUser" => alpm_option_set_sandboxuser(handle, arg.as_ptr()),
+                            "NoExtract" => alpm_option_add_noextract(handle, arg.as_ptr()),
+                            "NoUpgrade" => alpm_option_add_noupgrade(handle, arg.as_ptr()),
+                            "CheckSpace" => alpm_option_set_checkspace(handle, 1),
+                            "ParallelDownloads" => {
+                                let count = argument
+                                    .parse()
+                                    .map_err(|_| Error("Invalid ParallelDownloads".into()))?;
+                                alpm_option_set_parallel_downloads(handle, count)
+                            }
+                            "DisableDownloadTimeout" => {
+                                alpm_option_set_disable_dl_timeout(handle, 1)
+                            }
+                            "DisableSandbox" => {
+                                self.check(alpm_option_set_disable_sandbox_filesystem(handle, 1))?;
+                                alpm_option_set_disable_sandbox_syscalls(handle, 1)
+                            }
+                            "DisableSandboxFilesystem" => {
+                                alpm_option_set_disable_sandbox_filesystem(handle, 1)
+                            }
+                            "DisableSandboxSyscalls" => {
+                                alpm_option_set_disable_sandbox_syscalls(handle, 1)
+                            }
+                            "LogFile" if commit => alpm_option_set_logfile(handle, arg.as_ptr()),
+                            "LogFile" | "CacheDir" | "RootDir" | "DBPath" | "GPGDir"
+                            | "HoldPkg" | "LocalFileSigLevel" | "RemoteFileSigLevel" | "Color"
+                            | "ILoveCandy" | "NoProgressBar" | "VerbosePkgLists"
+                            | "CleanMethod" => 0,
+                            "UseSyslog" => {
+                                return Err(Error(
+                                    "Rolling updates require Pacman without UseSyslog".into(),
+                                ));
+                            }
+                            _ => {
+                                return Err(Error(format!(
+                                    "Unsupported rolling Pacman option {option}"
+                                )));
+                            }
+                        }
+                    })?;
+                }
+                "Usage" if argument == "All" => {}
+                _ => {
+                    return Err(Error(format!(
+                        "Unsupported rolling repository option {option}"
+                    )));
+                }
+            }
+        }
+        for repo in repos {
+            let mut siglevel = SIG_PACKAGE | SIG_DATABASE;
+            if repo
+                .database_optional
+                .or(global.database_optional)
+                .unwrap_or(true)
+            {
+                siglevel |= SIG_DATABASE_OPTIONAL;
+            }
+            let name = c_string(repo.name)?;
+            // SAFETY: The handle owns the registered database and libalpm copies each server URL.
+            unsafe {
+                let db = alpm_register_syncdb(handle, name.as_ptr(), siglevel);
+                if db.is_null() {
+                    return self.check(-1);
+                }
+                for (url, cache) in repo.servers {
+                    let url = c_string(url)?;
+                    self.check(if cache {
+                        alpm_db_add_cache_server(db, url.as_ptr())
+                    } else {
+                        alpm_db_add_server(db, url.as_ptr())
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn package_rows(mut list: *mut List, additions: bool) -> Result<Vec<Value>> {
+    let mut rows = std::collections::BTreeMap::new();
+    while let Some(node) = NonNull::new(list) {
+        // SAFETY: The prepared transaction owns this libalpm list and its packages.
+        let (name, row, next) = unsafe {
+            let node = node.as_ref();
+            let name = alpm_text(alpm_pkg_get_name(node.data))?;
+            let version = alpm_text(alpm_pkg_get_version(node.data))?;
+            let row = if additions {
+                let db = alpm_pkg_get_db(node.data);
+                require(!db.is_null(), "rolling package has no source database")?;
+                let repo = alpm_text(alpm_db_get_name(db))?;
+                let sha256 = alpm_text(alpm_pkg_get_sha256sum(node.data))?;
+                require(
+                    sha256.len() == 64
+                        && sha256
+                            .bytes()
+                            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')),
+                    "rolling package has no valid archive hash",
+                )?;
+                value!({"name":name,"version":version,"repo":repo,"sha256":sha256})
+            } else {
+                value!({"name":name,"version":version})
+            };
+            (name, row, node.next)
+        };
+        require(
+            rows.insert(name, row).is_none(),
+            "duplicate package in rolling transaction",
+        )?;
+        require(
+            rows.len() <= 16384,
+            "rolling transaction package count bound",
+        )?;
+        list = next;
+    }
+    Ok(rows.into_values().collect())
+}
+
+fn same_transaction(plan: &Value, review: &Value) -> bool {
+    plan["packages"] == review["packages"] && plan["removals"] == review["removals"]
+}
+
+fn run() -> Result<ExitCode> {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let [mode, conf, db, gpg, cache, expected] = args.as_slice() else {
+        return Err(Error(
+            "Expected mode, configuration, DB, keyring, cache and review paths".into(),
+        ));
+    };
+    require(
+        matches!(mode.as_str(), "resolve" | "download" | "commit"),
+        "Unknown rolling transaction mode",
+    )?;
+    // Private service umasks otherwise prevent Pacman's configured download user from traversing its output directory.
+    unsafe { libc::umask(0o022) };
+    let configuration = fs::read_to_string(conf)?;
+    let session = Session::setup(&configuration, db, gpg, cache, mode)?;
+    let handle = session.0.as_ptr();
+    let flags = if mode == "download" { DOWNLOAD_ONLY } else { 0 };
+    // SAFETY: The transaction is prepared, compared and committed on the same open handle.
+    unsafe {
+        session.check(alpm_trans_init(handle, flags))?;
+        session.check(alpm_sync_sysupgrade(handle, 0))?;
+        let mut diagnostics = ptr::null_mut();
+        if let Err(error) = session.check(alpm_trans_prepare(handle, &mut diagnostics)) {
+            eprintln!("Cannot prepare rolling transaction: {}", error.0);
+            return Ok(ExitCode::from(3));
+        }
+        let plan = value!({
+            "packages": package_rows(alpm_trans_get_add(handle), true)?,
+            "removals": package_rows(alpm_trans_get_remove(handle), false)?,
+        });
+        for name in configuration
+            .lines()
+            .filter_map(|line| line.strip_prefix("HoldPkg = "))
+        {
+            require(
+                !json::array(&plan["removals"])?
+                    .iter()
+                    .any(|r| r["name"] == name),
+                &format!("Rolling transaction would remove held package {name}"),
+            )?;
+        }
+        if mode == "resolve" {
+            io::stdout().write_all(&json::canonical(&plan)?)?;
+        } else {
+            let review = json::decode(&fs::read(expected)?, MAX)?;
+            if !same_transaction(&plan, &review) {
+                eprintln!("Rolling transaction differs from the reviewed additions or removals");
+                return Ok(ExitCode::from(4));
+            }
+            session.check(alpm_trans_commit(handle, &mut diagnostics))?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("error: {}", error.0);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binds_archive_repository_version_and_removal_lists() {
+        let plan = value!({
+            "packages": [{"name":"new","version":"2-1","repo":"extra","sha256":"reviewed"}],
+            "removals": [{"name":"old","version":"1-1"}],
+        });
+        let mut review = plan.clone();
+        review["checked_at"] = value!(123);
+        assert!(same_transaction(&plan, &review));
+
+        for (pointer, changed) in [
+            ("/packages/0/sha256", value!("different")),
+            ("/packages/0/repo", value!("core")),
+            ("/packages/0/version", value!("3-1")),
+            ("/removals/0/version", value!("1-2")),
+            ("/removals/0/name", value!("other")),
+            ("/removals", value!([])),
+            ("/removals", Value::Null),
+        ] {
+            let mut changed_review = review.clone();
+            *changed_review.pointer_mut(pointer).unwrap() = changed;
+            assert!(!same_transaction(&plan, &changed_review), "{pointer}");
+        }
+    }
+}

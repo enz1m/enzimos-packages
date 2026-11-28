@@ -245,12 +245,30 @@ pub(crate) fn validate(record: &Value) -> Result<()> {
                 && sha(&r["local_snapshot"])
         }
         Some("update-apply") => {
-            fields(r, "generation status reboot_requested")?;
+            let failed = r["status"] == "failed-no-change";
+            fields(
+                r,
+                if failed {
+                    "generation status message reboot_requested"
+                } else {
+                    "generation status reboot_requested"
+                },
+            )?;
             r["generation"] == format!("api-{}", record["request_id"].as_str().unwrap_or(""))
-                && matches!(
-                    r["status"].as_str(),
-                    Some("up-to-date" | "prepared-not-rebooted")
-                )
+                && (if failed {
+                    r["message"].as_str().is_some_and(|message| {
+                        !message.is_empty()
+                            && message.len() <= 1024
+                            && !message.chars().any(char::is_control)
+                    })
+                } else {
+                    matches!(
+                        r["status"].as_str(),
+                        Some(
+                            "up-to-date" | "prepared-not-rebooted" | "postponed" | "review-changed"
+                        )
+                    )
+                })
                 && r["reboot_requested"] == false
         }
         Some("recovery-prepare") => {
