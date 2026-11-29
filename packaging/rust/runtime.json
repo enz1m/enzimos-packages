@@ -128,13 +128,17 @@
       "target": "usr/share/libalpm/hooks/05-enzimos-owner-boot.hook",
       "mode": 420
     },
-    "packaging/rust/root/usr/lib/enzimos-native/enzimos-owner-boot-guard": {
-      "target": "usr/lib/enzimos-native/enzimos-owner-boot-guard",
-      "mode": 493
-    },
     "packaging/rust/root/etc/dkms/framework.conf.d/65-enzimos-owner.conf": {
       "target": "etc/dkms/framework.conf.d/65-enzimos-owner.conf",
       "mode": 420
+    },
+    "packaging/rust/root/usr/lib/systemd/system/enzimos-recovery-console-request.service": {
+      "target": "usr/lib/systemd/system/enzimos-recovery-console-request.service",
+      "mode": 420
+    },
+    "packaging/rust/root/usr/share/libalpm/scripts/enzimos-owner-boot-guard": {
+      "target": "usr/share/libalpm/scripts/enzimos-owner-boot-guard",
+      "mode": 493
     }
   }
 }

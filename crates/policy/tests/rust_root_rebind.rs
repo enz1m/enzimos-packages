@@ -191,3 +191,33 @@ fn fixture() -> Texts {
 fn owners() -> RecoveryOwners {
     RecoveryOwners::from_records(&BTreeMap::new(), &BTreeMap::new()).expect("test fixture")
 }
+#[test]
+fn rebind_admits_only_owner_signed_console_recovery() {
+    let plan = |console: &str| {
+        let mut files = fixture();
+        files.insert(
+            "loader/entries/enzimos-recovery-console.conf".into(),
+            console.into(),
+        );
+        plan::redirect(
+            &catalog::empty(FS).expect("test fixture"),
+            &root("root", 256, FS),
+            &root("fallback", 300, TARGET),
+            &files,
+            Some(&declaration()),
+            &owners(),
+            |s| Ok(s.into()),
+        )
+        .map(|_| ())
+    };
+    let request = enzimos_policy::secure_recovery::CONSOLE_REQUEST;
+    let signed = format!(
+        "title enzimOS Command-line recovery\n# enzimos-source-linux /vmlinuz-linux\n# enzimos-source-initrd /initramfs-linux.img\noptions root=UUID={FS} quiet {request}\nuki /enzimos/secure-boot/{}.efi\n",
+        "a".repeat(64)
+    );
+    assert!(plan(&signed).is_ok());
+    let unsigned = format!(
+        "title enzimOS Command-line recovery\nlinux /vmlinuz-linux\ninitrd /initramfs-linux.img\noptions root=UUID={FS} quiet {request}\n"
+    );
+    assert!(plan(&unsigned).is_err());
+}

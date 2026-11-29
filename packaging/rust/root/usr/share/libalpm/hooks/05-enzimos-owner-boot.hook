@@ -34,5 +34,5 @@ Target = etc/mkinitcpio.conf
 [Action]
 Description = Check signed boot publication authority
 When = PreTransaction
-Exec = /usr/lib/enzimos-native/enzimos-owner-boot-guard
+Exec = /usr/share/libalpm/scripts/enzimos-owner-boot-guard
 AbortOnFail

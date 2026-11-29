@@ -258,6 +258,25 @@ pub fn redirect<F: FnMut(&str) -> Result<String>>(
             "recovery environment entry must boot its own image without a root",
         )?;
     }
+    // Owner-signed command-line recovery follows the default entry; its boot
+    // service signs it again for the new default at the next boot.
+    if let Some(console) = files.get("loader/entries/enzimos-recovery-console.conf") {
+        require(
+            expected_uefi.insert("enzimos-recovery-console.conf".into()),
+            "ambiguous console recovery owner",
+        )?;
+        let fields = boot_entries::fields(console, false)?;
+        require(
+            fields
+                .get("uki")
+                .is_some_and(|uki| uki.starts_with("/enzimos/secure-boot/"))
+                && fields.get("options").is_some_and(|s| {
+                    s.ends_with(crate::secure_recovery::CONSOLE_REQUEST)
+                        && !s.contains("enzimos.pcr-policy=")
+                }),
+            "console recovery entry must be an owner-signed recovery request",
+        )?;
+    }
     let mut after = before.clone();
     let mut patches = Texts::new();
     let mut affected = Vec::new();

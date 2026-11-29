@@ -251,6 +251,7 @@ pub mod secure_loader_refresh;
 pub mod secure_modules;
 pub mod secure_owner_source;
 pub mod secure_pcr;
+pub mod secure_recovery;
 pub mod settings_command;
 mod settings_file;
 pub mod signed_entry;

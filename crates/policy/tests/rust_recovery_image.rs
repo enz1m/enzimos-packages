@@ -46,3 +46,23 @@ fn publication_is_ordered_and_independent_boot_observation_keeps_first_receipt()
     changed["observations"]["uefi"]["latest"]["boot_id"] = ready["created_boot"].clone();
     assert!(image::validate(&changed, id).is_err());
 }
+
+#[test]
+fn packaged_resources_keep_the_measured_native_directory_executable_only() {
+    // The recovery image measures every `enzimos-*` member of this directory
+    // as a native executable, so a packaged script there stops its build.
+    let spec: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../packaging/rust/runtime.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    for resource in spec["resources"].as_object().unwrap().values() {
+        let target = resource["target"].as_str().unwrap();
+        if let Some(name) = target.strip_prefix("usr/lib/enzimos-native/") {
+            assert!(name.ends_with(".conf"), "{target}");
+        }
+    }
+}

@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+# Pulled in only by the owner-signed command-line recovery entry, which cannot
+# set the boot menu's recovery variable. Selects the authenticated console
+# before Plymouth, the display manager or the console unit starts.
+[Unit]
+Description=Select command-line recovery from the signed boot entry
+DefaultDependencies=no
+ConditionKernelCommandLine=enzimos.boot-request=recovery-console
+Before=enzimos-recovery-mode.service plymouth-start.service greetd.service enzimos-recovery-console.service systemd-user-sessions.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/install -m 0644 /dev/null /run/enzimos-recovery-console

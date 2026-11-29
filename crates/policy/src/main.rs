@@ -71,7 +71,10 @@ fn run(args: &[String]) -> Result<Value> {
         ("lifecycle", "plan") => &["inventory", "keep-good"],
         ("authority", "check" | "refresh" | "refresh-auto" | "hook") => &[],
         ("secure-boot", "sign") => &["source"],
-        ("secure-boot", "status" | "create-key" | "enroll-db" | "enable" | "abandon") => &[],
+        (
+            "secure-boot",
+            "status" | "create-key" | "enroll-db" | "enable" | "abandon" | "recovery-entries",
+        ) => &[],
         ("secure-boot", "build-uki") => &["kernel", "initrd", "options", "destination"],
         ("disk-unlock", "status") => &[],
         ("disk-unlock", "set") => &["mode"],
@@ -345,6 +348,9 @@ fn run(args: &[String]) -> Result<Value> {
     }
     if scope == "maintenance" {
         return enzimos_policy::maintenance::maintain(action);
+    }
+    if (scope, action) == ("secure-boot", "recovery-entries") {
+        return enzimos_policy::secure_recovery::publish_entries();
     }
     if (scope, action) == ("secure-boot", "create-key") {
         return enzimos_policy::secure_boot::create_key();
