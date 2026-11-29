@@ -694,7 +694,7 @@ pub fn enable_locked(lock: &files::Lock) -> Result<Value> {
             }
             Ok(())
         };
-        let wrapped = wrap_inner(&text, lock, &mut || permission(), true)?;
+        let wrapped = wrap_inner(&text, lock, &mut || permission(), true, None)?;
         wrapped.require_original_entry(&text, &mut || permission())?;
         let rewritten = wrapped.text(&mut || permission())?.to_owned();
         let mut rows = entries.borrow_mut();

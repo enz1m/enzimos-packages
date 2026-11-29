@@ -22,6 +22,7 @@ use std::{
 };
 struct Runtime<'a> {
     source: &'a Stage,
+    os_release: Option<Vec<u8>>,
     authorize: &'a mut dyn FnMut() -> Result<()>,
     snapshot: Snapshot,
     registry: Transaction,
@@ -43,6 +44,12 @@ impl Runtime<'_> {
     fn verify(&mut self) -> Result<()> {
         (self.authorize)()?;
         self.source.recheck()?;
+        if let Some(os_release) = &self.os_release {
+            require(
+                self.source.os_release()? == *os_release,
+                "generation os-release changed during boot publication",
+            )?;
+        }
         self.owner.recheck()?;
         self.snapshot.recheck()?;
         self.registry.recheck()?;
@@ -298,6 +305,10 @@ fn publish(
     )?;
     let owner = crate::secure_owner_source::Owner::observe()?;
     let certificate = owner.certificate_hash();
+    let os_release = certificate
+        .as_ref()
+        .map(|_| source.os_release())
+        .transpose()?;
     let mut intent = value!({"schema":1,"generation":generation,"phase":"intent","created_boot":operation::boot_id()?,"filesystem_uuid":snapshot.guard.configuration["filesystem_uuid"],"material":source.material,
         "bios_before":metadata["limine/limine.conf"],"defaults_before":metadata["loader/loader.conf"],"certificate_sha256":certificate});
     if trial {
@@ -349,6 +360,7 @@ fn publish(
     let receipt_shape = (m.dev(), m.ino(), m.mode(), m.uid(), m.gid());
     let mut runtime = Runtime {
         source,
+        os_release,
         authorize,
         snapshot,
         registry,
@@ -435,8 +447,12 @@ fn publish(
         runtime.verify()?;
         // The signer checks its held inputs and authorization while copying.
         // Recheck the whole generation before writing the entry that selects it.
-        let signed =
-            signed_entry::wrap_retained_authorized(&unsigned[&name], lock, runtime.authorize)?;
+        let signed = signed_entry::wrap_with_os_release(
+            &unsigned[&name],
+            lock,
+            runtime.authorize,
+            runtime.os_release.as_deref(),
+        )?;
         let text = signed.text(runtime.authorize)?;
         require(
             text == entries[&name],

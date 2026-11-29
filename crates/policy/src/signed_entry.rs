@@ -121,18 +121,19 @@ impl Binding {
         self.initrd.recheck()?;
         self.owner.recheck()
     }
-    fn verify(&self) -> Result<crate::boot_volume::Artifact> {
+    fn verify(&self, os_release: Option<&[u8]>) -> Result<crate::boot_volume::Artifact> {
         self.recheck()?;
         let output = self.volume.artifact(
             Path::new(self.relative.trim_start_matches('/')),
             256 * 1024 * 1024,
         )?;
         let bytes = files::read_file(&output.file, 256 * 1024 * 1024, Some(0), true)?;
-        secure_artifacts::verify_payload(
+        secure_artifacts::verify_payload_with_os_release(
             &bytes,
             &self.kernel.sha,
             &self.initrd.sha,
             &self.options,
+            os_release,
         )?;
         let cert = memfile::sealed(
             "enzimos-entry-certificate",
@@ -224,7 +225,7 @@ pub fn retain(fields: &Fields) -> Result<Option<Verification>> {
         fields.get("uki") == Some(&binding.relative),
         "signed boot entry binding mismatch",
     )?;
-    let output = binding.verify()?;
+    let output = binding.verify(None)?;
     Ok(Some(Verification { binding, output }))
 }
 /// [`retain`] without keeping the verification.
@@ -394,13 +395,24 @@ pub fn wrap_retained_authorized(
     lock: &files::Lock,
     authorize: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Wrapped> {
-    wrap_inner(text, lock, authorize, false)
+    wrap_with_os_release(text, lock, authorize, None)
 }
+
+pub(crate) fn wrap_with_os_release(
+    text: &str,
+    lock: &files::Lock,
+    authorize: &mut dyn FnMut() -> Result<()>,
+    os_release: Option<&[u8]>,
+) -> Result<Wrapped> {
+    wrap_inner(text, lock, authorize, false, os_release)
+}
+
 fn wrap_inner(
     text: &str,
     lock: &files::Lock,
     authorize: &mut dyn FnMut() -> Result<()>,
     preparing_owner: bool,
+    os_release: Option<&[u8]>,
 ) -> Result<Wrapped> {
     operation::root_only()?;
     let authorization = std::cell::RefCell::new(authorize);
@@ -464,6 +476,7 @@ fn wrap_inner(
                 &binding.kernel.path,
                 &binding.initrd.path,
                 &binding.options,
+                os_release,
                 &destination,
                 lock,
                 &mut || {
@@ -482,7 +495,7 @@ fn wrap_inner(
         })?;
     }
     permission()?;
-    let verified = binding.verify()?;
+    let verified = binding.verify(os_release)?;
     permission()?;
     if let Some(uki) = &created {
         require(
@@ -527,7 +540,7 @@ pub fn render_existing(text: &str) -> Result<String> {
         return Ok(text.into());
     }
     let binding = Binding::observe(&fields)?;
-    binding.verify()?;
+    binding.verify(None)?;
     rewrite(text, &binding.relative)
 }
 

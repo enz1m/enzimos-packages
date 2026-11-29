@@ -659,9 +659,15 @@ pub(crate) fn build_uki_retained_locked(
     destination: &Path,
     operation: &files::Lock,
 ) -> Result<Uki> {
-    build_uki_retained_authorized(kernel, initrd, options, destination, operation, &mut || {
-        operation.recheck()
-    })
+    build_uki_retained_authorized(
+        kernel,
+        initrd,
+        options,
+        None,
+        destination,
+        operation,
+        &mut || operation.recheck(),
+    )
 }
 /// Fresh caller authorization accompanies preparation, original source copying,
 /// assembly, signing and the retained no-replace publication. Revocation after
@@ -670,6 +676,7 @@ pub(crate) fn build_uki_retained_authorized(
     kernel: &Path,
     initrd: &Path,
     options: &str,
+    os_release: Option<&[u8]>,
     destination: &Path,
     _operation: &files::Lock,
     authorize: &mut dyn FnMut() -> Result<()>,
@@ -720,6 +727,18 @@ pub(crate) fn build_uki_retained_authorized(
     initrd_copy.recheck(&mut || permission())?;
     let command = format!("@{}", stage.path("cmdline")?);
     let unsigned = stage.path("unsigned.efi")?;
+    let release = os_release.map_or_else(
+        || files::read(Path::new("/etc/os-release"), 16384, Some(0), false),
+        |content| Ok(content.to_vec()),
+    )?;
+    files::atomic(
+        &stage.path.join("os-release"),
+        &release,
+        0o600,
+        Some(0),
+        false,
+    )?;
+    let os_release_path = format!("@{}", stage.path("os-release")?);
     // ukify launches systemd-measure in a child that closes inherited file descriptors.
     let kernel_path = stage.path("kernel")?;
     let initrd_path = stage.path("initrd.img")?;
@@ -732,7 +751,7 @@ pub(crate) fn build_uki_retained_authorized(
         "--cmdline",
         &command,
         "--os-release",
-        "@/etc/os-release",
+        &os_release_path,
         "--output",
         &unsigned,
     ];
@@ -752,7 +771,6 @@ pub(crate) fn build_uki_retained_authorized(
             crate::secure_pcr::PHASES,
         ]);
     }
-    files::read(Path::new("/etc/os-release"), 16384, Some(0), false)?;
     permission()?;
     let result = process::run(
         "/usr/lib/systemd/ukify",
@@ -778,7 +796,7 @@ pub(crate) fn build_uki_retained_authorized(
     })?;
     signed_source.check()?;
     let body = files::read_file(&signed_source.file, MAX as usize, Some(0), true)?;
-    verify_payload(&body, &kernel.sha, &initrd.sha, options)?;
+    verify_payload_with_os_release(&body, &kernel.sha, &initrd.sha, options, Some(&release))?;
     kernel.check()?;
     initrd.check()?;
     owner.recheck()?;
@@ -810,7 +828,25 @@ pub(crate) fn build_uki_retained_authorized(
 ///
 /// Fails when a section is missing or differs from the reviewed inputs.
 pub fn verify_payload(body: &[u8], kernel: &str, initrd: &str, options: &str) -> Result<()> {
+    verify_payload_with_os_release(body, kernel, initrd, options, None)
+}
+
+pub(crate) fn verify_payload_with_os_release(
+    body: &[u8],
+    kernel: &str,
+    initrd: &str,
+    options: &str,
+    os_release: Option<&[u8]>,
+) -> Result<()> {
     let sections = pe::sections(body)?;
+    if let Some(expected) = os_release {
+        require(
+            sections
+                .get(".osrel")
+                .is_some_and(|bytes| bytes.strip_suffix(b"\0").unwrap_or(bytes) == expected),
+            "UKI os-release differs from signed build input",
+        )?;
+    }
     let command = sections
         .get(".cmdline")
         .ok_or_else(|| Error("UKI command line missing".into()))?;

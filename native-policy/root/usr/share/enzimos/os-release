@@ -1,5 +1,5 @@
 NAME="enzimOS"
-PRETTY_NAME="enzimOS (development)"
+PRETTY_NAME="enzimOS"
 ID=enzimos
 ID_LIKE=arch
 BUILD_ID=rolling

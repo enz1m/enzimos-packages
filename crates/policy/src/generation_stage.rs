@@ -233,6 +233,15 @@ impl Stage {
         }
         Ok(())
     }
+    pub(crate) fn os_release(&self) -> Result<Vec<u8>> {
+        let etc = files::directory_relative(&self.root, Path::new("etc"), Some(0))?;
+        let file = files::open_relative(&etc, Path::new("os-release"))?;
+        require(
+            mount_identity::id(file.as_fd(), true)? == mount_identity::id(self.root.as_fd(), true)?,
+            "generation os-release crosses another mount",
+        )?;
+        files::read_file(&file, 16384, Some(0), false)
+    }
     pub(crate) fn filesystem_uuid(&self) -> &Value {
         &self.filesystem["filesystem_uuid"]
     }
