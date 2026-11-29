@@ -26,12 +26,17 @@ pub(crate) const LOADERS: [(&str, &str); 4] = [
         "/usr/share/enzimos-boot/select-entry.efi",
     ),
 ];
-pub(crate) fn validate(record: &Value) -> Result<()> {
+const SHIM_SECOND_STAGE: (&str, &str) = (
+    "EFI/enzimos/grubx64.efi",
+    "/usr/lib/systemd/boot/efi/systemd-bootx64.efi",
+);
+
+fn validate(record: &Value, loaders: &[(&str, &str)]) -> Result<()> {
     let rows = record
         .as_object()
         .ok_or_else(|| enzimos_platform::Error("loader receipt object".into()))?;
     require(
-        rows.len() == LOADERS.len() && LOADERS.iter().all(|(name, _)| rows.contains_key(*name)),
+        rows.len() == loaders.len() && loaders.iter().all(|(name, _)| rows.contains_key(*name)),
         "owner loader receipt exact destinations",
     )?;
     for row in rows.values() {
@@ -67,6 +72,10 @@ pub(crate) fn refresh_authorized(
     let Some(material) = owner.material() else {
         return Ok(());
     };
+    let mut loaders = LOADERS.to_vec();
+    if owner.uses_shim() {
+        loaders.push(SHIM_SECOND_STAGE);
+    }
     let mask = Path::new("/etc/systemd/system/systemd-boot-update.service");
     require(
         std::fs::symlink_metadata(mask)?.file_type().is_symlink()
@@ -100,12 +109,12 @@ pub(crate) fn refresh_authorized(
         })
         .transpose()?;
     if let Some(previous) = &previous {
-        validate(previous)?;
+        validate(previous, &loaders)?;
     }
     let root = files::directory(Path::new("/"), Some(0))?;
     let root_mount = mount_identity::id(root.as_fd(), true)?;
     let mut result = BTreeMap::new();
-    for (name, path) in LOADERS {
+    for &(name, path) in &loaders {
         authorize()?;
         lock.recheck()?;
         volume.writable()?;
@@ -184,7 +193,7 @@ pub(crate) fn refresh_authorized(
     }
     owner.recheck()?;
     let record = value!(result);
-    validate(&record)?;
+    validate(&record, &loaders)?;
     authorize()?;
     lock.recheck()?;
     if let Some(original) = &previous_file {

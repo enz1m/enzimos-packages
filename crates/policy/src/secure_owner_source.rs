@@ -13,6 +13,7 @@ use std::{
 };
 pub(crate) struct Owner {
     enabled: bool,
+    shim: bool,
     firmware: Value,
     control: File,
     control_shape: Value,
@@ -31,12 +32,16 @@ fn shape(file: &File) -> Result<Value> {
         value!({"inode":[m.dev(),m.ino(),m.mode(),m.uid(),m.gid()],"mount":mount_identity::id(file.as_fd(),true)?}),
     )
 }
-fn database() -> Result<Option<String>> {
+fn database(shim: bool) -> Result<Option<String>> {
     if secure_boot::firmware()?["uefi"] == false {
         return Ok(None);
     }
     Ok(files::read_optional(
-        &Path::new(secure_boot::EFI).join(secure_boot::DB),
+        &Path::new(secure_boot::EFI).join(if shim {
+            secure_boot::MOK
+        } else {
+            secure_boot::DB
+        }),
         1024 * 1024,
         Some(0),
         false,
@@ -55,12 +60,14 @@ impl Owner {
     #[allow(unsafe_code, reason = "Linux syscall ABI (getrlimit, prctl).")]
     fn observe_inner(required: bool) -> Result<Self> {
         operation::root_only()?;
-        let enabled = secure_boot::configured()?;
+        let mode = secure_boot::mode()?;
+        let enabled = mode.is_some();
         let firmware = secure_boot::firmware()?;
         let control = files::directory(Path::new(operation::CONTROL), Some(0))?;
         let control_shape = shape(&control)?;
         let mut this = Self {
             enabled,
+            shim: mode.as_deref() == Some("shim-mok-uki"),
             firmware,
             control,
             control_shape,
@@ -88,8 +95,25 @@ impl Owner {
                 directory_shape["mount"] == this.control_shape["mount"],
                 "owner credential directory cannot cross another mount",
             )?;
+            let pending = !enabled
+                && files::optional_relative(&directory, Path::new(secure_boot::MOK_PREPARE))?
+                    .is_some();
+            if pending {
+                require(
+                    secure_boot::enforcing_shim()?,
+                    "initial MOK signing requires an enforcing shim boot",
+                )?;
+                this.shim = true;
+            }
             let names = if enabled {
                 &["owner.key", "owner.crt", "owner.cer", "config.json"][..]
+            } else if pending {
+                &[
+                    "owner.key",
+                    "owner.crt",
+                    "owner.cer",
+                    secure_boot::MOK_PREPARE,
+                ][..]
             } else {
                 &["owner.key", "owner.crt", "owner.cer"][..]
             };
@@ -114,10 +138,17 @@ impl Owner {
                 )?;
                 this.files.push((name, file, files::identity(&m)));
             }
-            this.database = database()?;
-            this.material = Some(secure_boot::credentials_at(Path::new(
-                secure_boot::DIRECTORY,
-            ))?);
+            this.database = database(this.shim)?;
+            let path = Path::new(secure_boot::DIRECTORY);
+            this.material = Some(if this.shim {
+                let credentials = Material::load(path, 0)?;
+                if enabled {
+                    secure_boot::require_mok(&credentials.der)?;
+                }
+                credentials
+            } else {
+                secure_boot::credentials_at(path)?
+            });
             this.directory = Some((directory, directory_shape));
         }
         this.recheck()?;
@@ -127,8 +158,9 @@ impl Owner {
         self.recheck_credentials()?;
         if self.directory.is_some() {
             require(
-                database()? == self.database,
-                "original enrolled firmware database changed",
+                database(self.shim)? == self.database
+                    && (!self.shim || secure_boot::enforcing_shim()?),
+                "original owner boot trust changed",
             )?;
         }
         Ok(())
@@ -203,7 +235,7 @@ impl Owner {
         )?;
         self.recheck_material()?;
         require(
-            database()? == self.database,
+            !self.shim && database(false)? == self.database,
             "original firmware database changed during policy transition",
         )?;
         let directory = &self
@@ -232,6 +264,10 @@ impl Owner {
     }
     pub(crate) fn material(&self) -> Option<&Material> {
         self.material.as_ref()
+    }
+
+    pub(crate) fn uses_shim(&self) -> bool {
+        self.shim
     }
     pub(crate) fn identity(&self) -> Result<Value> {
         self.recheck()?;

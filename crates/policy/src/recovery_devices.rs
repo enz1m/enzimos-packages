@@ -5,7 +5,7 @@ use enzimos_platform::{Error, Result, files, require};
 use std::{
     collections::BTreeSet,
     ffi::CString,
-    fs::File,
+    fs::{File, Metadata},
     os::{
         fd::{AsFd, AsRawFd, FromRawFd},
         unix::fs::MetadataExt,
@@ -121,6 +121,12 @@ impl Block {
         Ok(block)
     }
     pub(crate) fn by_uuid(uuid: &str, fat: bool) -> Result<Self> {
+        Self::by_uuid_role(uuid, fat, false)
+    }
+    pub(crate) fn by_mounted_luks_uuid(uuid: &str) -> Result<Self> {
+        Self::by_uuid_role(uuid, false, true)
+    }
+    fn by_uuid_role(uuid: &str, fat: bool, mounted: bool) -> Result<Self> {
         if fat {
             crate::recovery_records::fat_uuid(uuid)?;
         } else {
@@ -141,7 +147,7 @@ impl Block {
             paths.len() == 1,
             "unique UUID-selected recovery block required",
         )?;
-        Self::open(Path::new(paths[0]))
+        Self::open_role(Path::new(paths[0]), mounted)
     }
     pub(crate) fn open(path: &Path) -> Result<Self> {
         Self::open_role(path, false)
@@ -239,10 +245,31 @@ impl Block {
         )
     }
     pub(crate) fn recheck(&self) -> Result<()> {
+        self.recheck_with(|metadata| files::identity(metadata) == self.identity)
+    }
+    pub(crate) fn recheck_luks_write(&self) -> Result<()> {
+        // Writing a LUKS header updates the device inode timestamps.
+        let (dev, ino, len, _, _, _, _, mode, uid, gid, links) = self.identity;
+        self.recheck_with(|metadata| {
+            (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.len(),
+                metadata.mode(),
+                metadata.uid(),
+                metadata.gid(),
+                metadata.nlink(),
+            ) == (dev, ino, len, mode, uid, gid, links)
+        })
+    }
+    fn recheck_with(&self, same_inode: impl Fn(&Metadata) -> bool) -> Result<()> {
+        let held = self.file.metadata()?;
         let named = std::fs::symlink_metadata(&self.path)?;
         require(
-            files::identity(&self.file.metadata()?) == self.identity
-                && files::identity(&named) == self.identity
+            same_inode(&held)
+                && same_inode(&named)
+                && (libc::major(held.rdev()), libc::minor(held.rdev())) == self.device
+                && named.rdev() == held.rdev()
                 && topology::observe(&[self.device])? == self.graph,
             "recovery device node or backing disk replaced",
         )

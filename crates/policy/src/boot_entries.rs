@@ -128,6 +128,12 @@ pub fn number(text: &str, title: &str) -> Result<usize> {
     Ok(found[0])
 }
 pub(crate) fn efi_string(body: &[u8]) -> Result<String> {
+    let text = efi_text(body)?;
+    require(!text.contains(['/', '\\']), "EFI entry identifier")?;
+    Ok(text)
+}
+
+pub(crate) fn efi_text(body: &[u8]) -> Result<String> {
     require(
         body.len() > 4 && body.len() <= 8192 && (body.len() - 4).is_multiple_of(2),
         "EFI loader string size",
@@ -141,11 +147,27 @@ pub(crate) fn efi_string(body: &[u8]) -> Result<String> {
     require(text.ends_with('\0'), "EFI loader string terminator")?;
     text.pop();
     require(
-        !text.is_empty() && !text.chars().any(char::is_control) && !text.contains(['/', '\\']),
-        "EFI entry identifier",
+        !text.is_empty() && !text.chars().any(char::is_control),
+        "EFI loader string contents",
     )?;
     Ok(text)
 }
+#[cfg(test)]
+mod efi_text_tests {
+    use super::*;
+
+    #[test]
+    fn stub_image_path_and_loader_entry_have_distinct_validation() {
+        let path = "\\enzimos\\secure-boot\\test.efi";
+        let body = [7, 0, 0, 0]
+            .into_iter()
+            .chain(path.encode_utf16().chain([0]).flat_map(u16::to_le_bytes))
+            .collect::<Vec<_>>();
+        assert_eq!(efi_text(&body).unwrap(), path);
+        assert!(efi_string(&body).is_err());
+    }
+}
+
 /// Every entry is measured from actual boot files; certificate/UKI verification
 /// belongs to the secure-boot observer and must precede publication/confirmation.
 pub(crate) fn fingerprint_entries(

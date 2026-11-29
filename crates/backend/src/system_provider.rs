@@ -10,6 +10,10 @@ use std::{
 pub(crate) const EXECUTABLE: &str = "/usr/lib/enzimos-backend/enzimos-system-backend";
 pub trait Provider: Send + Sync + 'static {
     /// Whether this native provider serves the owner-bound appearance publisher.
+    /// Whether this provider serves authenticated disk unlock changes.
+    fn disk_unlock_supported(&self) -> bool {
+        false
+    }
     fn login_appearance_supported(&self) -> bool {
         false
     }
@@ -297,6 +301,9 @@ impl Native {
     }
 }
 impl Provider for Native {
+    fn disk_unlock_supported(&self) -> bool {
+        true
+    }
     fn login_appearance_supported(&self) -> bool {
         true
     }
@@ -953,6 +960,7 @@ impl Provider for Native {
             "backups" => crate::backup_status_query::query(&self.guard)?,
             "backup-points" => self.backup_points()?,
             "network-trust" => enzimos_policy::network_trust::connections()?,
+            "disk-unlock" => enzimos_policy::disk_unlock::status()?,
             "tmp-storage" => enzimos_policy::tmp_storage::query()?,
             "memory-policy" => enzimos_policy::memory::policy()?,
             "power-policy" => enzimos_policy::power::policy()?,

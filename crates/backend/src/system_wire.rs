@@ -9,11 +9,12 @@ pub const PATH: &str = "/org/enzimos/System1";
 pub(crate) const MAX_REQUEST: usize = 4096;
 /// Operation names in their stable wire order.
 pub const OPERATIONS: [&str; 31] = enzimos_platform::system_contract::OPERATIONS;
-pub(crate) const QUERIES: [&str; 10] = [
+pub(crate) const QUERIES: [&str; 11] = [
     "system",
     "history",
     "backups",
     "network-trust",
+    "disk-unlock",
     "power-policy",
     "snapshots",
     "backup-points",
@@ -147,7 +148,7 @@ pub fn call(
         | "BackupRecoveryExport"
         | "BackupRecoveryConfirm"
         | "BackupRemoteShare" => "s",
-        "BackupSetupInput" | "LoginAppearance" => "sh",
+        "BackupSetupInput" | "LoginAppearance" | "DiskUnlock" => "sh",
         "BackupRemoteShareSetup" => "sah",
         _ => return Err(error("wire-method-unavailable")),
     };
@@ -370,6 +371,11 @@ pub fn public_failure(e: &Error) -> &'static str {
         "not-authorized",
         "background-broker-unavailable",
         "service-busy",
+        "disk-unlock-unavailable",
+        "invalid-disk-unlock-input",
+        "disk-passphrase-refused",
+        "disk-tpm-removal-incomplete",
+        "disk-tpm-enrollment-incomplete",
         "login-appearance-invalid",
         "login-appearance-public-consent-required",
         "login-image-invalid",

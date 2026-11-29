@@ -433,12 +433,17 @@ fn publish(
     for (flavor, phase) in [("linux", "linux-entry"), ("linux-lts", "lts-entry")] {
         let name = format!("loader/entries/enzimos-{generation}-{flavor}.conf");
         runtime.verify()?;
-        let signed = signed_entry::wrap_locked(&unsigned[&name], lock)?;
+        // The signer checks its held inputs and authorization while copying.
+        // Recheck the whole generation before writing the entry that selects it.
+        let signed =
+            signed_entry::wrap_retained_authorized(&unsigned[&name], lock, runtime.authorize)?;
+        let text = signed.text(runtime.authorize)?;
         require(
-            signed == entries[&name],
+            text == entries[&name],
             "original owner authority changed while building generation entry",
         )?;
-        runtime.write(&name, signed, false)?;
+        runtime.write(&name, text.to_owned(), false)?;
+        signed.recheck(runtime.authorize)?;
         runtime.checkpoint(phase)?;
     }
     let bios = journal::bios(

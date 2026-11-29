@@ -1,0 +1,38 @@
+[Trigger]
+Type = Package
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Target = linux
+Target = linux-lts
+Target = linux-headers
+Target = linux-lts-headers
+Target = mkinitcpio
+Target = mkinitcpio-*
+Target = systemd
+Target = systemd-boot
+Target = systemd-ukify
+Target = dkms
+Target = *-dkms
+Target = nvidia-open
+Target = nvidia-open-lts
+Target = intel-ucode
+Target = amd-ucode
+Target = linux-firmware*
+
+[Trigger]
+Type = Path
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Target = usr/lib/initcpio/*
+Target = etc/initcpio/*
+Target = etc/mkinitcpio.conf.d/*
+Target = etc/mkinitcpio.d/*
+Target = etc/mkinitcpio.conf
+
+[Action]
+Description = Check signed boot publication authority
+When = PreTransaction
+Exec = /usr/lib/enzimos-native/enzimos-owner-boot-guard
+AbortOnFail

@@ -24,6 +24,11 @@ pub(crate) const DIRECTORY: &str = "/var/lib/enzimos-control/secure-boot";
 const GUID: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
 /// File name of the EFI signature database variable.
 pub const DB: &str = "db-d719b2cb-3d3a-4596-a3bc-dad00e67656f";
+const SHIM_GUID: &str = "605dab50-e046-4300-abb6-3dd810dd8b23";
+/// Shim's runtime view of the machine owner key database.
+pub const MOK: &str = "MokListRT-605dab50-e046-4300-abb6-3dd810dd8b23";
+/// Temporary owner directory member used while preparing an unenrolled first boot.
+pub const MOK_PREPARE: &str = "mok-install";
 fn crypto<T>(v: std::result::Result<T, openssl::error::ErrorStack>) -> Result<T> {
     // Never attach parsed key bytes or crypto-library diagnostics to API errors.
     v.map_err(|_| Error("owner certificate or key operation refused".into()))
@@ -81,6 +86,39 @@ pub fn firmware_at(directory: &Path, owner: u32) -> Result<Value> {
 /// As [`firmware_at`].
 pub fn firmware() -> Result<Value> {
     firmware_at(Path::new(EFI), 0)
+}
+
+/// Whether the current boot used shim with Secure Boot validation enabled.
+///
+/// # Errors
+///
+/// Fails when the firmware or shim variable cannot be read safely.
+pub fn enforcing_shim() -> Result<bool> {
+    if firmware()?["enabled"] != true {
+        return Ok(false);
+    }
+    let efi = Path::new(EFI);
+    let validation_disabled = files::read_optional(
+        &efi.join(format!("MokSBStateRT-{SHIM_GUID}")),
+        5,
+        Some(0),
+        false,
+    )?
+    .as_deref()
+    .map(flag)
+    .transpose()?
+    .unwrap_or(false);
+    Ok(!validation_disabled
+        && files::read_optional(&efi.join(MOK), 1024 * 1024, Some(0), false)?.is_some())
+}
+
+pub(crate) fn require_mok(certificate: &[u8]) -> Result<()> {
+    require(enforcing_shim()?, "enforcing shim boot required")?;
+    let body = files::read(&Path::new(EFI).join(MOK), 1024 * 1024, Some(0), false)?;
+    require(
+        db_contains(&body, certificate)?,
+        "machine certificate is not enrolled in shim MOK",
+    )
 }
 /// Whether the EFI signature database body contains the DER `certificate`.
 ///
@@ -142,8 +180,34 @@ pub struct Material {
     pub der: Vec<u8>,
 }
 impl Material {
+    /// Return the public certificate fingerprint shown by MokManager.
+    pub fn mok_fingerprint(&self) -> String {
+        openssl::sha::sha1(&self.der)
+            .iter()
+            .map(|byte| format!("{byte:02X}"))
+            .collect::<Vec<_>>()
+            .join(":")
+    }
+
     pub(crate) fn key_file(&self) -> Result<std::fs::File> {
         enzimos_platform::memfile::sealed("enzimos-owner-signing", &self.key)
+    }
+    pub(crate) fn module_signature(&self, payload: &[u8]) -> Result<Vec<u8>> {
+        use openssl::cms::{CMSOptions, CmsContentInfo};
+
+        let key = crypto(PKey::private_key_from_pem(&self.key))?;
+        let certificate = crypto(X509::from_der(&self.der))?;
+        let cms = crypto(CmsContentInfo::sign(
+            Some(&certificate),
+            Some(&key),
+            None,
+            Some(payload),
+            CMSOptions::BINARY
+                | CMSOptions::DETACHED
+                | CMSOptions::NOATTR
+                | CMSOptions::CMS_NOCERTS,
+        ))?;
+        crypto(cms.to_der())
     }
     /// Check that `key`, `pem` and `der` are one matching owner key and certificate.
     ///
@@ -323,14 +387,18 @@ pub fn credentials_at(directory: &Path) -> Result<Material> {
 ///
 /// Fails when the control directory or policy is unsafe or incomplete.
 pub fn configured() -> Result<bool> {
-    configured_at(
+    Ok(mode()?.is_some())
+}
+
+pub(crate) fn mode() -> Result<Option<String>> {
+    mode_at(
         &files::directory(Path::new(operation::CONTROL), Some(0))?,
         0,
     )
 }
 /// Absence is resolved beneath the retained control directory; unsafe containers
 /// and incomplete policies remain errors rather than being reported disabled.
-pub(crate) fn configured_at(control: &std::fs::File, owner: u32) -> Result<bool> {
+pub(crate) fn mode_at(control: &std::fs::File, owner: u32) -> Result<Option<String>> {
     use std::os::fd::AsFd;
     let mount = enzimos_platform::mount_identity::id(control.as_fd(), true)?;
     require(
@@ -340,7 +408,7 @@ pub(crate) fn configured_at(control: &std::fs::File, owner: u32) -> Result<bool>
     let Some(container) =
         files::optional_directory_relative(control, Path::new("secure-boot"), Some(owner))?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     require(
         container.metadata()?.is_dir()
@@ -351,16 +419,18 @@ pub(crate) fn configured_at(control: &std::fs::File, owner: u32) -> Result<bool>
     )?;
     let original = files::identity(&container.metadata()?);
     let configured = match files::optional_relative(&container, Path::new("config.json"))? {
-        None => false,
+        None => None,
         Some(file) => {
             require(
                 enzimos_platform::mount_identity::id(file.as_fd(), true)? == mount,
                 "owner policy file crosses another mount",
             )?;
             let before = files::identity(&file.metadata()?);
+            let policy = json::decode(&files::read_file(&file, 4096, Some(owner), true)?, 4096)?;
+            json::fields(&policy, "schema mode")?;
+            let mode = json::string(&policy["mode"])?;
             require(
-                json::decode(&files::read_file(&file, 4096, Some(owner), true)?, 4096)?
-                    == value!({"schema":1,"mode":"owner-uki"}),
+                policy["schema"] == 1 && matches!(mode, "owner-uki" | "shim-mok-uki"),
                 "unsupported Secure Boot policy",
             )?;
             require(
@@ -369,7 +439,7 @@ pub(crate) fn configured_at(control: &std::fs::File, owner: u32) -> Result<bool>
                 ) == before,
                 "owner policy replaced during observation",
             )?;
-            true
+            Some(mode.into())
         }
     };
     require(

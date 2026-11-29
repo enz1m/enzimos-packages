@@ -73,6 +73,8 @@ fn run(args: &[String]) -> Result<Value> {
         ("secure-boot", "sign") => &["source"],
         ("secure-boot", "status" | "create-key" | "enroll-db" | "enable" | "abandon") => &[],
         ("secure-boot", "build-uki") => &["kernel", "initrd", "options", "destination"],
+        ("disk-unlock", "status") => &[],
+        ("disk-unlock", "set") => &["mode"],
         ("deferred", "status" | "resume") => &[],
         ("maintenance", "trim" | "scrub") => &[],
         ("deferred", "clear") => &["action"],
@@ -136,6 +138,18 @@ fn run(args: &[String]) -> Result<Value> {
         _ => return Err(Error("unknown native policy command".into())),
     };
     let mut options = flags(rest, expected)?;
+    if scope == "disk-unlock" {
+        if action == "status" {
+            return enzimos_policy::disk_unlock::status();
+        }
+        use std::io::Read as _;
+        let mut secret = zeroize::Zeroizing::new(Vec::new());
+        std::io::stdin().take(1024).read_to_end(&mut secret)?;
+        require(secret.len() < 1024, "disk unlock input bound")?;
+        return enzimos_policy::disk_unlock::set_mode(&options["mode"], &secret, &mut || {
+            operation::root_only()
+        });
+    }
     if (scope, action) == ("lifecycle", "plan") {
         options
             .entry("keep-good".into())
@@ -901,6 +915,7 @@ fn secure_options(action: &str, options: &BTreeMap<String, String>) -> Result<()
                     | "/boot/EFI/BOOT/BOOTX64.EFI"
                     | "/boot/EFI/enzimos/refind_x64.efi"
                     | "/boot/EFI/enzimos/select-entry.efi"
+                    | "/boot/EFI/enzimos/grubx64.efi"
             ),
             "initial signing source outside fixed boot-loader registry",
         )

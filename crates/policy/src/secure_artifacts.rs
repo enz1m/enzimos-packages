@@ -720,32 +720,49 @@ pub(crate) fn build_uki_retained_authorized(
     initrd_copy.recheck(&mut || permission())?;
     let command = format!("@{}", stage.path("cmdline")?);
     let unsigned = stage.path("unsigned.efi")?;
+    // ukify launches systemd-measure in a child that closes inherited file descriptors.
+    let kernel_path = stage.path("kernel")?;
+    let initrd_path = stage.path("initrd.img")?;
+    let mut arguments = vec![
+        "build",
+        "--linux",
+        &kernel_path,
+        "--initrd",
+        &initrd_path,
+        "--cmdline",
+        &command,
+        "--os-release",
+        "@/etc/os-release",
+        "--output",
+        &unsigned,
+    ];
+    if crate::secure_pcr::PolicyKey::for_options(options)?.is_some() {
+        require(
+            owner.uses_shim(),
+            "signed TPM policy requires a shim boot installation",
+        )?;
+        arguments.extend([
+            "--pcr-private-key",
+            crate::secure_pcr::KEY_PATH,
+            "--pcr-public-key",
+            crate::secure_pcr::PUBLIC_PATH,
+            "--pcr-banks",
+            "sha256",
+            "--phases",
+            crate::secure_pcr::PHASES,
+        ]);
+    }
     files::read(Path::new("/etc/os-release"), 16384, Some(0), false)?;
     permission()?;
-    let result = process::run_with_fds(
+    let result = process::run(
         "/usr/lib/systemd/ukify",
-        &[
-            "build",
-            "--linux",
-            "@fd:0",
-            "--initrd",
-            "@fd:1",
-            "--cmdline",
-            &command,
-            "--os-release",
-            "@/etc/os-release",
-            "--output",
-            &unsigned,
-        ],
+        &arguments,
         &[],
         Duration::from_secs(600),
         16384,
-        &[
-            kernel_copy.file(&mut || permission())?.as_fd(),
-            initrd_copy.file(&mut || permission())?.as_fd(),
-        ],
     )?;
-    permission()?;
+    kernel_copy.recheck(&mut || permission())?;
+    initrd_copy.recheck(&mut || permission())?;
     require(
         result.status.success(),
         "UKI assembly refused; retain prepared receipt",
@@ -810,5 +827,6 @@ pub fn verify_payload(body: &[u8], kernel: &str, initrd: &str, options: &str) ->
                 .is_some_and(|b| json::sha256(b) == initrd)
             && &command[..end] == options.as_bytes(),
         "UKI payload binding differs from reviewed artifacts",
-    )
+    )?;
+    crate::secure_pcr::verify(&sections, options)
 }

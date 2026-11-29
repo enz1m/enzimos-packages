@@ -163,7 +163,7 @@ impl<P: Provider> Api<P> {
             operations.push("home-history-create");
         }
         json!({"schema":1,"deployment":"dbus-activated",
-            "queries":["network-trust","memory-policy","tmp-storage","power-policy","history","snapshots","backup-candidates","backups","backup-points"],"operations":operations,
+            "queries":["disk-unlock","network-trust","memory-policy","tmp-storage","power-policy","history","snapshots","backup-candidates","backups","backup-points"],"operations":operations,
             "arbitrary_command_or_path":false,"long_jobs":"server-made reviewed plans; uncertain results never replay",
             "durable_jobs":"owner UID bound; completed deduplicated; uncertain never replayed",
             "cancellation":"no cancellation after backend entry; disconnect is not rollback",
@@ -411,6 +411,7 @@ impl<P: Provider> Handler for Api<P> {
             "BackupSetupControl" | "BackupSetupInput" => self.setup(call).await,
             "BackupRecoveryExport" | "BackupRecoveryConfirm" => self.recovery(call).await,
             "BackupRemoteShare" | "BackupRemoteShareSetup" => self.remote_share(call).await,
+            "DiskUnlock" => self.disk_unlock(call).await,
             "LoginAppearance" => self.appearance(call).await,
             // Remaining providers cannot fall back to Python or arbitrary argv.
             _ => Err(Error("operation-unavailable".into())),
@@ -424,6 +425,8 @@ impl<P: Provider> Handler for Api<P> {
     }
 }
 
+#[path = "system_disk_unlock.rs"]
+mod disk_unlock;
 #[path = "system_appearance.rs"]
 mod appearance;
 #[path = "system_recovery.rs"]

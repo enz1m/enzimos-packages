@@ -553,8 +553,8 @@ fn prepare_generation(
     // This hook manages the separate TUF authority mount. Rolling Pacman still
     // runs the vendor's archlinux-keyring hooks against the staging keyring.
     std::os::unix::fs::symlink("/dev/null", inputs.join("90-enzimos-authority.hook"))?;
-    // The Arch hook reads ESP paths absent from the staged root. stage_boot
-    // builds both initramfs images from the reviewed, staged kernel modules.
+    // The Arch hook expects a mounted ESP. Rolling publication rebuilds both initramfs images
+    // from the staged kernel modules after signing them.
     std::os::unix::fs::symlink("/dev/null", inputs.join("90-mkinitcpio-install.hook"))?;
     // The staged modules-load settings take effect on boot. The package hook
     // restarts the live systemd service, which is outside the staging sandbox.
@@ -563,6 +563,7 @@ fn prepare_generation(
     let mut target = MountedRoot::mount(guard, name, &observed_birth)?;
     let staged = (|| {
         let root = files::directory(&target.path, Some(0))?;
+        let owner = crate::secure_owner_source::Owner::observe()?;
         let previous = generation_stage::inventory(&root)?;
         require(
             json::sha256(previous.as_bytes()) == check.review["inventory_sha256"],
@@ -635,6 +636,13 @@ fn prepare_generation(
             kernels == *expected_kernels,
             "staged kernels differ from reviewed archives",
         )?;
+        owner.recheck()?;
+        if let Some(material) = owner.material() {
+            crate::secure_modules::sign_installed(&root, &kernels, material, &mut || {
+                checkpoint()?;
+                owner.recheck()
+            })?;
+        }
         stage_boot(
             &target.path,
             &boot,
@@ -643,6 +651,7 @@ fn prepare_generation(
             &kernels,
             &mut checkpoint,
         )?;
+        owner.recheck()?;
         subvolume::sync(root.as_fd())?;
         Ok::<_, Error>(kernels)
     })();

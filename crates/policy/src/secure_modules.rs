@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: MIT
+//! Module signatures for the package-owned NVIDIA modules and the IPTS DKMS build.
+use crate::{generation_stage, identity, operation, secure_boot::Material};
+use enzimos_platform::{Error, Result, files, json, mount_identity, require};
+use std::{fs::File, io::Read, os::fd::AsFd, path::Path};
+
+const LIMIT: usize = 32 * 1024 * 1024;
+const MARKER: &[u8] = b"~Module signature appended~\n";
+const NVIDIA: &[&str] = &[
+    "nvidia",
+    "nvidia-drm",
+    "nvidia-modeset",
+    "nvidia-peermem",
+    "nvidia-uvm",
+];
+
+fn unsigned(bytes: &[u8]) -> Result<&[u8]> {
+    let Some(signed) = bytes.strip_suffix(MARKER) else {
+        return Ok(bytes);
+    };
+    let (body, trailer) = signed
+        .split_last_chunk::<12>()
+        .ok_or_else(|| Error("module signature trailer missing".into()))?;
+    require(
+        trailer[..8] == [0, 0, 2, 0, 0, 0, 0, 0],
+        "unsupported module signature trailer",
+    )?;
+    let length = u32::from_be_bytes(trailer[8..].try_into().unwrap()) as usize;
+    require(length > 0 && length < body.len(), "module signature length")?;
+    Ok(&body[..body.len() - length])
+}
+
+fn sign(body: &[u8], owner: &Material) -> Result<Vec<u8>> {
+    let payload = unsigned(body)?;
+    require(
+        payload.starts_with(b"\x7fELF"),
+        "module is not an ELF object",
+    )?;
+    let signature = owner.module_signature(payload)?;
+    let mut signed = Vec::with_capacity(payload.len() + signature.len() + 12 + MARKER.len());
+    signed.extend_from_slice(payload);
+    signed.extend_from_slice(&signature);
+    // Linux's modsig ABI uses a detached DER PKCS#7 signature and a big-endian length.
+    signed.extend_from_slice(&[0, 0, 2, 0, 0, 0, 0, 0]);
+    signed.extend_from_slice(
+        &u32::try_from(signature.len())
+            .map_err(|_| Error("module signature size".into()))?
+            .to_be_bytes(),
+    );
+    signed.extend_from_slice(MARKER);
+    Ok(signed)
+}
+
+fn sign_set(
+    root: &File,
+    directory: &Path,
+    names: &[&str],
+    owner: &Material,
+    authorize: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    let parent = files::directory_relative(root, directory, Some(0))?;
+    let mount = mount_identity::id(root.as_fd(), true)?;
+    require(
+        mount_identity::id(parent.as_fd(), true)? == mount,
+        "module directory crosses another mount",
+    )?;
+    for module in names {
+        authorize()?;
+        let plain = format!("{module}.ko");
+        let compressed = format!("{plain}.zst");
+        let plain_file = files::optional_relative(&parent, Path::new(&plain))?;
+        let compressed_file = files::optional_relative(&parent, Path::new(&compressed))?;
+        let (name, file, zstd) = match (plain_file, compressed_file) {
+            (Some(file), None) => (plain, file, false),
+            (None, Some(file)) => (compressed, file, true),
+            _ => return Err(Error(format!("missing or ambiguous module {module}"))),
+        };
+        require(
+            mount_identity::id(file.as_fd(), true)? == mount,
+            "module crosses another mount",
+        )?;
+        let original = files::read_file(&file, LIMIT, Some(0), true)?;
+        let body = if zstd {
+            let mut decoded = Vec::new();
+            zstd::stream::read::Decoder::new(&original[..])?
+                .take((LIMIT + 1) as u64)
+                .read_to_end(&mut decoded)?;
+            require(decoded.len() <= LIMIT, "expanded module size bound")?;
+            decoded
+        } else {
+            original
+        };
+        let signed = sign(&body, owner)?;
+        if signed == body {
+            continue;
+        }
+        let output = if zstd {
+            zstd::stream::encode_all(&signed[..], 3)?
+        } else {
+            signed
+        };
+        authorize()?;
+        files::atomic_replace_original(
+            &parent,
+            Path::new(&name),
+            &output,
+            0o644,
+            Some(0),
+            LIMIT,
+            &file,
+        )?;
+    }
+    authorize()
+}
+
+/// Sign the supported external modules for both kernels in a prepared root.
+///
+/// # Errors
+///
+/// Fails for missing or ambiguous expected modules, unsafe paths or a signing failure.
+pub fn sign_installed(
+    root: &File,
+    kernels: &serde_json::Value,
+    owner: &Material,
+    authorize: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    operation::root_only()?;
+    let inventory = generation_stage::inventory(root)?;
+    let installed = |name: &str| {
+        inventory
+            .lines()
+            .any(|line| line.split_once(' ').is_some_and(|(pkg, _)| pkg == name))
+    };
+    for (flavor, nvidia) in [("linux", "nvidia-open"), ("linux-lts", "nvidia-open-lts")] {
+        let release = identity::safe_id(json::string(&kernels[flavor])?)?;
+        let modules = Path::new("usr/lib/modules").join(release);
+        if installed("enzimos-ipts-dkms") {
+            sign_set(
+                root,
+                &modules.join("updates/dkms"),
+                &["ipts"],
+                owner,
+                authorize,
+            )?;
+        }
+        if installed(nvidia) {
+            sign_set(
+                root,
+                &modules.join("extramodules"),
+                NVIDIA,
+                owner,
+                authorize,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replaces_the_existing_signature_without_changing_the_module() {
+        let module = b"\x7fELFtest module payload";
+        let original_key = Material::generate().unwrap();
+        let owner = Material::generate().unwrap();
+        let original = sign(module, &original_key).unwrap();
+        let replacement = sign(&original, &owner).unwrap();
+        assert_ne!(replacement, original);
+        assert_eq!(unsigned(&replacement).unwrap(), module);
+        assert_eq!(sign(&replacement, &owner).unwrap(), replacement);
+    }
+}

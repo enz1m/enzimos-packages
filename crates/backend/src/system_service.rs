@@ -79,7 +79,7 @@ pub(crate) fn validate(message: &Message) -> Result<Call> {
         if member == "BackupRemoteShareSetup" {
             matches!(descriptors, 1 | 2)
         } else {
-            descriptors == usize::from(matches!(member, "BackupSetupInput" | "LoginAppearance"))
+            descriptors == usize::from(matches!(member, "BackupSetupInput" | "LoginAppearance" | "DiskUnlock"))
         },
         "wire-signature",
     )?;
@@ -90,7 +90,7 @@ pub(crate) fn validate(message: &Message) -> Result<Call> {
             .deserialize::<()>()
             .map_err(|_| Error("wire-signature".into()))?;
         (None, None)
-    } else if matches!(member, "BackupSetupInput" | "LoginAppearance") {
+    } else if matches!(member, "BackupSetupInput" | "LoginAppearance" | "DiskUnlock") {
         let (body, fd): (String, zbus::zvariant::OwnedFd) = message
             .body()
             .deserialize()

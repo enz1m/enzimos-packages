@@ -1,0 +1,10 @@
+#!/usr/bin/bash
+# SPDX-License-Identifier: MIT
+set -eu
+
+policy=/var/lib/enzimos-control/secure-boot/config.json
+# The rolling worker gets its own boot directory and never mounts this control subvolume.
+if [[ -e $policy || -L $policy ]]; then
+    printf '%s\n' 'Install boot updates through Settings to keep the signed working generation available.' >&2
+    exit 1
+fi
