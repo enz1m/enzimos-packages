@@ -124,9 +124,11 @@ fn require_recovery(header: &Value) -> Result<()> {
 }
 
 fn tpm_fallback_message(line: &str) -> bool {
-    line.contains("falling back to traditional unlocking")
-        && (line.starts_with("TPM2 ")
-            || line.starts_with("No TPM2 metadata matching the current system state "))
+    // The LUKS2 token plugin reports a PCR mismatch without the fallback wording.
+    line.starts_with("TPM policy does not match current system state.")
+        || line.contains("falling back to traditional unlocking")
+            && (line.starts_with("TPM2 ")
+                || line.starts_with("No TPM2 metadata matching the current system state "))
 }
 
 fn passphrase_fallback(uuid: &str) -> Result<bool> {
@@ -362,6 +364,9 @@ mod tests {
         ));
         assert!(!tpm_fallback_message(
             "No TPM2 metadata enrolled in LUKS2 header, falling back to traditional unlocking."
+        ));
+        assert!(tpm_fallback_message(
+            "TPM policy does not match current system state. Either system has been tampered with or policy out-of-date: Operation not permitted"
         ));
     }
 }
