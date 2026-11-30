@@ -91,7 +91,22 @@ fn mount(
         &format!("independent {kind} filesystem mount failed"),
     )
 }
-/// Set up the independent RAM root as PID 1: mounts, console and limits.
+#[allow(unsafe_code, reason = "Linux syscall ABI (prctl, setrlimit).")]
+fn protect_credentials() -> Result<()> {
+    let core = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    require(
+        // SAFETY: `core` is a valid `rlimit` that outlives the call.
+        unsafe { libc::setrlimit(libc::RLIMIT_CORE, &core) } == 0
+            // SAFETY: This `prctl` option takes no pointers.
+            && unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } == 0,
+        "independent recovery process protection unavailable",
+    )
+}
+
+/// Set up the independent RAM root as PID 1: credentials, mounts, console and limits.
 ///
 /// # Errors
 ///
@@ -99,6 +114,7 @@ fn mount(
 #[allow(unsafe_code, reason = "Linux syscall ABI (dup2, fchmod, open).")]
 pub fn initialize() -> Result<()> {
     direct_ram_pid1()?;
+    protect_credentials()?;
     // Kernel-created rootfs can initially be writable by everyone. Normalize
     // only the proven direct Root PID1 RAM root before guarded path traversal.
     // SAFETY: The path is a NUL-terminated literal.
@@ -256,4 +272,41 @@ pub(crate) fn quiet() -> Result<()> {
     }
     namespaces::initial()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[allow(unsafe_code, reason = "Read the child process's kernel dump settings.")]
+    fn credential_bootstrap_disables_dumps_and_both_core_limits() {
+        const CHILD: &str = "ENZIMOS_TEST_RECOVERY_CREDENTIAL_PROCESS";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "recovery_bootstrap::tests::credential_bootstrap_disables_dumps_and_both_core_limits",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(result.status.success());
+            let stdout = String::from_utf8(result.stdout).unwrap();
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+
+        // SAFETY: This `prctl` option takes no pointers. This child holds no secrets.
+        assert_eq!(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) }, 0);
+        super::protect_credentials().unwrap();
+        let mut core = libc::rlimit {
+            rlim_cur: libc::RLIM_INFINITY,
+            rlim_max: libc::RLIM_INFINITY,
+        };
+        // SAFETY: The `prctl` option takes no pointers and `core` is writable.
+        unsafe {
+            assert_eq!(libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0), 0);
+            assert_eq!(libc::getrlimit(libc::RLIMIT_CORE, &mut core), 0);
+        }
+        assert_eq!((core.rlim_cur, core.rlim_max), (0, 0));
+    }
 }
