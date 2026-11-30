@@ -72,11 +72,20 @@ pub fn digest(v: &Value, key: &str) -> Result<()> {
     )
 }
 pub(crate) fn media_origin(v: &Value) -> Result<()> {
-    json::fields(v, "schema boot_id kernel policy_sha256")?;
-    require(
-        v["schema"].as_u64() == Some(1),
-        "invalid installer rescue origin schema",
-    )?;
+    match v["schema"].as_u64() {
+        Some(1) => json::fields(v, "schema boot_id kernel policy_sha256")?,
+        Some(2) => {
+            json::fields(
+                v,
+                "schema boot_id kernel policy_sha256 filesystem_uuid boot_uuid root",
+            )?;
+            identity::uuid(text(v, "filesystem_uuid")?)?;
+            fat_uuid(text(v, "boot_uuid")?)?;
+            let root = &v["root"];
+            birth::object(root, text(root, "path")?, root["parent_uuid"].as_str())?;
+        }
+        _ => return Err(Error("invalid independent recovery origin schema".into())),
+    };
     identity::uuid(text(v, "boot_id")?)?;
     identity::safe_id(text(v, "kernel")?)?;
     identity::sha(text(v, "policy_sha256")?)?;
@@ -93,14 +102,14 @@ pub fn plan(v: &Value) -> Result<()> {
         .filter(|s| matches!(s, 1 | 2))
         .ok_or_else(|| Error("invalid recovery plan schema".into()))?;
     let fields = "schema id created_boot filesystem_uuid boot_uuid storage protected source_birth generation target_name material plan_sha256";
-    json::fields(
-        v,
-        &if schema == 2 {
-            format!("{fields} media_origin")
-        } else {
-            fields.into()
-        },
-    )?;
+    let mut fields = fields.to_owned();
+    if schema == 2 {
+        fields.push_str(" media_origin");
+    }
+    if v.get("rolling_lineage").is_some() {
+        fields.push_str(" rolling_lineage");
+    }
+    json::fields(v, &fields)?;
     if schema == 2 {
         media_origin(&v["media_origin"])?;
         require(
@@ -145,9 +154,18 @@ pub fn plan(v: &Value) -> Result<()> {
     let source = &v["source_birth"];
     birth::validate(source, text(source, "transaction")?, filesystem)?;
     require(
-        source["phase"] == "ready" && source["source"]["path"] == config["root_subvol"],
-        "recovery requires completed birth from configured source",
+        source["phase"] == "ready",
+        "recovery requires a completed birth",
     )?;
+    crate::recovery_lineage::validate(v)?;
+    if v["media_origin"]["schema"] == 2 {
+        require(
+            v["media_origin"]["filesystem_uuid"] == v["filesystem_uuid"]
+                && v["media_origin"]["boot_uuid"] == v["boot_uuid"]
+                && v["media_origin"]["root"] == *crate::recovery_lineage::current_root(v),
+            "graphical recovery origin differs from the selected installation",
+        )?;
+    }
     for obj in [
         &source["source"],
         &source["snapshot"]["object"],
@@ -158,6 +176,13 @@ pub fn plan(v: &Value) -> Result<()> {
             uuids.insert(text(obj, "uuid")?)
                 && ids.insert(enzimos_platform::json::unsigned(&obj["id"])?),
             "recovery protected and source identities overlap",
+        )?;
+    }
+    if v.get("rolling_lineage").is_some() {
+        let current = crate::recovery_lineage::current_root(v);
+        require(
+            uuids.insert(text(current, "uuid")?) && ids.insert(json::unsigned(&current["id"])?),
+            "recovery current root shares a protected or source identity",
         )?;
     }
     let material = &v["material"];

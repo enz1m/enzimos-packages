@@ -31,9 +31,23 @@ const TRIAL_PHASES: [&str; 10] = [
     "complete",
 ];
 
+const RETAINED_PHASES: [&str; 9] = [
+    "intent",
+    "artifacts",
+    "ready",
+    "linux-entry",
+    "lts-entry",
+    "bios",
+    "published",
+    "registry",
+    "complete",
+];
+
 fn phases(record: &Value) -> &[&'static str] {
     if record["rolling_trial"] == true {
         &TRIAL_PHASES
+    } else if record["retained_snapshot"] == true {
+        &RETAINED_PHASES
     } else {
         &PHASES
     }
@@ -111,6 +125,12 @@ pub(crate) fn validate(record: &Value, generation: &str) -> Result<()> {
         if record.get("rolling_trial").is_some() {
             require(record["rolling_trial"] == true, "rolling trial flag")?;
             "schema generation phase filesystem_uuid created_boot material bios_before defaults_before certificate_sha256 rolling_trial journal_sha256"
+        } else if record.get("retained_snapshot").is_some() {
+            require(
+                record["retained_snapshot"] == true,
+                "retained snapshot flag",
+            )?;
+            "schema generation phase filesystem_uuid created_boot material bios_before defaults_before certificate_sha256 retained_snapshot journal_sha256"
         } else {
             "schema generation phase filesystem_uuid created_boot material bios_before defaults_before certificate_sha256 journal_sha256"
         },
@@ -191,7 +211,8 @@ pub(crate) fn transition(before: Option<&Value>, after: &Value, generation: &str
     if let Some(before) = before {
         validate(before, generation)?;
         require(
-            before["rolling_trial"] == after["rolling_trial"],
+            before["rolling_trial"] == after["rolling_trial"]
+                && before["retained_snapshot"] == after["retained_snapshot"],
             "publication activation policy changed",
         )?;
         let phases = phases(before);

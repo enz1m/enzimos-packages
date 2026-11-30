@@ -468,11 +468,18 @@ impl IndependentGuard {
     pub fn observe(plan: &Value) -> Result<Self> {
         crate::recovery_records::plan(plan)?;
         let namespaces = crate::namespaces::initial()?;
-        let marker = files::read(Path::new("/etc/initrd-release"), 8192, Some(0), true)?;
-        require(
-            !marker.is_empty(),
-            "independent initramfs release marker required",
-        )?;
+        if plan["media_origin"]["schema"] == 2 {
+            require(
+                crate::graphical_recovery::origin()? == plan["media_origin"],
+                "graphical recovery origin changed",
+            )?;
+        } else {
+            let marker = files::read(Path::new("/etc/initrd-release"), 8192, Some(0), true)?;
+            require(
+                !marker.is_empty(),
+                "independent initramfs release marker required",
+            )?;
+        }
         let ram = files::directory(Path::new("/"), Some(0))?;
         let ram_mount = mount_identity::id(ram.as_fd(), true)?;
         let control = Mounted::open(Path::new(operation::CONTROL))?;

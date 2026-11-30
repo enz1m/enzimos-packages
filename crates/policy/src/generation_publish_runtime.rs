@@ -230,7 +230,7 @@ pub(crate) fn publish_authorized(
     lock: &files::Lock,
     authorize: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Value> {
-    publish(source, generation, false, lock, authorize)
+    publish(source, generation, Selection::Default, lock, authorize)
 }
 
 pub(crate) fn publish_trial(
@@ -239,14 +239,30 @@ pub(crate) fn publish_trial(
     lock: &files::Lock,
     authorize: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Value> {
-    publish(source, generation, true, lock, authorize)
+    publish(source, generation, Selection::Trial, lock, authorize)
+}
+
+pub(crate) fn publish_retained(
+    source: &Stage,
+    generation: &str,
+    lock: &files::Lock,
+    authorize: &mut dyn FnMut() -> Result<()>,
+) -> Result<Value> {
+    publish(source, generation, Selection::Retained, lock, authorize)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Selection {
+    Default,
+    Trial,
+    Retained,
 }
 
 #[allow(unsafe_code, reason = "Linux syscall ABI (fstatvfs).")]
 fn publish(
     source: &Stage,
     generation: &str,
-    trial: bool,
+    selection: Selection,
     lock: &files::Lock,
     authorize: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Value> {
@@ -276,6 +292,7 @@ fn publish(
     volume.writable()?;
     root_rebind_boot::generations(&volume, &registry.data)?;
     let metadata = root_rebind_boot::texts(&volume)?;
+    let trial = selection == Selection::Trial;
     let uefi_trial = trial
         && crate::rolling_boot::predecessor(
             json::string(&snapshot.guard.configuration["root_subvol"])?,
@@ -313,6 +330,8 @@ fn publish(
         "bios_before":metadata["limine/limine.conf"],"defaults_before":metadata["loader/loader.conf"],"certificate_sha256":certificate});
     if trial {
         intent["rolling_trial"] = value!(true);
+    } else if selection == Selection::Retained {
+        intent["retained_snapshot"] = value!(true);
     }
     let record = journal::seal(intent)?;
     let entries = journal::entries(generation, &source.material, certificate.as_deref())?;
@@ -529,7 +548,7 @@ fn publish(
             }
         }
         runtime.checkpoint("trial-ready")?;
-    } else {
+    } else if selection == Selection::Default {
         runtime.write(
             "loader/loader.conf",
             recovery_boot::replace_default(

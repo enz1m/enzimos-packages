@@ -70,6 +70,9 @@ pub fn initialize() -> Result<Value> {
 ///
 /// Fails when the boot or native policy identity changed.
 pub fn current() -> Result<Value> {
+    if crate::graphical_recovery::requested()? {
+        return crate::graphical_recovery::origin();
+    }
     let expected = observed()?;
     let value = json::decode(&files::read(Path::new(MARKER), 4096, Some(0), true)?, 4096)?;
     recovery_records::media_origin(&value)?;

@@ -265,6 +265,17 @@ fn conflicts(guard: &IndependentGuard, volume: &Volume) -> Result<Value> {
             .all(|r| r["state"] == "ready"),
         "incomplete generation prevents recovery",
     )?;
+    let lineage = crate::recovery_lineage::prove(
+        &plan["source_birth"],
+        crate::recovery_lineage::current_root(plan),
+        &births,
+        &catalog,
+        &boot_publications,
+    )?;
+    require(
+        lineage == plan["rolling_lineage"],
+        "recovery rolling lineage changed",
+    )?;
     let generation = recovery_records::text(plan, "generation")?;
     let record = &catalog["generations"][generation];
     require(
@@ -391,6 +402,18 @@ impl Context {
     pub(crate) fn observe(plan: &Value) -> Result<Self> {
         let guard = IndependentGuard::observe(plan)?;
         let inventory = subvolumes(Path::new(IndependentGuard::TOP))?;
+        let current = crate::recovery_lineage::current_root(plan);
+        let name = recovery_records::text(current, "path")?;
+        require(
+            inventory.get(name) == Some(current)
+                && birth_runtime::observe(
+                    &Path::new(IndependentGuard::TOP).join(name),
+                    name,
+                    recovery_records::text(plan, "filesystem_uuid")?,
+                )?
+                .1 == *current,
+            "configured recovery root identity changed",
+        )?;
         let source_root = recovery_records::text(&plan["source_birth"]["source"], "path")?;
         let prefix = format!("{source_root}/");
         let snapshots = format!("{source_root}/.snapshots");
@@ -443,6 +466,8 @@ impl Context {
                 .ok_or_else(|| enzimos_platform::Error("path encoding".into()))?,
             &format!("/{}", recovery_records::text(plan, "target_name")?),
         )?;
+        let mut snapshot_config = plan["storage"].clone();
+        snapshot_config["root_subvol"] = value!(source_root);
         require(
             json::decode(
                 &files::read(
@@ -452,7 +477,7 @@ impl Context {
                     true,
                 )?,
                 catalog::MAX_CATALOG,
-            )? == plan["storage"],
+            )? == snapshot_config,
             "snapshot storage configuration differs from plan",
         )?;
         let volume = Volume::observe()?;

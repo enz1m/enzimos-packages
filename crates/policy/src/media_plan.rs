@@ -27,6 +27,7 @@ pub(crate) fn document(
     source: &Value,
     generation: &str,
     record: &Value,
+    lineage: &Value,
     inventory: &std::collections::BTreeMap<String, Value>,
 ) -> Result<Value> {
     records::job_id(id)?;
@@ -37,10 +38,7 @@ pub(crate) fn document(
     let filesystem = records::text(config, "filesystem_uuid")?;
     birth::validate(source, records::text(source, "transaction")?, filesystem)?;
     require(
-        source["phase"] == "ready"
-            && source["source"]["path"] == config["root_subvol"]
-            && record["state"] == "ready"
-            && record["generation"] == generation,
+        crate::recovery_lineage::matches(source, record) && record["generation"] == generation,
         "completed source birth and generation required",
     )?;
     for role in ["root", "history"] {
@@ -74,25 +72,27 @@ pub(crate) fn document(
     )?;
     let mut plan = value!({"schema":2,"id":id,"created_boot":origin["boot_id"],"media_origin":origin,"filesystem_uuid":filesystem,
         "boot_uuid":boot,"storage":config,"protected":protected,"source_birth":source,"generation":generation,"target_name":target,"material":record["material"]});
+    if !lineage.is_null() {
+        plan["rolling_lineage"] = lineage.clone();
+    }
     plan["plan_sha256"] = value!(json::fingerprint(&plan)?);
     records::plan(&plan)?;
     Ok(plan)
-}
-fn record(folder: &str, name: &str, mount: u64) -> Result<Value> {
-    let parent = files::directory(&Path::new(operation::CONTROL).join(folder), Some(0))?;
-    control_record::read(&parent, Path::new(name), catalog::MAX_CATALOG, mount)
 }
 pub(crate) fn prepare_locked(
     config: &Value,
     birth_id: &str,
     generation: &str,
+    expected_review: &str,
     lock: &files::Lock,
 ) -> Result<Value> {
     identity::safe_id(birth_id)?;
     identity::safe_id(generation)?;
     storage::validate(config)?;
     let origin = media_origin::current()?;
-    crate::recovery_bootstrap::quiet()?;
+    if origin["schema"] == 1 {
+        crate::recovery_bootstrap::quiet()?;
+    }
     let top = files::directory(Path::new(IndependentGuard::TOP), Some(0))?;
     let control = files::directory(Path::new(operation::CONTROL), Some(0))?;
     require(
@@ -103,11 +103,12 @@ pub(crate) fn prepare_locked(
             && control.metadata()?.mode() & 0o7777 == 0o700,
         "media control and top storage binding refused",
     )?;
-    let mount = mount_identity::id(control.as_fd(), true)?;
-    let source = record("root-births", &format!("{birth_id}.json"), mount)?;
-    let catalog = record("generation-registry", "catalog.json", mount)?;
-    crate::catalog::validate(&catalog, records::text(config, "filesystem_uuid")?)?;
-    let inventory = recovery_context::subvolumes(Path::new(IndependentGuard::TOP))?;
+    let review = review(config, &control, top.as_fd())?;
+    require(
+        review.review_digest()? == expected_review,
+        "recovery choices changed after reopening storage",
+    )?;
+    let (source, record, lineage) = review.selection(birth_id, generation)?;
     let volume = Volume::observe()?;
     let id = format!("media-{}", files::random_hex(12)?);
     let plan = document(
@@ -115,10 +116,11 @@ pub(crate) fn prepare_locked(
         config,
         &origin,
         &volume.uuid,
-        &source,
+        source,
         generation,
-        &catalog["generations"][generation],
-        &inventory,
+        record,
+        &lineage,
+        &review.inventory,
     )?;
     let context = Context::observe(&plan)?;
     require(
@@ -134,9 +136,11 @@ pub(crate) fn prepare_locked(
             |v, id| birth::validate(v, id, records::text(config, "filesystem_uuid")?),
         )?
         .get(birth_id)
-            == Some(&source),
+            == Some(source),
         "media birth changed during planning",
     )?;
+    crate::update_apply_pending::independent_entry(&plan)?;
+    crate::signed_entry::enable::pending_entry()?;
     let mut jobs = Journal::open_independent(Kind::Jobs, true, &plan)?;
     require(
         jobs.records.len() < records::MAX_JOBS
@@ -157,8 +161,7 @@ pub(crate) fn prepare_locked(
         journal.unchanged()?;
     }
     require(
-        record("generation-registry", "catalog.json", mount)? == catalog
-            && recovery_context::subvolumes(Path::new(IndependentGuard::TOP))? == inventory,
+        self::review(config, &control, top.as_fd())? == review,
         "media catalog or inventory changed during planning",
     )?;
     context.recheck()?;
@@ -210,60 +213,192 @@ pub(crate) fn execute_locked<F: FnMut(&str, &Value) -> Result<()>>(
     media.save(id, terminal, Some(&running), lock)?;
     result
 }
-/// Retained snapshots that a media restore may target: ready births of the
-/// configured root matched to ready catalog generations with the same root UUID.
-pub(crate) fn choices(config: &Value) -> Result<Vec<Value>> {
-    storage::validate(config)?;
-    let filesystem = records::text(config, "filesystem_uuid")?;
-    media_origin::current()?;
-    let control = files::directory(Path::new(operation::CONTROL), Some(0))?;
-    let mount = mount_identity::id(control.as_fd(), true)?;
-    let catalog = record("generation-registry", "catalog.json", mount)?;
-    crate::catalog::validate(&catalog, filesystem)?;
-    let folder = Path::new(operation::CONTROL).join("root-births");
-    let directory = files::directory(&folder, Some(0))?;
-    require(
-        mount_identity::id(directory.as_fd(), true)? == mount,
-        "root birth registry crosses a mount",
-    )?;
-    let mut names = std::fs::read_dir(&folder)?
-        .take(birth_runtime::MAX_RECORDS + 1)
-        .map(|row| {
-            row?.file_name()
-                .into_string()
-                .map_err(|_| Error("root birth filename encoding".into()))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    require(
-        names.len() <= birth_runtime::MAX_RECORDS,
-        "root birth registry count bound",
-    )?;
-    names.sort();
-    let mut result = Vec::new();
-    for name in names {
-        let id = name
-            .strip_suffix(".json")
-            .ok_or_else(|| Error("unknown or interrupted root birth write".into()))?;
-        identity::safe_id(id)?;
-        let source =
-            control_record::read(&directory, Path::new(&name), catalog::MAX_CATALOG, mount)?;
-        birth::validate(&source, id, filesystem)?;
-        if source["phase"] != "ready" || source["source"]["path"] != config["root_subvol"] {
-            continue;
-        }
-        let Some(generations) = catalog["generations"].as_object() else {
-            continue;
-        };
-        for (generation, record) in generations {
-            if record["state"] == "ready"
-                && record["material"]["root_identity"]["uuid"] == source["root"]["uuid"]
-            {
-                result.push(value!({"birth":id,"generation":generation,
-                    "kernels":record["material"]["kernels"],
-                    "snapshot":source["snapshot"]["object"]["path"]}));
-                require(result.len() <= 64, "snapshot list bound")?;
+#[derive(PartialEq)]
+pub(crate) struct Review {
+    catalog: Value,
+    births: crate::recovery_journal::Records,
+    publications: crate::recovery_journal::Records,
+    inventory: crate::recovery_journal::Records,
+    current: Value,
+}
+
+impl Review {
+    pub(crate) fn selection(
+        &self,
+        birth: &str,
+        generation: &str,
+    ) -> Result<(&Value, &Value, Value)> {
+        let source = self
+            .births
+            .get(birth)
+            .ok_or_else(|| Error("recovery birth missing".into()))?;
+        let record = &self.catalog["generations"][generation];
+        require(
+            crate::recovery_lineage::matches(source, record),
+            "recovery birth and generation differ",
+        )?;
+        let lineage = crate::recovery_lineage::prove(
+            source,
+            &self.current,
+            &self.births,
+            &self.catalog,
+            &self.publications,
+        )?;
+        Ok((source, record, lineage))
+    }
+
+    pub(crate) fn review_digest(&self) -> Result<String> {
+        json::fingerprint(&value!({"catalog":self.catalog,"births":self.births,
+            "publications":self.publications,"inventory":self.inventory,"current":self.current}))
+    }
+
+    pub(crate) fn choices(&self) -> Result<Vec<Value>> {
+        let mut result = Vec::new();
+        for (birth, source) in &self.births {
+            for (generation, record) in json::object(&self.catalog["generations"])? {
+                if self.selection(birth, generation).is_ok() {
+                    result.push(value!({"birth":birth,"generation":generation,
+                        "kernels":record["material"]["kernels"],
+                        "snapshot":source["snapshot"]["object"]["path"],
+                        "ordinal":record["ordinal"]}));
+                    require(result.len() <= 64, "snapshot list bound")?;
+                }
             }
         }
+        result.sort_by_key(|row| std::cmp::Reverse(row["ordinal"].as_u64()));
+        Ok(result)
+    }
+}
+
+pub(crate) fn review(
+    config: &Value,
+    control: &std::fs::File,
+    top: std::os::fd::BorrowedFd<'_>,
+) -> Result<Review> {
+    storage::validate(config)?;
+    let filesystem = records::text(config, "filesystem_uuid")?;
+    require(
+        filesystem::observe(top)?["filesystem_uuid"] == filesystem
+            && filesystem::observe(control.as_fd())?["filesystem_uuid"] == filesystem
+            && subvolume_control(config, control)?,
+        "media control and top storage binding refused",
+    )?;
+    let mount = mount_identity::id(control.as_fd(), true)?;
+    let catalog = match files::optional_directory_relative(
+        control,
+        Path::new("generation-registry"),
+        Some(0),
+    )? {
+        Some(folder) => {
+            require(
+                folder.metadata()?.mode() & 0o7777 == 0o700
+                    && mount_identity::id(folder.as_fd(), true)? == mount,
+                "unsafe media generation registry",
+            )?;
+            control_record::read(
+                &folder,
+                Path::new("catalog.json"),
+                catalog::MAX_CATALOG,
+                mount,
+            )?
+        }
+        None => catalog::empty(filesystem)?,
+    };
+    crate::catalog::validate(&catalog, filesystem)?;
+    let births = registry(
+        control,
+        "root-births",
+        birth_runtime::MAX_RECORDS,
+        |v, id| birth::validate(v, id, filesystem),
+    )?;
+    let publications = registry(control, "boot-publications", 128, |v, id| {
+        crate::generation_publication::validate(v, id)?;
+        require(
+            v["filesystem_uuid"] == filesystem && v["phase"] == "complete",
+            "incomplete or foreign media boot publication",
+        )
+    })?;
+    let top_mount = mount_identity::id(top, false)?;
+    let rows = crate::storage_runtime::rows()?;
+    require(
+        rows.iter()
+            .filter(|row| row.target == IndependentGuard::TOP)
+            .count()
+            == 1
+            && rows.iter().any(|row| {
+                row.target == IndependentGuard::TOP
+                    && row.filesystem == "btrfs"
+                    && row.root == "/"
+                    && row.id == top_mount
+            }),
+        "media top level is missing or shadowed",
+    )?;
+    let inventory = recovery_context::subvolumes(Path::new(IndependentGuard::TOP))?;
+    let name = records::text(config, "root_subvol")?;
+    let current = inventory
+        .get(name)
+        .ok_or_else(|| Error("media current root is missing".into()))?
+        .clone();
+    let observed = birth_runtime::observe(
+        &Path::new(IndependentGuard::TOP).join(name),
+        name,
+        filesystem,
+    )?;
+    require(
+        observed.1 == current && !observed.2,
+        "media current root changed",
+    )?;
+    Ok(Review {
+        catalog,
+        births,
+        publications,
+        inventory,
+        current,
+    })
+}
+
+fn subvolume_control(config: &Value, control: &std::fs::File) -> Result<bool> {
+    let name = records::text(config, "control_subvol")?;
+    let row = crate::storage_runtime::rows()?
+        .into_iter()
+        .find(|row| row.target == operation::CONTROL);
+    Ok(control.metadata()?.uid() == 0
+        && control.metadata()?.mode() & 0o7777 == 0o700
+        && row.is_some_and(|row| {
+            row.root == format!("/{name}")
+                && row.filesystem == "btrfs"
+                && mount_identity::id(control.as_fd(), false).is_ok_and(|id| id == row.id)
+        }))
+}
+
+fn registry(
+    control: &std::fs::File,
+    folder: &str,
+    max: usize,
+    mut validate: impl FnMut(&Value, &str) -> Result<()>,
+) -> Result<crate::recovery_journal::Records> {
+    let mut result = crate::recovery_journal::Records::new();
+    let Some(directory) = files::optional_directory_relative(control, Path::new(folder), Some(0))?
+    else {
+        return Ok(result);
+    };
+    let mount = mount_identity::id(control.as_fd(), true)?;
+    require(
+        directory.metadata()?.mode() & 0o7777 == 0o700
+            && mount_identity::id(directory.as_fd(), true)? == mount,
+        "unsafe media registry",
+    )?;
+    for name in files::directory_names(&directory, max)? {
+        let name = name
+            .to_str()
+            .ok_or_else(|| Error("media registry filename encoding".into()))?;
+        let id = name
+            .strip_suffix(".json")
+            .ok_or_else(|| Error("unknown or interrupted media registry write".into()))?;
+        identity::safe_id(id)?;
+        let value = control_record::read(&directory, Path::new(name), catalog::MAX_CATALOG, mount)?;
+        validate(&value, id)?;
+        result.insert(id.to_owned(), value);
     }
     Ok(result)
 }

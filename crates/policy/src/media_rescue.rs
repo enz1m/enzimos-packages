@@ -255,7 +255,7 @@ fn mount(args: &[&str]) -> Result<()> {
     tool("/usr/bin/mount", args).map(|_| ())
 }
 
-fn mount_block(block: &Block, kind: &str, options: &str, target: &str) -> Result<()> {
+pub(crate) fn mount_block(block: &Block, kind: &str, options: &str, target: &str) -> Result<()> {
     block.recheck()?;
     let output = process::run_with_fds(
         "/usr/bin/mount",
@@ -300,7 +300,7 @@ fn boot_menu_matches(menu: &str, filesystem: &str, luks: Option<&str>) -> Result
     ))
 }
 
-fn root_options(read_only: bool) -> &'static str {
+pub(crate) fn root_options(read_only: bool) -> &'static str {
     if read_only {
         "ro,rescue=nologreplay,subvolid=5,nodiscard,nosuid,nodev"
     } else {
@@ -642,7 +642,13 @@ pub(crate) fn run(console: &mut Console) -> Result<Value> {
             _ => console.say("Choose 1, 2 or 3."),
         }
     }
-    let choices = media_plan::choices(config)?;
+    let review = {
+        let control = files::directory(Path::new(operation::CONTROL), Some(0))?;
+        let held_top = files::directory(top, Some(0))?;
+        media_plan::review(config, &control, held_top.as_fd())?
+    };
+    let expected_review = review.review_digest()?;
+    let choices = review.choices()?;
     require(
         !choices.is_empty(),
         "no qualified retained system snapshots; reboot and choose the terminal to retrieve files",
@@ -710,6 +716,7 @@ pub(crate) fn run(console: &mut Console) -> Result<Value> {
         config,
         choice["birth"].as_str().unwrap_or_default(),
         choice["generation"].as_str().unwrap_or_default(),
+        &expected_review,
         &lock,
     )?;
     let result = media_plan::execute_locked(&plan, &lock, |phase, _| {

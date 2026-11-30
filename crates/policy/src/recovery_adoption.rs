@@ -66,9 +66,9 @@ pub fn adopt_locked(id: &str, digest: &str, lock: &files::Lock) -> Result<Value>
     };
     if let Some(expected) = &superseded {
         require(
-            ["id", "uuid"]
-                .iter()
-                .all(|key| expected[*key] == job["plan"]["source_birth"]["source"][*key]),
+            ["id", "uuid"].iter().all(|key| {
+                expected[*key] == crate::recovery_lineage::current_root(&job["plan"])[*key]
+            }),
             "superseded original root identity changed; adoption refused",
         )?;
         let mut top = crate::storage_runtime::TopMount::open(&idle.guard)?;

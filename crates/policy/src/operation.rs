@@ -58,6 +58,17 @@ pub fn try_lock() -> Result<Option<files::Lock>> {
     }
     Ok(lock)
 }
+pub(crate) fn lock_graphical_recovery() -> Result<files::Lock> {
+    root_only()?;
+    require(
+        crate::graphical_recovery::requested()?,
+        "graphical recovery boot required",
+    )?;
+    let directory = Path::new("/run/enzimos");
+    files::ensure_directory(directory, 0o700, 0)?;
+    files::Lock::try_acquire(&directory.join("operation.lock"), 0)?
+        .ok_or_else(|| enzimos_platform::Error(BUSY.into()))
+}
 /// Whether another process holds the operation lock; a probe that never
 /// keeps it and skips the pending-entry checks of [`try_lock`].
 ///

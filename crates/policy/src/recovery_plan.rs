@@ -20,6 +20,7 @@ pub struct Review {
     births: birth_runtime::Store,
     live: std::fs::File,
     actual: Value,
+    lineage: Value,
     birth_id: String,
     generation: String,
 }
@@ -63,18 +64,21 @@ impl Review {
             .get(birth_id)
             .ok_or_else(|| Error("recorded recovery birth missing".into()))?;
         require(
-            source["phase"] == "ready" && source["source"]["path"] == config["root_subvol"],
-            "completed birth from current configured root required",
+            crate::recovery_lineage::matches(source, generation_record),
+            "completed birth with matching boot material and inventory required",
         )?;
         let source_name = records::text(config, "root_subvol")?;
         let (live, actual, readonly) =
             birth_runtime::observe(Path::new("/"), source_name, filesystem)?;
-        require(
-            !readonly
-                && ["id", "uuid"]
-                    .iter()
-                    .all(|key| actual[*key] == source["source"][*key]),
-            "actual configured source root changed",
+        require(!readonly, "actual configured source root is read-only")?;
+        let publications = serde_json::from_value(idle.records["boot_publications"].clone())
+            .map_err(|_| Error("boot publication records unavailable".into()))?;
+        let lineage = crate::recovery_lineage::prove(
+            source,
+            &actual,
+            &births.records,
+            &ledger.data,
+            &publications,
         )?;
         let rows = crate::storage_runtime::rows()?;
         let roots = rows
@@ -92,6 +96,7 @@ impl Review {
             births,
             live,
             actual,
+            lineage,
             birth_id: birth_id.into(),
             generation: generation.into(),
         };
@@ -121,7 +126,7 @@ impl Review {
         )?;
         let jobs = Journal::open(Kind::Jobs, false)?;
         let view = value!({"storage":self.idle.guard.configuration,"boot_id":operation::boot_id()?,
-            "birth":source,"generation":generation,"live_root":self.actual,
+            "birth":source,"generation":generation,"live_root":self.actual,"rolling_lineage":self.lineage,
             "catalog_epoch":self.ledger.evidence()?,"birth_epochs":self.births.evidence()?,
             "jobs_epoch":jobs.evidence()?,"idle":self.idle.records,
             "boot_uuid":self.volume.uuid,"boot_mount":self.volume.unique,
@@ -198,6 +203,7 @@ fn prepare_checked<F: FnMut() -> Result<()>>(
         births,
         live,
         actual,
+        lineage,
         ..
     } = review;
     let config = &idle.guard.configuration;
@@ -262,6 +268,9 @@ fn prepare_checked<F: FnMut() -> Result<()>>(
         protected.insert(role.into(), expected.clone());
     }
     let mut plan = value!({"schema":1,"id":id,"created_boot":operation::boot_id()?,"filesystem_uuid":filesystem,"boot_uuid":volume.uuid,"storage":config,"protected":protected,"source_birth":source,"generation":generation,"target_name":target,"material":generation_record["material"]});
+    if !lineage.is_null() {
+        plan["rolling_lineage"] = lineage;
+    }
     plan["plan_sha256"] = value!(json::fingerprint(&plan)?);
     records::plan(&plan)?;
     recovery_context::contents(&plan, &snapshot_path, &volume)?;

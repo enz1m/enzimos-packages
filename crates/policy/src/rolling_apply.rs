@@ -522,6 +522,180 @@ fn unchanged(id: &str, status: &str) -> Value {
     value!({"generation":id,"status":status,"reboot_requested":false})
 }
 
+fn retain_predecessor(
+    id: &str,
+    guard: &Guard,
+    inventory: &Value,
+    trial_boot: Option<&Path>,
+    lock: &files::Lock,
+    authorize: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    let fallback_id = format!("old-{id}");
+    crate::identity::safe_id(&fallback_id)?;
+    let root_name = text(&guard.configuration, "root_subvol")?;
+    let live = files::directory(Path::new("/"), Some(0))?;
+    let (root_identity, readonly) = subvolume::observe(live.as_fd(), root_name)?;
+    require(!readonly, "running root is read-only")?;
+    let command = files::read_kernel(Path::new("/proc/cmdline"), 65536)?;
+    let command = std::str::from_utf8(&command)
+        .map_err(|_| Error("running kernel options encoding".into()))?;
+    let options = update_plan::options(command, root_name)?
+        .split_whitespace()
+        .filter(|word| !word.starts_with("initrd="))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let kernels = update_plan::installed_kernels()?;
+    let volume = Volume::observe()?;
+    let catalog = catalog::Transaction::begin()?;
+    let additional = if trial_boot.is_some() { 2 } else { 1 };
+    require(
+        json::object(&catalog.data["generations"])?.len() + additional
+            <= crate::update_resources::BOOT_GENERATIONS,
+        "boot generation retention requires review",
+    )?;
+    let (prefix, expected) = if command
+        .split_whitespace()
+        .any(|word| word.starts_with("enzimos.generation="))
+    {
+        let generation = boot_options::marker(command, "enzimos.generation")?;
+        let record = &catalog.data["generations"][&generation];
+        require(
+            record["state"] == "ready"
+                && record["material"]["kernels"] == kernels
+                && ["path", "id", "uuid"]
+                    .iter()
+                    .all(|key| root_identity[*key] == record["material"]["root_identity"][*key])
+                && crate::recovery_context::fingerprint_entries(&volume, record)?
+                    == record["entry_fingerprints"],
+            "running predecessor differs from its boot publication",
+        )?;
+        (
+            PathBuf::from(format!("enzimos/generations/{generation}")),
+            Some(&record["material"]["files"]),
+        )
+    } else {
+        (PathBuf::new(), None)
+    };
+    let mut artifacts = Vec::new();
+    let mut old_bytes = 0u64;
+    let mut new_bytes = 0u64;
+    for name in generation_stage::NAMES {
+        let artifact = volume.artifact(&prefix.join(name), 128 * 1024 * 1024)?;
+        old_bytes += artifact.bytes;
+        if let Some(trial_boot) = trial_boot {
+            new_bytes += fs::metadata(trial_boot.join(name))?.len();
+        }
+        if let Some(expected) = expected {
+            require(
+                json::array(expected)?.iter().any(|row| {
+                    row["name"] == name
+                        && row["bytes"] == artifact.bytes
+                        && row["sha256"] == artifact.sha
+                }),
+                "predecessor boot artifact changed",
+            )?;
+        }
+        artifacts.push((name, artifact));
+    }
+    let signed = crate::secure_boot::configured()?;
+    let mut needed = crate::update_resources::publication_required(old_bytes, signed)?;
+    if trial_boot.is_some() {
+        needed = needed
+            .checked_add(crate::update_resources::publication_required(
+                new_bytes, signed,
+            )?)
+            .ok_or_else(|| Error("rolling ESP reservation overflow".into()))?;
+    }
+    require(
+        crate::update_resources::available(&volume.directory)? >= needed,
+        "ESP has insufficient space for the verified boot publications",
+    )?;
+    let stage = tempfile::Builder::new()
+        .prefix(".rolling-predecessor-")
+        .tempdir_in(operation::STATE)?;
+    let stage_directory = files::directory(stage.path(), Some(0))?;
+    let mut checkpoint = || {
+        authorize()?;
+        lock.recheck()?;
+        guard.recheck()?;
+        catalog.recheck()?;
+        volume.writable()
+    };
+    for (name, artifact) in &artifacts {
+        stream_copy::verified_with_checkpoint(
+            &mut artifact.file.try_clone()?,
+            &stage_directory,
+            name,
+            artifact.bytes,
+            &artifact.sha,
+            0,
+            &mut || {
+                checkpoint()?;
+                artifact.recheck()
+            },
+        )?;
+    }
+    let mut birth = Value::Null;
+    fallback::create_locked(&fallback_id, lock, |phase, row| {
+        checkpoint()?;
+        require(
+            row["source"] == root_identity && row["inventory_sha256"] == *inventory,
+            "rolling predecessor changed before snapshot",
+        )?;
+        if phase == "ready" {
+            birth = row["root"].clone();
+        }
+        Ok(())
+    })?;
+    checkpoint()?;
+    drop(catalog);
+    let name = text(&birth, "path")?;
+    let options = boot_options::root_options(&options, name)?;
+    let identity = value!({"path":name,"id":birth["id"],"uuid":birth["uuid"],
+        "ownership":"not-established"});
+    let mut top = TopMount::open(guard)?;
+    let root = files::directory_relative(top.directory()?, Path::new(name), Some(0))?;
+    let source = generation_stage::Stage::observe(
+        stage.path(),
+        &fallback_id,
+        &kernels,
+        &options,
+        &root,
+        &top.path().join(name),
+        &identity,
+    )?;
+    require(
+        source.material["inventory_sha256"] == *inventory,
+        "retained predecessor package inventory differs from its snapshot",
+    )?;
+    generation_publish_runtime::publish_retained(&source, &fallback_id, lock, authorize)?;
+    drop(source);
+    drop(root);
+    top.close()
+}
+
+/// Create a bootable system restore point for the current installed root.
+///
+/// # Errors
+/// Fails when authorization, inventory, storage or boot material cannot be verified.
+pub fn create_restore_point(
+    lock: &files::Lock,
+    authorize: &mut dyn FnMut() -> Result<()>,
+) -> Result<Value> {
+    authorize()?;
+    lock.recheck()?;
+    let snapshot = Snapshot::online()?;
+    require(
+        matches!(fs::symlink_metadata("/var/lib/pacman/db.lck"), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+        "package transaction prevents a manual restore point",
+    )?;
+    let id = format!("manual-{}", files::random_hex(12)?);
+    let inventory = value!(json::sha256(rolling_update::inventory()?.as_bytes()));
+    snapshot.recheck()?;
+    retain_predecessor(&id, &snapshot.guard, &inventory, None, lock, authorize)?;
+    Ok(value!({"message":"System restore point created.","generation":format!("old-{id}")}))
+}
+
 fn prepare_generation(
     id: &str,
     guard: &Guard,
@@ -841,8 +1015,8 @@ pub fn apply(
     )?;
     let catalog = catalog::Transaction::begin()?;
     require(
-        json::object(&catalog.data["generations"])?.len()
-            < crate::update_resources::BOOT_GENERATIONS,
+        json::object(&catalog.data["generations"])?.len() + 2
+            <= crate::update_resources::BOOT_GENERATIONS,
         "boot generation retention requires review",
     )?;
     root_rebind_boot::generations(&volume, &catalog.data)?;
@@ -879,6 +1053,14 @@ pub fn apply(
     require(
         json::sha256(rolling_update::inventory()?.as_bytes()) == check.review["inventory_sha256"],
         "installed package inventory changed before rolling publication",
+    )?;
+    retain_predecessor(
+        id,
+        guard,
+        &check.review["inventory_sha256"],
+        Some(&staged.boot),
+        lock,
+        authorize,
     )?;
     let publication = staged.publish(id, guard, lock, authorize)?;
     let receipt = value!({"schema":1,"source":expected["source"],"generation":id,"boot_id":expected["boot_id"],
