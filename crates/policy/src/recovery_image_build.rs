@@ -35,6 +35,14 @@ const TOOLS: &[&str] = &[
     "sbverify",
     "objcopy",
 ];
+const PCR_SIGNING_FILES: &[&str] = &[
+    "usr/lib/systemd/systemd-measure",
+    "usr/lib/libtss2-esys.so.0",
+    "usr/lib/libtss2-mu.so.0",
+    "usr/lib/libtss2-rc.so.0",
+    "usr/lib/libtss2-sys.so.1",
+    "usr/lib/libtss2-tcti-device.so.0",
+];
 fn check_base(
     base: &[u8],
     release: &str,
@@ -93,6 +101,16 @@ fn check_base(
         require(
             seen.contains_key(&name),
             "image fixed coordinator tool missing",
+        )?;
+    }
+    for name in PCR_SIGNING_FILES {
+        require(
+            seen.get(*name).is_some_and(|member| {
+                member.mode & libc::S_IFMT == libc::S_IFREG
+                    && member.mode & 0o022 == 0
+                    && member.mode & 0o111 != 0
+            }),
+            &format!("image PCR signing executable missing or unsafe: {name}"),
         )?;
     }
     let builtin = std::str::from_utf8(builtin)

@@ -18,6 +18,13 @@ build() {
     done < <(find "$lib" \( -path "$lib/site-packages" -o -path "$lib/test" -o -path "$lib/idlelib" -o -path "$lib/tkinter" \
         -o -path "$lib/turtledemo" -o -path "$lib/ensurepip" -o -path "$lib/config-*" -o -name __pycache__ -o -name '_tkinter*' \) -prune -o -type f -print0)
     add_binary /usr/bin/ukify
+    add_binary /usr/lib/systemd/systemd-measure || return
+    # Include the TPM SONAMEs explicitly because systemd-measure loads them at runtime.
+    # Add the shared dependencies before ESYS so mkinitcpio keeps the regular files.
+    for tool in libtss2-mu.so.0 libtss2-sys.so.1 libtss2-esys.so.0 libtss2-rc.so.0 libtss2-tcti-device.so.0; do
+        file=$(readlink -f "/usr/lib/$tool") || return
+        add_binary "$file" "/usr/lib/$tool" || return
+    done
     add_binary /usr/lib/libcrypt.so.2
     add_binary /usr/bin/env
     add_file /usr/lib/systemd/boot/efi/linuxx64.efi.stub
