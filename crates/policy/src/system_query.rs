@@ -59,6 +59,25 @@ struct Folder {
     inode: Option<files::FileIdentity>,
     records: BTreeMap<String, Record>,
 }
+// Keep the public status small even when a transaction spans a full repository.
+fn review_packages(rows: &Value) -> Vec<Value> {
+    rows.as_array()
+        .into_iter()
+        .flatten()
+        .take(64)
+        .filter_map(|row| {
+            let name = row["name"].as_str()?;
+            let version = row["version"].as_str()?;
+            [name, version]
+                .iter()
+                .all(|text| {
+                    !text.is_empty() && text.len() <= 160 && !text.chars().any(char::is_control)
+                })
+                .then(|| value!({"name":name,"version":version}))
+        })
+        .collect()
+}
+
 fn names(dir: &File, maximum: usize) -> Result<Vec<String>> {
     let mut names = Vec::new();
     for item in files::directory_names(dir, maximum)? {
@@ -398,6 +417,8 @@ pub fn system() -> Result<Value> {
                     }
                     update["rolling_review_sha256"] =
                         value!(crate::rolling_apply::review_digest(&status)?);
+                    update["packages"] = value!(review_packages(&status["packages"]));
+                    update["removals"] = value!(review_packages(&status["removals"]));
                 }
                 update
             }
