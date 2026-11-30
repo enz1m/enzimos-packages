@@ -82,6 +82,10 @@ pub(crate) fn refresh_authorized(
             && std::fs::read_link(mask)? == Path::new("/dev/null"),
         "owner loaders require the installed automatic updater mask before publication",
     )?;
+    owner.publish_enrollment_certificate(volume, &mut || {
+        authorize()?;
+        lock.recheck()
+    })?;
     let certificate = memfile::sealed("enzimos-loader-certificate", &material.pem)?;
     let receipt = Path::new(secure_boot::DIRECTORY).join("loaders.json");
     let receipt_parent = files::directory(

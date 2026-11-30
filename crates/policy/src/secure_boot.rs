@@ -27,6 +27,7 @@ pub const DB: &str = "db-d719b2cb-3d3a-4596-a3bc-dad00e67656f";
 const SHIM_GUID: &str = "605dab50-e046-4300-abb6-3dd810dd8b23";
 /// Shim's runtime view of the machine owner key database.
 pub const MOK: &str = "MokListRT-605dab50-e046-4300-abb6-3dd810dd8b23";
+pub(crate) const ENROLLMENT_CERTIFICATE: &str = "ENROLL_THIS_KEY.cer";
 /// Temporary owner directory member used while preparing an unenrolled first boot.
 pub const MOK_PREPARE: &str = "mok-install";
 fn crypto<T>(v: std::result::Result<T, openssl::error::ErrorStack>) -> Result<T> {

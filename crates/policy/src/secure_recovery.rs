@@ -189,6 +189,8 @@ pub fn publish_entries() -> Result<Value> {
     let lock = operation::lock_wait(Duration::from_secs(900))?;
     let volume = Volume::observe()?;
     volume.writable()?;
+    crate::secure_owner_source::Owner::observe()?
+        .publish_enrollment_certificate(&volume, &mut || lock.recheck())?;
     let mut entries = read_entries(&volume)?;
     let mut changed = Vec::new();
     for name in [ENVIRONMENT_ENTRY, CONSOLE_ENTRY] {

@@ -266,6 +266,62 @@ impl Owner {
         self.material.as_ref()
     }
 
+    pub(crate) fn publish_enrollment_certificate(
+        &self,
+        volume: &crate::boot_volume::Volume,
+        checkpoint: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        if !self.uses_shim() {
+            return Ok(());
+        }
+        let material = self.material().ok_or_else(|| {
+            enzimos_platform::Error("machine enrollment certificate missing".into())
+        })?;
+        let name = Path::new(secure_boot::ENROLLMENT_CERTIFICATE);
+        let limit = 16384;
+        let verify = |file: &File| -> Result<bool> {
+            require(
+                mount_identity::id(file.as_fd(), true)? == volume.unique,
+                "enrollment certificate crosses another mount",
+            )?;
+            Ok(files::read_file(file, limit, Some(0), true)? == material.der)
+        };
+        checkpoint()?;
+        self.recheck()?;
+        volume.writable()?;
+        let mode = files::public_file_mode(&volume.directory)?;
+        match files::optional_relative(&volume.directory, name)? {
+            Some(file) if !verify(&file)? => {
+                files::atomic_replace_original(
+                    &volume.directory,
+                    name,
+                    &material.der,
+                    mode,
+                    Some(0),
+                    limit,
+                    &file,
+                )?;
+            }
+            Some(_) => {}
+            None => files::atomic_relative(
+                &volume.directory,
+                name,
+                &material.der,
+                mode,
+                Some(0),
+                false,
+                limit,
+            )?,
+        }
+        require(
+            verify(&files::open_relative(&volume.directory, name)?)?,
+            "published enrollment certificate differs from installed owner credentials",
+        )?;
+        volume.recheck()?;
+        self.recheck()?;
+        checkpoint()
+    }
+
     pub(crate) fn uses_shim(&self) -> bool {
         self.shim
     }
