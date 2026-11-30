@@ -613,7 +613,8 @@ fn retain_predecessor(
     let stage = tempfile::Builder::new()
         .prefix(".rolling-predecessor-")
         .tempdir_in(operation::STATE)?;
-    let stage_directory = files::directory(stage.path(), Some(0))?;
+    let boot = stage.path().join("boot");
+    let stage_directory = files::create_directory(&boot, 0o700, 0)?;
     let mut checkpoint = || {
         authorize()?;
         lock.recheck()?;
@@ -657,7 +658,7 @@ fn retain_predecessor(
     let mut top = TopMount::open(guard)?;
     let root = files::directory_relative(top.directory()?, Path::new(name), Some(0))?;
     let source = generation_stage::Stage::observe(
-        stage.path(),
+        &boot,
         &fallback_id,
         &kernels,
         &options,
