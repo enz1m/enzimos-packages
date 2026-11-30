@@ -34,7 +34,10 @@ pub fn pam(body: &str, service: &str) -> Result<String> {
             "session optional pam_oo7.so auto_start",
             "password optional pam_oo7.so",
         ],
-        "enzui-lock" => &["auth optional pam_oo7.so", "session optional pam_oo7.so"],
+        "enzui-lock" => &[
+            "auth optional pam_oo7.so",
+            "session optional pam_oo7.so auto_start",
+        ],
         "passwd" => &["password optional pam_oo7.so"],
         _ => return Err(Error("fixed PAM service required".into())),
     };
@@ -785,7 +788,9 @@ mod runtime_tests {
         assert!(greetd.contains("password include system-local-login"));
         assert_eq!(greetd.matches("pam_oo7.so").count(), 3);
         let lock = std::fs::read_to_string(t.path().join("etc/pam.d/enzui-lock")).unwrap();
-        assert!(lock.contains("session optional pam_oo7.so"));
+        assert!(lock.contains("session optional pam_oo7.so auto_start"));
+        let old_lock = lock.replace("pam_oo7.so auto_start", "pam_oo7.so");
+        assert_eq!(pam(&old_lock, "enzui-lock").unwrap(), lock);
         assert_eq!(first["provider"], "oo7");
         let old = "auth include system-local-login\n# BEGIN enzimOS desktop integration\nauth optional pam_gnome_keyring.so\n# END enzimOS desktop integration\n";
         let migrated = pam(old, "greetd").unwrap();
