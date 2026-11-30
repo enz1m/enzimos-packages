@@ -125,53 +125,265 @@ index ba1e2be..d4cb735 100644
          }
          Ok(Err(e)) => {
 diff --git a/server/src/plasma/prompter.rs b/server/src/plasma/prompter.rs
-index bf41987..318932b 100644
+index bf41987..b4601bb 100644
 --- a/server/src/plasma/prompter.rs
 +++ b/server/src/plasma/prompter.rs
-@@ -31,6 +31,35 @@ pub enum CallbackAction {
+@@ -31,6 +31,111 @@ pub enum CallbackAction {
      Keep = 1,
  }
  
 +pub(crate) const ENZUI_PROMPTER: &str = "dev.enzui.SecretPrompter";
 +
++fn names_enzui(desktops: &str) -> bool {
++    desktops.split(':').any(|desktop| desktop.eq_ignore_ascii_case("enzUI"))
++}
++
++/// Whether the account's desktop is enzUI and its prompter can be started.
++///
++/// Inside enzUI every graphical prompt goes to the enzUI prompter; the GNOME
++/// prompter is never used there.
 +pub(crate) async fn in_enzui_environment(connection: &zbus::Connection) -> bool {
-+    let Ok(unit) = zbus::Proxy::new(
++    let Ok(bus) = zbus::fdo::DBusProxy::new(connection).await else {
++        return false;
++    };
++    if !bus
++        .list_activatable_names()
++        .await
++        .is_ok_and(|names| names.iter().any(|name| name.as_str() == ENZUI_PROMPTER))
++    {
++        return false;
++    }
++    if std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|value| names_enzui(&value)) {
++        return true;
++    }
++    // The daemon may start during PAM, before the desktop exports its
++    // environment, so ask the user manager for the current state.
++    if let Ok(unit) = zbus::Proxy::new(
 +        connection,
 +        "org.freedesktop.systemd1",
 +        "/org/freedesktop/systemd1/unit/enzui_2dsession_2etarget",
 +        "org.freedesktop.systemd1.Unit",
 +    )
 +    .await
++        && unit
++            .get_property::<String>("ActiveState")
++            .await
++            .is_ok_and(|state| matches!(state.as_str(), "active" | "activating"))
++    {
++        return true;
++    }
++    let Ok(manager) = zbus::Proxy::new(
++        connection,
++        "org.freedesktop.systemd1",
++        "/org/freedesktop/systemd1",
++        "org.freedesktop.systemd1.Manager",
++    )
++    .await
 +    else {
 +        return false;
 +    };
-+    // The user service may start during PAM, before the desktop exports its environment.
-+    if !unit
-+        .get_property::<String>("ActiveState")
++    manager
++        .get_property::<Vec<String>>("Environment")
 +        .await
-+        .is_ok_and(|state| matches!(state.as_str(), "active" | "activating"))
-+    {
-+        return false;
++        .is_ok_and(|environment| {
++            environment.iter().any(|entry| {
++                entry
++                    .strip_prefix("XDG_CURRENT_DESKTOP=")
++                    .is_some_and(names_enzui)
++            })
++        })
++}
++
++/// The systemd unit that holds the process, such as
++/// `app-flatpak-org.example.App-1234.scope`, so the prompter can name the app.
++pub(crate) async fn peer_unit(pid: u32) -> Option<String> {
++    let cgroup = tokio::fs::read_to_string(format!("/proc/{pid}/cgroup"))
++        .await
++        .ok()?;
++    unit_from_cgroup(&cgroup)
++}
++
++fn unit_from_cgroup(cgroup: &str) -> Option<String> {
++    let path = cgroup.lines().find_map(|line| line.strip_prefix("0::"))?;
++    let unit = path
++        .rsplit('/')
++        .find(|part| part.ends_with(".scope") || part.ends_with(".service"))?;
++    (unit.len() <= 255 && unit.chars().all(|c| c.is_ascii_graphic())).then(|| unit.to_owned())
++}
++
++#[cfg(test)]
++mod enzui_tests {
++    use super::*;
++
++    #[test]
++    fn only_an_enzui_desktop_list_selects_the_enzui_prompter() {
++        assert!(names_enzui("enzUI:Hyprland"));
++        assert!(names_enzui("enzui"));
++        assert!(!names_enzui("KDE"));
++        assert!(!names_enzui("GNOME:enzUIish"));
 +    }
-+    let Ok(bus) = zbus::fdo::DBusProxy::new(connection).await else {
-+        return false;
-+    };
-+    bus.list_activatable_names()
-+        .await
-+        .is_ok_and(|names| names.iter().any(|name| name.as_str() == ENZUI_PROMPTER))
++
++    #[test]
++    fn the_peer_unit_is_the_innermost_scope_or_service() {
++        let flatpak = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-io.github.enzui.Music-4356.scope\n";
++        assert_eq!(
++            unit_from_cgroup(flatpak).as_deref(),
++            Some("app-flatpak-io.github.enzui.Music-4356.scope")
++        );
++        let service = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/oo7-portal.service\n";
++        assert_eq!(unit_from_cgroup(service).as_deref(), Some("oo7-portal.service"));
++        assert_eq!(unit_from_cgroup("0::/\n"), None);
++        assert_eq!(unit_from_cgroup("1:name=systemd:/x.scope\n"), None);
++    }
 +}
 +
  #[must_use]
  pub async fn in_plasma_environment(connection: &zbus::Connection) -> bool {
      static IS_PLASMA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-@@ -179,9 +208,13 @@ impl PlasmaPrompterCallback {
+@@ -82,6 +187,38 @@ pub trait PlasmaPrompter {
+     ) -> Result<(), ServiceError>;
+ }
+ 
++#[zbus::proxy(
++    default_service = "dev.enzui.SecretPrompter",
++    interface = "dev.enzui.SecretPrompter1",
++    default_path = "/SecretPrompter"
++)]
++pub trait EnzuiPrompter {
++    fn begin(
++        &self,
++        request: &ObjectPath<'_>,
++        kind: &str,
++        options: std::collections::HashMap<&str, zbus::wire::Variant<'_>>,
++    ) -> Result<(), ServiceError>;
++}
++
++async fn read_secret(fd: OwnedFd) -> Option<Secret> {
++    let owned = fd.as_fd().try_clone_to_owned().ok()?;
++    let stream = std::os::unix::net::UnixStream::from(owned);
++    stream.set_nonblocking(true).ok()?;
++    let mut stream = tokio::net::UnixStream::from_std(stream).ok()?;
++    let mut buffer = zeroize::Zeroizing::new(Vec::new());
++    let read = tokio::time::timeout(
++        std::time::Duration::from_secs(5),
++        stream.read_to_end(&mut buffer),
++    )
++    .await;
++    if !matches!(read, Ok(Ok(_))) || buffer.is_empty() || buffer.len() > 4096 {
++        return None;
++    }
++    let text = String::from_utf8(buffer.to_vec()).ok()?;
++    Some(oo7::Secret::from(text))
++}
++
+ #[derive(Clone)]
+ pub struct PlasmaPrompterCallback {
+     service: Service,
+@@ -127,6 +264,57 @@ impl PlasmaPrompterCallback {
+         self.on_reply(&prompt, secret).await
+     }
+ 
++    /// The enzUI prompter's answer to a change of password: the current
++    /// password when the keyring is locked, and the new one.
++    pub async fn accepted_change(
++        &self,
++        current_fd: OwnedFd,
++        new_fd: OwnedFd,
++    ) -> Result<CallbackAction, ServiceError> {
++        let prompt_path = &self.prompt_path;
++        let Some(prompt) = self.service.prompt(prompt_path).await else {
++            return Err(ServiceError::NoSuchObject(format!(
++                "Prompt '{prompt_path}' does not exist."
++            )));
++        };
++        if prompt.role() != PromptRole::ChangePassword {
++            return Err(ServiceError::ZBus(zbus::Error::Failure(
++                "Not a password change".into(),
++            )));
++        }
++        let current = read_secret(current_fd).await;
++        let Some(new) = read_secret(new_fd).await else {
++            return Ok(CallbackAction::Keep);
++        };
++        if let Some(collection) = prompt.collection()
++            && collection.is_locked().await
++        {
++            let unlocked = match current {
++                Some(current) => collection.set_locked(false, Some(current)).await.is_ok(),
++                None => false,
++            };
++            if !unlocked {
++                let attempts = self.failed_attempts.fetch_add(1, Ordering::Relaxed) + 1;
++                if attempts >= MAX_UNLOCK_ATTEMPTS {
++                    self.prompter_dismissed(self.prompt_path.clone()).await?;
++                    return Ok(CallbackAction::Dismiss);
++                }
++                let emitter = SignalEmitter::from_parts(
++                    self.service.connection().clone(),
++                    self.path().clone(),
++                );
++                PlasmaPrompterCallback::retry(
++                    &emitter,
++                    &gettext("The original password was incorrect"),
++                )
++                .await?;
++                return Ok(CallbackAction::Keep);
++            }
++        }
++        prompt.on_change_password(Some(new)).await?;
++        Ok(CallbackAction::Dismiss)
++    }
++
+     pub async fn rejected(&self) -> Result<CallbackAction, ServiceError> {
+         tracing::debug!("User rejected the prompt.");
+         self.prompter_dismissed(self.prompt_path.clone()).await?;
+@@ -179,9 +367,52 @@ impl PlasmaPrompterCallback {
          role: &PromptRole,
          window_id: Option<WindowIdentifierType>,
          collection_name: &str,
 +        destination: &'static str,
++        unit: Option<String>,
      ) -> Result<(), ServiceError> {
          let path = self.path.clone();
 -        let prompter = PlasmaPrompterProxy::new(&self.service.connection()).await?;
++        if destination == ENZUI_PROMPTER {
++            let kind = match role {
++                PromptRole::Unlock => "unlock",
++                PromptRole::CreateCollection => "create",
++                PromptRole::ChangePassword => "change",
++            };
++            let mut current_required = false;
++            let mut login = false;
++            if let Some(prompt) = self.service.prompt(&self.prompt_path).await
++                && let Some(collection) = prompt.collection()
++            {
++                // The login keyring is the collection named `login`; its alias is `default`.
++                login = collection.path().as_str().ends_with("/login");
++                if *role == PromptRole::ChangePassword {
++                    current_required = collection.is_locked().await;
++                }
++            }
++            let window = window_id.map(|id| id.to_string()).unwrap_or_default();
++            let collection_name = collection_name.to_owned();
++            let prompter = EnzuiPrompterProxy::builder(&self.service.connection())
++                .destination(ENZUI_PROMPTER)
++                .build()
++                .await?;
++            tokio::spawn(async move {
++                let mut options = std::collections::HashMap::new();
++                options.insert("collection", zbus::wire::Variant::from(collection_name.as_str()));
++                options.insert("window", zbus::wire::Variant::from(window.as_str()));
++                options.insert("current-required", zbus::wire::Variant::from(current_required));
++                options.insert("login", zbus::wire::Variant::from(login));
++                if let Some(unit) = unit.as_deref() {
++                    options.insert("unit", zbus::wire::Variant::from(unit));
++                }
++                if let Err(error) = prompter.begin(&path, kind, options).await {
++                    tracing::warn!("The enzUI prompter refused the request: {error}");
++                }
++            });
++            return Ok(());
++        }
 +        let prompter = PlasmaPrompterProxy::builder(&self.service.connection())
 +            .destination(destination)
 +            .build()
@@ -180,41 +392,46 @@ index bf41987..318932b 100644
              Some(id) => id.to_string(),
              None => String::new(),
 diff --git a/server/src/prompt/mod.rs b/server/src/prompt/mod.rs
-index 8542f7d..9b70a10 100644
+index 8542f7d..0848b0b 100644
 --- a/server/src/prompt/mod.rs
 +++ b/server/src/prompt/mod.rs
-@@ -117,7 +117,15 @@ impl Prompt {
+@@ -117,7 +117,19 @@ impl Prompt {
  
          match self.service.prompter_type(peer_info.as_ref()).await {
              #[cfg(any(feature = "plasma_native_crypto", feature = "plasma_openssl_crypto"))]
 -            PrompterType::Plasma => self.prompt_plasma(window_id).await,
 +            PrompterType::Plasma => {
-+                self.prompt_plasma(window_id, "org.kde.secretprompter")
++                self.prompt_plasma(window_id, "org.kde.secretprompter", None)
 +                    .await
 +            }
 +            #[cfg(any(feature = "plasma_native_crypto", feature = "plasma_openssl_crypto"))]
 +            PrompterType::Enzui => {
-+                self.prompt_plasma(window_id, crate::plasma::prompter::ENZUI_PROMPTER)
++                let unit = match peer_info.as_ref() {
++                    Some(peer) => crate::plasma::prompter::peer_unit(peer.pid()).await,
++                    None => None,
++                };
++                self.prompt_plasma(window_id, crate::plasma::prompter::ENZUI_PROMPTER, unit)
 +                    .await
 +            }
              #[cfg(any(feature = "gnome_native_crypto", feature = "gnome_openssl_crypto"))]
              PrompterType::GNOME => self.prompt_gnome(window_id).await,
              PrompterType::Cli => self.prompt_cli().await,
-@@ -357,6 +365,7 @@ impl Prompt {
+@@ -357,6 +369,8 @@ impl Prompt {
      async fn prompt_plasma(
          &self,
          window_id: Option<ashpd::WindowIdentifierType>,
 +        destination: &'static str,
++        unit: Option<String>,
      ) -> Result<(), ServiceError> {
          if self.plasma_callback.get().is_some() {
              return Ok(());
-@@ -372,7 +381,9 @@ impl Prompt {
+@@ -372,7 +386,9 @@ impl Prompt {
              .await?;
          tracing::debug!("Prompt `{}` created.", self.path);
  
 -        callback.start(&self.role, window_id, &self.label).await
 +        callback
-+            .start(&self.role, window_id, &self.label, destination)
++            .start(&self.role, window_id, &self.label, destination, unit)
 +            .await
      }
  
@@ -250,3 +467,18 @@ index fe3ea29..d43c9d7 100644
                  if in_plasma_environment(&self.connection()).await {
                      return PrompterType::Plasma;
                  }
+diff --git a/server/src/session.rs b/server/src/session.rs
+index 5f0cd6a..e93d061 100644
+--- a/server/src/session.rs
++++ b/server/src/session.rs
+@@ -164,6 +164,10 @@ impl PeerInfo {
+     pub fn session_type(&self) -> SessionType {
+         self.session_type
+     }
++
++    pub fn pid(&self) -> u32 {
++        self.pid
++    }
+ }
+ 
+ impl fmt::Display for PeerInfo {
