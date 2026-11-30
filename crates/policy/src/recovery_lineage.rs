@@ -5,7 +5,7 @@ use enzimos_platform::{Result, json, require};
 use serde_json::{Value, json as value};
 use std::collections::BTreeSet;
 
-fn same_root(a: &Value, b: &Value) -> bool {
+pub(crate) fn same_root(a: &Value, b: &Value) -> bool {
     ["path", "id", "uuid"].iter().all(|key| a[*key] == b[*key])
 }
 
@@ -42,14 +42,14 @@ pub fn prove(
     catalog: &Value,
     publications: &Records,
 ) -> Result<Value> {
-    if current == &source["source"] {
+    if same_root(current, &source["source"]) {
         return Ok(Value::Null);
     }
     let generations = json::object(&catalog["generations"])?;
     let mut chain = Vec::new();
     let mut at = current;
     let mut visited = BTreeSet::new();
-    while at != &source["source"] {
+    while !same_root(at, &source["source"]) {
         require(
             visited.insert(text(at, "uuid")?) && chain.len() < 64,
             "recovery rolling lineage is cyclic or excessive",
@@ -65,7 +65,7 @@ pub fn prove(
                 && publication["rolling_trial"] == true
                 && publication["material"] == generation["material"]
                 && birth["phase"] == "ready"
-                && at == &birth["root"]
+                && same_root(at, &birth["root"])
                 && same_root(at, &generation["material"]["root_identity"]))
             .then_some((id, birth))
         });
@@ -121,9 +121,9 @@ mod tests {
 
     #[test]
     fn restore_matches_the_retained_inventory_and_excludes_the_mutated_trial() {
-        let base = value!({"path":"root","id":256,"uuid":"base"});
+        let base = value!({"path":"root","id":256,"uuid":"base","ownership":"not-established"});
         let old = value!({"path":"fallback","id":270,"uuid":"old"});
-        let trial = value!({"path":"successor","id":271,"uuid":"new"});
+        let trial = value!({"path":"successor","id":271,"uuid":"new","parent_uuid":"snapshot"});
         let fallback =
             value!({"phase":"ready","root":old,"source":base,"inventory_sha256":"before"});
         let staged = value!({"phase":"ready","root":trial,"source":base,"inventory_sha256":"before","created_boot":"previous"});

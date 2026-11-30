@@ -639,7 +639,8 @@ fn retain_predecessor(
     fallback::create_locked(&fallback_id, lock, |phase, row| {
         checkpoint()?;
         require(
-            row["source"] == root_identity && row["inventory_sha256"] == *inventory,
+            crate::recovery_lineage::same_root(&row["source"], &root_identity)
+                && row["inventory_sha256"] == *inventory,
             "rolling predecessor changed before snapshot",
         )?;
         if phase == "ready" {

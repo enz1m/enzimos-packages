@@ -404,14 +404,15 @@ impl Context {
         let inventory = subvolumes(Path::new(IndependentGuard::TOP))?;
         let current = crate::recovery_lineage::current_root(plan);
         let name = recovery_records::text(current, "path")?;
+        let (_, observed, readonly) = birth_runtime::observe(
+            &Path::new(IndependentGuard::TOP).join(name),
+            name,
+            recovery_records::text(plan, "filesystem_uuid")?,
+        )?;
         require(
-            inventory.get(name) == Some(current)
-                && birth_runtime::observe(
-                    &Path::new(IndependentGuard::TOP).join(name),
-                    name,
-                    recovery_records::text(plan, "filesystem_uuid")?,
-                )?
-                .1 == *current,
+            inventory.get(name) == Some(&observed)
+                && !readonly
+                && crate::recovery_lineage::same_root(&observed, current),
             "configured recovery root identity changed",
         )?;
         let source_root = recovery_records::text(&plan["source_birth"]["source"], "path")?;

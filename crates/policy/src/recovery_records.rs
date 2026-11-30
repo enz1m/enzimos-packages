@@ -162,7 +162,10 @@ pub fn plan(v: &Value) -> Result<()> {
         require(
             v["media_origin"]["filesystem_uuid"] == v["filesystem_uuid"]
                 && v["media_origin"]["boot_uuid"] == v["boot_uuid"]
-                && v["media_origin"]["root"] == *crate::recovery_lineage::current_root(v),
+                && crate::recovery_lineage::same_root(
+                    &v["media_origin"]["root"],
+                    crate::recovery_lineage::current_root(v),
+                ),
             "graphical recovery origin differs from the selected installation",
         )?;
     }
