@@ -47,9 +47,11 @@ fn path(pid: u32, relative: &str) -> PathBuf {
 /// Fails for an unknown kind or when the namespace cannot be read.
 pub fn identity(pid: u32, kind: &str) -> Result<(u64, u64)> {
     require(KINDS.contains(&kind), "unqualified kernel namespace kind")?;
-    // Only fixed numeric kernel namespace links are followed here.
-    let metadata = std::fs::metadata(path(pid, &format!("ns/{kind}")))
-        .map_err(|error| sample_error(pid, kind, error))?;
+    namespace_identity(pid, kind).map_err(|error| sample_error(pid, kind, error))
+}
+
+fn namespace_identity(pid: u32, kind: &str) -> std::io::Result<(u64, u64)> {
+    let metadata = std::fs::metadata(path(pid, &format!("ns/{kind}")))?;
     Ok((metadata.dev(), metadata.ino()))
 }
 pub(crate) fn kernel_thread(body: &str) -> Result<()> {
@@ -183,6 +185,7 @@ impl Observation {
         Ok(())
     }
 }
+#[derive(Debug)]
 enum ScanError {
     Departed(&'static str),
     Refused(Error),
@@ -312,7 +315,7 @@ fn stable<T>(mut sample: impl FnMut() -> std::result::Result<T, ScanError>) -> R
         std::thread::sleep(Duration::from_millis((5u64 << attempt.min(4)).min(80)));
     }
     Err(Error(format!(
-        "complete namespace observation repeatedly crossed an original process exit: {last}"
+        "could not retain a complete namespace observation: {last}"
     )))
 }
 /// Observe every mount namespace, retrying while processes exit mid-sample.
@@ -346,11 +349,27 @@ enum Sampling {
 fn sample_error(pid: u32, role: &str, error: impl std::fmt::Display) -> Error {
     Error(format!("namespace original process {pid} {role}: {error}"))
 }
+
+fn mount_sample<T>(
+    pid: u32,
+    role: &str,
+    result: std::io::Result<T>,
+) -> std::result::Result<T, ScanError> {
+    result.map_err(|error| {
+        // A mount namespace link can disappear before pidfd polling proves exit.
+        // Retry the complete scan without excluding a thread on that evidence.
+        if error.raw_os_error() == Some(libc::ENOENT) {
+            ScanError::Departed("original mount namespace link became unavailable")
+        } else {
+            ScanError::Refused(sample_error(pid, role, error))
+        }
+    })
+}
+
 #[allow(unsafe_code, reason = "Linux syscall ABI (fstatfs).")]
-fn namespace_file(pid: u32, expected: (u64, u64)) -> Result<File> {
+fn namespace_file(pid: u32, expected: (u64, u64)) -> std::result::Result<File, ScanError> {
     // This fixed kernel magic link is intentional; no caller-controlled path.
-    let file =
-        File::open(path(pid, "ns/mnt")).map_err(|error| sample_error(pid, "nsfs open", error))?;
+    let file = mount_sample(pid, "nsfs open", File::open(path(pid, "ns/mnt")))?;
     let metadata = file.metadata()?;
     let mut filesystem = std::mem::MaybeUninit::<libc::statfs>::uninit();
     require(
@@ -508,7 +527,7 @@ fn observe_once(sampling: Sampling) -> std::result::Result<Observation, ScanErro
     for original in threads {
         let pid = original.pid;
         let process = &original.file;
-        let observed = (|| -> Result<Option<(View, usize)>> {
+        let observed = (|| -> std::result::Result<Option<(View, usize)>, ScanError> {
             require(
                 enzimos_platform::process_identity::pidfd_target(process.as_fd())? == pid,
                 "namespace original process identity differs",
@@ -526,8 +545,8 @@ fn observe_once(sampling: Sampling) -> std::result::Result<Observation, ScanErro
                     .map_err(|_| Error("process namespace stat encoding".into()))?,
                 pid,
             )?;
-            let namespace = identity(pid, "mnt")
-                .map_err(|error| sample_error(pid, "initial mount identity", error))?;
+            let namespace =
+                mount_sample(pid, "initial mount identity", namespace_identity(pid, "mnt"))?;
             let candidate = if !views.contains_key(&namespace) {
                 let descriptor = namespace_file(pid, namespace)?;
                 let body = read("mountinfo", 2 * 1024 * 1024)?;
@@ -560,8 +579,7 @@ fn observe_once(sampling: Sampling) -> std::result::Result<Observation, ScanErro
             )?;
             require(
                 before == after
-                    && identity(pid, "mnt")
-                        .map_err(|error| sample_error(pid, "final mount identity", error))?
+                    && mount_sample(pid, "final mount identity", namespace_identity(pid, "mnt"))?
                         == namespace,
                 "process or mount namespace changed during observation",
             )?;
@@ -586,7 +604,7 @@ fn observe_once(sampling: Sampling) -> std::result::Result<Observation, ScanErro
                 }
             }
         }
-        if let Some((view, size)) = observed.map_err(ScanError::Refused)? {
+        if let Some((view, size)) = observed? {
             total += size;
             views.insert(view.identity, view);
         }
@@ -601,6 +619,37 @@ fn observe_once(sampling: Sampling) -> std::result::Result<Observation, ScanErro
 #[cfg(test)]
 mod subtree_tests {
     use super::*;
+
+    #[test]
+    fn missing_mount_namespace_retries_the_complete_observation() {
+        let mut attempts = 0;
+        let observation = stable(|| {
+            attempts += 1;
+            if attempts == 1 {
+                mount_sample(
+                    42,
+                    "mount identity",
+                    Err(std::io::Error::from_raw_os_error(libc::ENOENT)),
+                )
+            } else {
+                Ok((9, 11))
+            }
+        })
+        .unwrap();
+        assert_eq!(observation, (9, 11));
+        assert_eq!(attempts, 2);
+
+        let error = stable(|| {
+            mount_sample::<()>(
+                42,
+                "mount identity",
+                Err(std::io::Error::from_raw_os_error(libc::EACCES)),
+            )
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("original process 42 mount identity"));
+    }
+
     #[test]
     fn any_foreign_namespace_source_target_or_destination_root_mount_blocks_staging() {
         let row = "41 1 0:31 /root /run/enzimos/recovery-top rw - btrfs /dev/mapper/recover rw\n";
