@@ -283,7 +283,12 @@ pub fn stage_locked<F: FnMut(&str, &Value) -> Result<()>>(
     jobs.unchanged()?;
     activations.unchanged()?;
     target_object(&context, &job["root"], true)?;
-    fallback::normalize(&path, name, &plan["storage"], &root)?;
+    fallback::normalize(
+        &path,
+        name,
+        &recovery_context::snapshot_configuration(&plan)?,
+        &root,
+    )?;
     let previous = job.clone();
     job["history"] = birth_runtime::observe(
         &path.join(".snapshots"),

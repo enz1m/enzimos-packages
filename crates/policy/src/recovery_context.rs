@@ -305,6 +305,15 @@ fn conflicts(guard: &IndependentGuard, volume: &Volume) -> Result<Value> {
         value!({"update_applies":update_applies,"boot_publications":boot_publications,"update_workers":update_workers,"module_views":module_views,"authority_refresh":authority_refresh,"births":births,"rebinds":rebinds,"catalog":catalog,"images":images.records,"publications":publications.records}),
     )
 }
+pub(crate) fn snapshot_configuration(plan: &Value) -> Result<Value> {
+    let mut storage = plan["storage"].clone();
+    storage["root_subvol"] = value!(recovery_records::text(
+        &plan["source_birth"]["source"],
+        "path"
+    )?);
+    Ok(storage)
+}
+
 pub(crate) fn contents(plan: &Value, source: &Path, volume: &Volume) -> Result<()> {
     let lock = source.join("var/lib/pacman/db.lck");
     require(
@@ -322,29 +331,7 @@ pub(crate) fn contents(plan: &Value, source: &Path, volume: &Volume) -> Result<(
     ] {
         files::directory(&source.join(relative), Some(0))?;
     }
-    require(
-        files::read(Path::new(QUERY_CONFIG), 4096, Some(0), true)?
-            == b"[options]\nArchitecture = x86_64\nSigLevel = Required TrustedOnly\n",
-        "recovery query configuration changed",
-    )?;
-    let inventory = operation::query(
-        "/usr/bin/pacman",
-        &[
-            "--root",
-            source
-                .to_str()
-                .ok_or_else(|| enzimos_platform::Error("path encoding".into()))?,
-            "--config",
-            QUERY_CONFIG,
-            "-Q",
-        ],
-        Duration::from_secs(30),
-        catalog::MAX_CATALOG,
-        &[0],
-    )?;
-    let inventory = std::str::from_utf8(&inventory)
-        .map_err(|_| Error("snapshot package inventory encoding".into()))?
-        .trim();
+    let inventory = crate::generation_stage::inventory(&files::directory(source, Some(0))?)?;
     require(
         json::sha256(inventory.as_bytes()) == plan["material"]["inventory_sha256"],
         "snapshot package inventory differs from recovery plan",
@@ -467,8 +454,6 @@ impl Context {
                 .ok_or_else(|| enzimos_platform::Error("path encoding".into()))?,
             &format!("/{}", recovery_records::text(plan, "target_name")?),
         )?;
-        let mut snapshot_config = plan["storage"].clone();
-        snapshot_config["root_subvol"] = value!(source_root);
         require(
             json::decode(
                 &files::read(
@@ -478,7 +463,7 @@ impl Context {
                     true,
                 )?,
                 catalog::MAX_CATALOG,
-            )? == snapshot_config,
+            )? == snapshot_configuration(plan)?,
             "snapshot storage configuration differs from plan",
         )?;
         let volume = Volume::observe()?;
@@ -529,5 +514,32 @@ impl Context {
             conflicts(&self.guard, &self.volume)? == self.conflicts,
             "recovery conflict records changed",
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalization_uses_the_snapshot_root_after_rolling_confirmation() {
+        let plan = value!({
+            "storage": {
+                "root_subvol": "enzimos-current-generation",
+                "home_subvol": "enzimos-home",
+                "authority_subvol": "enzimos-authority",
+                "control_subvol": "enzimos-control",
+            },
+            "source_birth": {"source": {"path": "enzimos-root"}},
+        });
+        assert_eq!(
+            snapshot_configuration(&plan).unwrap(),
+            value!({
+                "root_subvol": "enzimos-root",
+                "home_subvol": "enzimos-home",
+                "authority_subvol": "enzimos-authority",
+                "control_subvol": "enzimos-control",
+            })
+        );
     }
 }

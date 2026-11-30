@@ -42,9 +42,15 @@ fn shape(directory: &File) -> Result<Value> {
     )
 }
 pub(crate) fn inventory(root: &File) -> Result<String> {
+    let config = crate::recovery_context::QUERY_CONFIG;
+    require(
+        files::read(Path::new(config), 4096, Some(0), true)?
+            == b"[options]\nArchitecture = x86_64\nSigLevel = Required TrustedOnly\n",
+        "recovery query configuration changed",
+    )?;
     let result = process::run_with_fds(
         "/usr/bin/pacman",
-        &["--root", "@fd:0", "-Q"],
+        &["--config", config, "--root", "@fd:0", "-Q"],
         &[],
         Duration::from_secs(30),
         catalog::MAX_CATALOG,
