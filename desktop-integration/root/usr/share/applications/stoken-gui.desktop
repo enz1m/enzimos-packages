@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=RSA SecurID token
+Exec=stoken-gui
+NoDisplay=true
+Hidden=true

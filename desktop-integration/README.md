@@ -78,6 +78,12 @@ does not authorize disabling TLS validation or entering credentials automaticall
 - Diagnostic launchers inherited through codec/input dependencies, Avahi
   service browsing and hwloc topology tools are hidden from
   the default app list, and Fcitx generic autostart is replaced by managed startup.
+  The CUPS web administration page and the OpenConnect token GUI are hidden too;
+  Settings manages printers.
+- In the installed enzUI session (`ENZUI_DESKTOP_SESSION=installed`), user unit
+  drop-ins keep the GTK and Hyprland portal backends and the GeoClue demo agent
+  from starting. enzUI serves those roles. Other desktops on the same system
+  still start them.
 - `session-environment.json` records producer environment requirements. GTK Wayland
   uses native text-input; legacy X11/Qt/SDL clients use their Fcitx bridges.
 - UPower owns the single critical battery action at 3%; shell warnings are at
