@@ -388,16 +388,7 @@ struct Views {
 
 impl Views {
     fn boot(&self, readonly: bool) -> Result<()> {
-        crate::media_rescue::mount_block(
-            &self.esp,
-            "vfat",
-            if readonly {
-                "ro,nosuid,nodev,noexec"
-            } else {
-                "rw,nosuid,nodev,noexec"
-            },
-            "/boot",
-        )
+        crate::media_rescue::mount_esp(&self.esp, readonly, "/boot")
     }
 
     fn top(&self, readonly: bool) -> Result<()> {
@@ -467,12 +458,7 @@ impl Views {
         while let Some(path) = self.removed.last().copied() {
             match path {
                 "/boot" => self.boot(true)?,
-                BOOT_ESP => crate::media_rescue::mount_block(
-                    &self.esp,
-                    "vfat",
-                    "ro,nosuid,nodev,noexec",
-                    BOOT_ESP,
-                )?,
+                BOOT_ESP => crate::media_rescue::mount_esp(&self.esp, true, BOOT_ESP)?,
                 IndependentGuard::TOP => self.top(true)?,
                 path => {
                     let role = match path {

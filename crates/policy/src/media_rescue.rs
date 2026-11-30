@@ -279,6 +279,15 @@ pub(crate) fn mount_block(block: &Block, kind: &str, options: &str, target: &str
     )
 }
 
+pub(crate) fn mount_esp(block: &Block, read_only: bool, target: &str) -> Result<()> {
+    let options = if read_only {
+        "ro,nosuid,nodev,noexec,uid=0,gid=0,fmask=0177,dmask=0077"
+    } else {
+        "rw,nosuid,nodev,noexec,uid=0,gid=0,fmask=0177,dmask=0077"
+    };
+    mount_block(block, "vfat", options, target)
+}
+
 fn boot_menu_matches(menu: &str, filesystem: &str, luks: Option<&str>) -> Result<()> {
     let filesystem_root = format!("root=UUID={filesystem}");
     let encrypted_root = luks.map(|uuid| format!("rd.luks.name={uuid}=enzimos-crypt"));
@@ -383,12 +392,7 @@ impl Owned {
     ) -> Result<()> {
         system.same_physical_disk(esp)?;
         let top = Path::new(IndependentGuard::TOP);
-        let esp_options = if read_only {
-            "ro,nosuid,nodev,noexec"
-        } else {
-            "rw,nosuid,nodev,noexec"
-        };
-        mount_block(esp, "vfat", esp_options, "/boot")?;
+        mount_esp(esp, read_only, "/boot")?;
         self.mounts.push("/boot".into());
         for (role, target) in [("control", operation::CONTROL), ("authority", AUTHORITY)] {
             let subvol = config[format!("{role}_subvol")]
