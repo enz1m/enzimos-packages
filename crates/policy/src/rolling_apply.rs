@@ -518,6 +518,10 @@ fn stage_boot(
     Ok(())
 }
 
+/// The `failed-no-change` message when the boot generation catalog has no
+/// room for the two generations an update adds.
+pub const BOOT_GENERATIONS_FULL: &str = "boot-generations-full";
+
 fn unchanged(id: &str, status: &str) -> Value {
     value!({"generation":id,"status":status,"reboot_requested":false})
 }
@@ -1016,11 +1020,14 @@ pub fn apply(
         &root_rebind_boot::texts(&volume)?,
     )?;
     let catalog = catalog::Transaction::begin()?;
-    require(
-        json::object(&catalog.data["generations"])?.len() + 2
-            <= crate::update_resources::BOOT_GENERATIONS,
-        "boot generation retention requires review",
-    )?;
+    if json::object(&catalog.data["generations"])?.len() + 2
+        > crate::update_resources::BOOT_GENERATIONS
+    {
+        // Nothing has changed yet. Settings explains this code; the daily
+        // retention retires older generations once nothing protects them.
+        catalog.recheck()?;
+        return failed_before_publication(id, &Error(BOOT_GENERATIONS_FULL.into()));
+    }
     root_rebind_boot::generations(&volume, &catalog.data)?;
     catalog.recheck()?;
     drop(catalog);
