@@ -286,7 +286,7 @@ impl Operation {
             .as_u64()
             .filter(|n| (3..3 + OPERATIONS.len() as u64).contains(n))
             .ok_or_else(|| error("request-version"))?;
-        let selected = !matches!(schema, 3 | 5 | 34);
+        let selected = super::system_selection::has_client_selection(schema);
         fields(
             &body,
             if selected {

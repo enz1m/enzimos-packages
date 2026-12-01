@@ -14,6 +14,34 @@ fn protected_temp() -> tempfile::TempDir {
 }
 const ID: &str = "11111111111111111111111111111111";
 #[test]
+fn persists_recovery_retry_plan_and_completion() {
+    let _fork_guard = crate::LOCK_FIXTURE_GUARD.lock().unwrap();
+    let temp = protected_temp();
+    let owner = enzimos_platform::process_identity::effective_uid();
+    let mut store = Store::open_owned(temp.path(), owner, || Ok(())).unwrap();
+    let plan = store
+        .plan(ID, owner, "recovery-preparation-retry", || {
+            Ok(value!({"selection":null,"observation":{"phase":"artifacts"}}))
+        })
+        .unwrap();
+    let sha = plan["plan_sha256"].as_str().unwrap();
+    for (state, progress, result) in [
+        ("queued", "queued", Value::Null),
+        ("running", "validating", Value::Null),
+        (
+            "completed",
+            "completed",
+            value!({"status":"recovery-preparation-completed"}),
+        ),
+    ] {
+        store
+            .advance(ID, owner, sha, state, progress, result)
+            .unwrap();
+    }
+    assert_eq!(store.status(ID, owner).unwrap()["state"], "completed");
+}
+
+#[test]
 fn restart_preserves_uncertainty_and_never_queues_the_original_plan_again() {
     let _fork_guard = crate::LOCK_FIXTURE_GUARD.lock().unwrap();
     let temp = protected_temp();

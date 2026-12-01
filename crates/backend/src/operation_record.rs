@@ -73,7 +73,7 @@ pub(crate) fn validate(body: &Value) -> Result<()> {
         .position(|s| *s == operation)
         .ok_or_else(|| Error("job-plan-invalid".into()))? as u64
         + 3;
-    if !matches!(schema, 3 | 5) {
+    if system_selection::has_client_selection(schema) {
         system_selection::validate(schema, &body["plan"]["selection"])?;
     }
     if operation == "own-file-restore" {
