@@ -35,6 +35,22 @@ pub(crate) const PROTECTED: &[&str] = &[
     "polkitd",
     "udisksd",
 ];
+/// Local AI processes earlyoom kills first (`--prefer`). Names are the
+/// kernel `comm`, which is the executable name cut to 15 bytes. The AI
+/// broker and the inference supervisor are not listed: they hold no model
+/// memory, so killing them frees nothing (an OOM test killed the 10 MiB
+/// supervisor before the process exhausting memory). AI workers also run
+/// with `oom_score_adj` 1000.
+pub(crate) const AI_PREFERRED: &[&str] = &[
+    "enzimos-ai-onnx",
+    "enzimos-ai-tts",
+    "enzimos-ai-tran",
+    "enzimos-streami",
+    "llama-server",
+    "whisper-cli",
+    "whisper-server",
+    "sherpa-onnx-off",
+];
 pub(crate) fn validate_selection(v: &Value) -> Result<()> {
     json::fields(v, "mode risk_acknowledged")?;
     require(
@@ -101,6 +117,8 @@ fn arguments_for_capacity(
         "3600".into(),
         "--ignore".into(),
         format!("^({})$", PROTECTED.join("|")),
+        "--prefer".into(),
+        format!("^({})$", AI_PREFERRED.join("|")),
     ]);
     Ok(args)
 }
@@ -676,6 +694,39 @@ mod tests {
             single_tier
                 .windows(2)
                 .any(|pair| pair == ["-S", "1048576,524288"])
+        );
+    }
+
+    #[test]
+    fn earlyoom_prefers_local_ai_processes() {
+        let args = arguments_for_capacity("responsive", 8_038_400, 0, 0).expect("preset");
+        let prefer = args
+            .windows(2)
+            .find(|pair| pair[0] == "--prefer")
+            .map(|pair| pair[1].clone())
+            .expect("prefer regex");
+        assert_eq!(
+            prefer,
+            "^(enzimos-ai-onnx|enzimos-ai-tts|enzimos-ai-tran|enzimos-streami|llama-server|whisper-cli|whisper-server|sherpa-onnx-off)$"
+        );
+        for name in AI_PREFERRED {
+            // comm is at most 15 bytes; a longer pattern could never match.
+            assert!(name.len() <= 15, "{name}");
+            assert!(
+                name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+                "{name}"
+            );
+            assert!(!PROTECTED.contains(name), "{name}");
+        }
+        // Nothing the session needs is preferred.
+        for name in PROTECTED {
+            assert!(!AI_PREFERRED.contains(name), "{name}");
+        }
+        // The command line still identifies its preset exactly.
+        let argv = args.join("\0") + "\0";
+        assert_eq!(
+            effective_mode(argv.as_bytes(), 8_038_400, 0, 0),
+            Some("responsive")
         );
     }
 }

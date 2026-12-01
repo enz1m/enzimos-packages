@@ -20,5 +20,6 @@ post_upgrade() {
   # History measurement is preset only on fresh installs.
   if [[ -d /run/systemd/system ]]; then
     systemctl try-reload-or-restart apparmor.service
+    systemctl try-restart earlyoom.service
   fi
 }
