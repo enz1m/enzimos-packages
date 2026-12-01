@@ -279,6 +279,26 @@ pub(crate) fn validate(record: &Value) -> Result<()> {
             fields(r, "status")?;
             r["status"] == "recovery-preparation-completed"
         }
+        Some("update-recovery") => {
+            fields(r, "status discarded")?;
+            r["status"] == "update-recovery-completed"
+                && r["discarded"].as_array().is_some_and(|rows| {
+                    !rows.is_empty()
+                        && rows.len() <= 256
+                        && rows.iter().all(|row| {
+                            row.as_str().is_some_and(|id| {
+                                let id = ["birth:", "mount:", "staging:", "esp:"]
+                                    .iter()
+                                    .find_map(|prefix| id.strip_prefix(prefix))
+                                    .unwrap_or(id);
+                                (1..=81).contains(&id.len())
+                                    && id
+                                        .bytes()
+                                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                            })
+                        })
+                })
+        }
         Some("recovery-prepare") => {
             fields(r, "recovery_id plan_sha256 activation_available")?;
             r["recovery_id"] == format!("api-{}", record["request_id"].as_str().unwrap_or(""))

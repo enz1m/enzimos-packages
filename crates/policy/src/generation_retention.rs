@@ -414,6 +414,33 @@ fn remove_tree(
 ) -> Result<u64> {
     remove_owned_tree(parent, name, 0, authorize)
 }
+/// Remove a root-owned update staging tree (private or 0755) left by an
+/// interrupted update, without following symlinks or leaving the parent's
+/// filesystem and mount.
+pub(crate) fn remove_staging_tree(
+    parent: &File,
+    name: &str,
+    authorize: &mut dyn FnMut() -> Result<()>,
+) -> Result<u64> {
+    let device = parent.metadata()?.dev();
+    let mount = mount_identity::id(parent.as_fd(), true)?;
+    let name = CString::new(name).map_err(|_| Error("staging name encoding".into()))?;
+    let top = open_directory(parent, &name)?;
+    let m = top.metadata()?;
+    require(
+        m.uid() == 0
+            && matches!(m.mode() & 0o7777, 0o700 | 0o755)
+            && m.dev() == device
+            && mount_identity::id(top.as_fd(), true)? == mount,
+        "foreign or independently mounted update staging",
+    )?;
+    let mut members = 0;
+    empty(&top, device, mount, 0, &mut members, authorize)?;
+    drop(top);
+    unlink(parent, &name, true)?;
+    parent.sync_all()?;
+    Ok(members)
+}
 /// [`remove_tree`] for a private (0700) tree of `owner`; backup history
 /// removes failed backups' staging with it.
 pub(crate) fn remove_owned_tree(

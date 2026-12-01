@@ -397,6 +397,9 @@ pub fn system() -> Result<Value> {
     };
     let mut result = value!({"os":os_release(&release.bytes)?,"kernel":kernel,"firmware":if uefi {"uefi"} else {"bios"},
         "packages":packages,"generations":generations(&data)?,"current_generation":current,"recovery_images_ready":ready});
+    if let Some(state) = crate::update_interruption::status()? {
+        result["update_recovery"] = value!(state);
+    }
     if attempted.is_some() {
         result["recovery_preparation"] = value!(if crate::operation::busy()? {
             "preparing"

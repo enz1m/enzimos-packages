@@ -1,0 +1,680 @@
+// SPDX-License-Identifier: MIT
+//! Review and discard what an interrupted system update left behind.
+//!
+//! A rolling update stages its new root and boot publications beside the
+//! running system. When it stops part way (an older backend stopped updates
+//! at the screen lock; a crash or power loss can still do it), an unfinished
+//! boot publication or fallback birth remains and every later transition
+//! refuses until it is reviewed. The running generation is never part of an
+//! update, so discarding the unfinished pieces returns the machine to the
+//! state before that attempt.
+//!
+//! Only pieces named by a rolling update or a manual restore point are
+//! recognized. Each removal is checked against its own durable record: the
+//! publication journal reproduces the exact loader entries, BIOS menu and
+//! signed images the attempt could have written, so nothing else on the ESP
+//! is touched. Any other state is reported for review and left unchanged.
+use crate::{
+    birth, boot_entries, boot_options, boot_retirement_plan, boot_volume::Volume, catalog,
+    control_registry, generation_publication as journal, operation, root_rebind_boot,
+    storage_runtime::Guard,
+};
+use enzimos_platform::{Error, Result, files, json, mount_identity, require};
+use serde_json::{Value, json as value};
+use std::{
+    collections::BTreeMap,
+    ffi::CString,
+    fs::File,
+    os::fd::{AsFd, AsRawFd},
+    path::Path,
+    time::Duration,
+};
+
+/// The public failure code when an interrupted change is not one this
+/// module can discard.
+pub const REVIEW_REQUIRED: &str = "interrupted-change-needs-review";
+const PUBLICATIONS: &str = "boot-publications";
+const BIRTHS: &str = "root-births";
+const TOP: &str = "/run/enzimos/root-birth-top";
+const STAGED_ROOT: &str = "/run/enzimos/rolling-root-";
+/// Private staging an update removes when it ends normally: `(parent, prefix)`.
+const STAGING: [(&str, &str); 3] = [
+    (operation::STATE, ".rolling-boot-"),
+    (operation::STATE, ".rolling-predecessor-"),
+    ("/var/cache/pacman/pkg", ".enzimos-rolling-"),
+];
+/// Interrupted copies onto the ESP, under their temporary name.
+const ESP_IMAGES: &str = "/boot/enzimos/secure-boot";
+
+/// Generations and fallback births that rolling updates and manual restore
+/// points create: `api-<request>`, `old-api-<request>`, `old-manual-<id>`.
+fn recognized(id: &str) -> bool {
+    let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
+    id.strip_prefix("api-").is_some_and(|r| hex(r, 32))
+        || id.strip_prefix("old-api-").is_some_and(|r| hex(r, 32))
+        || id.strip_prefix("old-manual-").is_some_and(|r| hex(r, 24))
+}
+
+struct Observed {
+    guard: Guard,
+    publications: BTreeMap<String, Value>,
+    births: BTreeMap<String, Value>,
+    catalog: Value,
+    mounts: Vec<String>,
+    staging: Vec<(String, String)>,
+    esp_copies: Vec<String>,
+    unrecognized: Vec<String>,
+}
+
+fn names(parent: &str, prefix: &str) -> Result<Vec<String>> {
+    let Ok(directory) = files::directory(Path::new(parent), Some(0)) else {
+        return Ok(Vec::new());
+    };
+    let mut found = Vec::new();
+    for name in files::directory_names(&directory, 4096)? {
+        if let Some(name) = name.to_str().filter(|n| n.starts_with(prefix)) {
+            found.push(name.to_owned());
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// Mounts an update or birth opens under the operation lock; one that remains
+/// while nothing holds the lock belongs to a process that was stopped.
+fn stale_mounts(guard: &Guard, unrecognized: &mut Vec<String>) -> Result<Vec<String>> {
+    let mut mounts = Vec::new();
+    for row in crate::storage_runtime::rows()? {
+        if row.target == TOP {
+            let receipts = control_registry::read(guard, "root-retirements", 16, |_, _| Ok(()))?;
+            if row.root == "/"
+                && row.filesystem == "btrfs"
+                && receipts
+                    .values()
+                    .all(|r| matches!(r["phase"].as_str(), Some("complete" | "abandoned")))
+            {
+                mounts.push(row.target.clone());
+            } else {
+                unrecognized.push(format!("mount:{}", row.target));
+            }
+        } else if let Some(suffix) = row.target.strip_prefix(STAGED_ROOT) {
+            if suffix.len() == 32
+                && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+                && row
+                    .root
+                    .strip_prefix("/enzimos-old-")
+                    .is_some_and(recognized)
+            {
+                mounts.push(row.target.clone());
+            } else {
+                unrecognized.push(format!("mount:{}", row.target));
+            }
+        }
+    }
+    mounts.sort();
+    mounts.dedup();
+    Ok(mounts)
+}
+
+impl Observed {
+    fn read() -> Result<Self> {
+        let guard = Guard::observe()?;
+        let filesystem = json::string(&guard.configuration["filesystem_uuid"])?.to_owned();
+        let publications = control_registry::read(&guard, PUBLICATIONS, 128, journal::validate)?
+            .into_iter()
+            .filter(|(_, row)| row["phase"] != "complete")
+            .collect::<BTreeMap<_, _>>();
+        let births = control_registry::read(&guard, BIRTHS, 80, |v, id| {
+            birth::validate(v, id, &filesystem)
+        })?
+        .into_iter()
+        .filter(|(_, row)| !matches!(row["phase"].as_str(), Some("ready" | "retired")))
+        .collect::<BTreeMap<_, _>>();
+        let catalog = read_catalog(&guard)?;
+        let mut unrecognized = Vec::new();
+        let mounts = stale_mounts(&guard, &mut unrecognized)?;
+        let mut staging = Vec::new();
+        for (parent, prefix) in STAGING {
+            for name in names(parent, prefix)? {
+                staging.push((parent.to_owned(), name));
+            }
+        }
+        let esp_copies = names(ESP_IMAGES, ".copy-")?;
+        for (id, row) in &publications {
+            if !recognized(id)
+                || !(row["rolling_trial"] == true || row["retained_snapshot"] == true)
+            {
+                unrecognized.push(format!("publication:{id}"));
+            }
+        }
+        for id in births.keys() {
+            if !recognized(id) {
+                unrecognized.push(format!("birth:{id}"));
+            }
+        }
+        for (id, row) in json::object(&catalog["generations"])? {
+            if row["state"] != "ready" && !publications.contains_key(id) {
+                unrecognized.push(format!("catalog:{id}"));
+            }
+        }
+        Ok(Self {
+            guard,
+            publications,
+            births,
+            catalog,
+            mounts,
+            staging,
+            esp_copies,
+            unrecognized,
+        })
+    }
+    fn empty(&self) -> bool {
+        self.publications.is_empty()
+            && self.births.is_empty()
+            && self.mounts.is_empty()
+            && self.staging.is_empty()
+            && self.esp_copies.is_empty()
+            && self.unrecognized.is_empty()
+    }
+    fn review(&self) -> Result<Value> {
+        let publications = self
+            .publications
+            .iter()
+            .map(|(id, row)| {
+                value!({"generation":id,"phase":row["phase"],"journal_sha256":row["journal_sha256"]})
+            })
+            .collect::<Vec<_>>();
+        let births = self
+            .births
+            .iter()
+            .map(|(id, row)| {
+                Ok(value!({"id":id,"phase":row["phase"],"record_sha256":json::fingerprint(row)?}))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(
+            value!({"schema":1,"publications":publications,"births":births,
+            "catalog_sha256":json::fingerprint(&self.catalog)?,"mounts":self.mounts,
+            "staging":self.staging.iter().map(|(p, n)| format!("{p}/{n}")).collect::<Vec<_>>(),
+            "esp_copies":self.esp_copies}),
+        )
+    }
+}
+
+fn read_catalog(guard: &Guard) -> Result<Value> {
+    let Some(directory) = files::optional_directory_relative(
+        guard.control(),
+        Path::new("generation-registry"),
+        Some(0),
+    )?
+    else {
+        return catalog::empty(json::string(&guard.configuration["filesystem_uuid"])?);
+    };
+    match files::optional_relative(&directory, Path::new("catalog.json"))? {
+        Some(file) => json::decode(
+            &files::read_file(&file, catalog::MAX_CATALOG, Some(0), true)?,
+            catalog::MAX_CATALOG,
+        ),
+        None => catalog::empty(json::string(&guard.configuration["filesystem_uuid"])?),
+    }
+}
+
+/// What Settings shows for interrupted updates: `None` when nothing is left,
+/// `recoverable` when the discard below can resolve all of it, and
+/// `review-required` otherwise. A running operation reports nothing.
+///
+/// # Errors
+///
+/// Fails when the control records cannot be read.
+pub fn status() -> Result<Option<&'static str>> {
+    if operation::busy()? {
+        return Ok(None);
+    }
+    let observed = Observed::read()?;
+    Ok(if observed.empty() {
+        None
+    } else if observed.unrecognized.is_empty() {
+        Some("recoverable")
+    } else {
+        Some("review-required")
+    })
+}
+
+/// The reviewed discard plan for the current interrupted update.
+///
+/// # Errors
+///
+/// Fails when an operation is running, nothing was interrupted or a remainder
+/// is not one this module recognizes.
+pub fn observation() -> Result<Value> {
+    let lock = operation::lock()?;
+    let review = review_locked(&lock)?.ok_or_else(|| Error("no interrupted update".into()))?;
+    lock.recheck()?;
+    Ok(review)
+}
+
+/// The discard plan while `lock` is held, or `None` when nothing is left.
+///
+/// # Errors
+///
+/// Fails when a remainder is not recognized.
+pub fn review_locked(lock: &files::Lock) -> Result<Option<Value>> {
+    lock.recheck()?;
+    let observed = Observed::read()?;
+    if observed.empty() {
+        return Ok(None);
+    }
+    require(observed.unrecognized.is_empty(), REVIEW_REQUIRED)?;
+    observed.guard.recheck()?;
+    Ok(Some(observed.review()?))
+}
+
+/// Discard the reviewed interrupted update.
+///
+/// # Errors
+///
+/// Fails when the state differs from `expected` or a removal is refused.
+pub fn recover(expected: &Value, authorize: &mut dyn FnMut() -> Result<()>) -> Result<Value> {
+    authorize()?;
+    let lock = operation::lock()?;
+    let discarded = discard_locked(&lock, expected, authorize)?;
+    Ok(value!({"status":"update-recovery-completed","discarded":discarded}))
+}
+
+/// Discard the interrupted update described by `expected` while `lock` is held.
+///
+/// # Errors
+///
+/// Fails when the state differs from `expected` or a removal is refused.
+pub fn discard_locked(
+    lock: &files::Lock,
+    expected: &Value,
+    authorize: &mut dyn FnMut() -> Result<()>,
+) -> Result<Vec<String>> {
+    let observed = Observed::read()?;
+    require(
+        observed.unrecognized.is_empty() && observed.review()? == *expected,
+        "interrupted update changed since review",
+    )?;
+    let options = String::from_utf8(files::read_kernel(Path::new("/proc/cmdline"), 65536)?)
+        .map_err(|_| Error("boot options encoding".into()))?;
+    let running = boot_options::marker(&options, "enzimos.generation").ok();
+    let live_root = json::string(&observed.guard.configuration["root_subvol"])?.to_owned();
+    let mut discarded = Vec::new();
+    for target in &observed.mounts {
+        authorize()?;
+        lock.recheck()?;
+        operation::query(
+            "/usr/bin/umount",
+            &["--", target],
+            Duration::from_secs(60),
+            65536,
+            &[0],
+        )?;
+        if target.starts_with(STAGED_ROOT) {
+            std::fs::remove_dir(target)?;
+        }
+        let leaf = Path::new(target)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| Error("mount name".into()))?;
+        discarded.push(format!("mount:{leaf}"));
+    }
+    for (generation, record) in &observed.publications {
+        authorize()?;
+        lock.recheck()?;
+        require(
+            running.as_deref() != Some(generation.as_str())
+                && record["material"]["root_identity"]["path"] != live_root.as_str(),
+            "running generation cannot be discarded",
+        )?;
+        discard_publication(&observed.guard, generation, record, lock, authorize)?;
+        discarded.push(generation.clone());
+    }
+    for (id, record) in &observed.births {
+        authorize()?;
+        lock.recheck()?;
+        require(
+            record["target_name"] != live_root.as_str(),
+            "running root cannot be discarded",
+        )?;
+        discard_birth(&observed.guard, id, record, authorize)?;
+        discarded.push(format!("birth:{id}"));
+    }
+    for (parent, name) in &observed.staging {
+        authorize()?;
+        lock.recheck()?;
+        let directory = files::directory(Path::new(parent), Some(0))?;
+        crate::generation_retention::remove_staging_tree(&directory, name, authorize)?;
+        discarded.push(format!("staging:{name}"));
+    }
+    if !observed.esp_copies.is_empty() {
+        let volume = Volume::observe()?;
+        volume.writable()?;
+        let directory = volume.directory(Path::new("enzimos/secure-boot"))?;
+        for name in &observed.esp_copies {
+            authorize()?;
+            remove_member(&volume, &directory, name)?;
+            discarded.push(format!("esp:{name}"));
+        }
+        directory.sync_all()?;
+    }
+    authorize()?;
+    require(
+        Observed::read()?.empty(),
+        "interrupted update remains after discard",
+    )?;
+    Ok(discarded)
+}
+
+fn text<'a>(texts: &'a BTreeMap<String, String>, name: &str) -> Result<&'a str> {
+    texts
+        .get(name)
+        .map(String::as_str)
+        .ok_or_else(|| Error("boot metadata missing".into()))
+}
+
+fn replace_metadata(volume: &Volume, name: &str, before: &str, after: &str) -> Result<()> {
+    let path = volume.path(Path::new(name))?;
+    let original = volume.artifact(Path::new(name), boot_entries::MAX_TEXT as u64)?;
+    require(
+        files::read_file(&original.file, boot_entries::MAX_TEXT, Some(0), true)?
+            == before.as_bytes(),
+        "boot metadata changed during discard",
+    )?;
+    let prepared = enzimos_platform::publication::Prepared::write(&path, after.as_bytes(), 0)?;
+    prepared.require_original(&original.file)?;
+    prepared.commit(true)
+}
+
+#[allow(unsafe_code, reason = "Linux syscall ABI (unlinkat).")]
+fn unlink(parent: &File, name: &str, directory: bool) -> Result<()> {
+    let leaf = CString::new(name).map_err(|_| Error("discard name encoding".into()))?;
+    require(
+        // SAFETY: The name is NUL-terminated and `parent` stays open.
+        unsafe {
+            libc::unlinkat(
+                parent.as_raw_fd(),
+                leaf.as_ptr(),
+                if directory { libc::AT_REMOVEDIR } else { 0 },
+            )
+        } == 0,
+        "discard removal failed",
+    )
+}
+
+/// Remove `relative` from the ESP only while it holds exactly `expected`.
+fn remove_exact(volume: &Volume, relative: &str, expected: &[u8]) -> Result<bool> {
+    let path = Path::new(relative);
+    let parent = volume.directory(path.parent().unwrap_or_else(|| Path::new("")))?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| Error("discard filename".into()))?;
+    let Some(file) = files::optional_relative(&parent, Path::new(name))? else {
+        return Ok(false);
+    };
+    require(
+        mount_identity::id(file.as_fd(), true)? == volume.unique
+            && files::read_file(&file, boot_entries::MAX_TEXT, Some(0), true)? == expected,
+        "unfinished generation entry differs from its journal",
+    )?;
+    unlink(&parent, name, false)?;
+    parent.sync_all()?;
+    Ok(true)
+}
+
+/// Remove an owned file whose bytes the journal does not fix (a signed image
+/// or a staged artifact): only a regular file on the ESP mount.
+fn remove_member(volume: &Volume, parent: &File, name: &str) -> Result<bool> {
+    let Some(file) = files::optional_relative(parent, Path::new(name))? else {
+        return Ok(false);
+    };
+    let metadata = file.metadata()?;
+    require(
+        metadata.is_file() && mount_identity::id(file.as_fd(), true)? == volume.unique,
+        "unfinished generation member is not an owned file",
+    )?;
+    unlink(parent, name, false)?;
+    Ok(true)
+}
+
+fn discard_publication(
+    guard: &Guard,
+    generation: &str,
+    record: &Value,
+    lock: &files::Lock,
+    authorize: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    let volume = Volume::observe()?;
+    volume.writable()?;
+    let material = &record["material"];
+    let certificate = record["certificate_sha256"].as_str();
+    let entries = journal::entries(generation, material, certificate)?;
+    let bios_before = json::string(&record["bios_before"])?;
+    let bios_after = journal::bios(generation, material, bios_before)?;
+    // A write stopped before its rename leaves `<name>.new` beside the target.
+    authorize()?;
+    for (name, body) in &entries {
+        remove_exact(&volume, &format!("{name}.new"), body.as_bytes())?;
+    }
+    remove_exact(&volume, "limine/limine.conf.new", bios_after.as_bytes())?;
+    let texts = root_rebind_boot::texts(&volume)?;
+    // 1. The BIOS menu: the exact text this publication wrote, or untouched.
+    let limine = text(&texts, "limine/limine.conf")?;
+    if limine == bios_after {
+        authorize()?;
+        lock.recheck()?;
+        replace_metadata(&volume, "limine/limine.conf", &bios_after, bios_before)?;
+    } else {
+        require(
+            !boot_retirement_plan::mentions(&value!(limine), generation)?,
+            "BIOS menu changed after the interrupted update",
+        )?;
+    }
+    // 2. Rolling publications never select themselves as the UEFI default.
+    require(
+        !boot_retirement_plan::mentions(&value!(text(&texts, "loader/loader.conf")?), generation)?,
+        "loader default names the interrupted generation",
+    )?;
+    // 3. Its two loader entries, byte-exact against the journal.
+    let mut images = Vec::new();
+    for (name, body) in &entries {
+        if let Some(image) = boot_entries::fields(body, false)?.get("uki") {
+            images.push(image.trim_start_matches('/').to_owned());
+        }
+        authorize()?;
+        remove_exact(&volume, name, body.as_bytes())?;
+    }
+    for (name, body) in &texts {
+        if name.starts_with("loader/entries/") && !entries.contains_key(name) {
+            require(
+                !boot_retirement_plan::mentions(&value!(body), generation)?,
+                "another loader entry names the interrupted generation",
+            )?;
+        }
+    }
+    // 4. Signed images bound to those entries, unless another entry uses them.
+    let remaining = root_rebind_boot::texts(&volume)?;
+    for image in images {
+        require(
+            image.starts_with("enzimos/secure-boot/") && image.ends_with(".efi"),
+            "unexpected signed image path",
+        )?;
+        if remaining.values().any(|body| body.contains(&image)) {
+            continue;
+        }
+        let path = Path::new(&image);
+        let parent = volume.directory(path.parent().unwrap_or_else(|| Path::new("")))?;
+        let leaf = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| Error("signed image filename".into()))?;
+        authorize()?;
+        remove_member(&volume, &parent, leaf)?;
+        remove_member(&volume, &parent, &format!("{leaf}.new"))?;
+        parent.sync_all()?;
+    }
+    // 5. Its artifact directory.
+    let folder = format!("enzimos/generations/{generation}");
+    if matches!(std::fs::symlink_metadata(volume.path(Path::new(&folder))?), Ok(m) if m.is_dir()) {
+        let directory = volume.directory(Path::new(&folder))?;
+        for name in files::directory_names(&directory, 64)? {
+            let name = name
+                .into_string()
+                .map_err(|_| Error("generation member encoding".into()))?;
+            authorize()?;
+            remove_member(&volume, &directory, &name)?;
+        }
+        directory.sync_all()?;
+        drop(directory);
+        let parent = volume.directory(Path::new("enzimos/generations"))?;
+        unlink(&parent, generation, true)?;
+        parent.sync_all()?;
+    }
+    // 6. Its catalog row becomes a retired name, so it is never reused.
+    authorize()?;
+    lock.recheck()?;
+    let mut registry = catalog::Transaction::begin()?;
+    if let Some(row) = registry.data["generations"].get(generation).cloned() {
+        let mut after = registry.data.clone();
+        if after.get("retired").is_none() {
+            after["retired"] = value!({});
+        }
+        after["retired"][generation] = value!({"ordinal":row["ordinal"],
+            "material_sha256":json::fingerprint(&row["material"])?,"retired_boot":operation::boot_id()?});
+        json::object_mut(&mut after["generations"])?.remove(generation);
+        registry.data = after;
+        registry.commit()?;
+    }
+    drop(registry);
+    // 7. Last, its journal: until then a repeated discard finds the same work.
+    authorize()?;
+    lock.recheck()?;
+    retire_record(guard, PUBLICATIONS, generation, journal::validate)
+}
+
+fn retire_record(
+    guard: &Guard,
+    folder: &str,
+    id: &str,
+    validate: impl FnMut(&Value, &str) -> Result<()>,
+) -> Result<()> {
+    let mut registry = control_registry::Folder::open(
+        guard.control(),
+        guard.control_mount_id(),
+        0,
+        folder,
+        catalog::MAX_CATALOG,
+        validate,
+    )?
+    .ok_or_else(|| Error("interrupted update record folder missing".into()))?;
+    require(
+        registry.value(id).is_some() && registry.retire(id)?,
+        "interrupted update record changed",
+    )?;
+    registry.sync()
+}
+
+fn discard_birth(
+    guard: &Guard,
+    id: &str,
+    record: &Value,
+    authorize: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    let filesystem = json::string(&guard.configuration["filesystem_uuid"])?;
+    let target = json::string(&record["target_name"])?;
+    let store = crate::birth_runtime::Store::open(false)?;
+    let mut top = crate::birth_runtime::top(&store)?;
+    let path = top.path().join(target);
+    let present = match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+        Ok(_) => true,
+    };
+    if present {
+        let snapshot = &record["snapshot"]["object"];
+        require(
+            !snapshot.is_null(),
+            "fallback root exists without its recorded source snapshot",
+        )?;
+        let (_, object, _) = crate::birth_runtime::observe(&path, target, filesystem)?;
+        require(
+            if record["root"].is_null() {
+                object["parent_uuid"] == snapshot["uuid"]
+            } else {
+                object == record["root"]
+            },
+            "fallback root differs from its record",
+        )?;
+        require(
+            !crate::storage_runtime::rows()?.iter().any(|row| {
+                row.root == format!("/{target}") || row.root.starts_with(&format!("/{target}/"))
+            }),
+            "interrupted fallback root is mounted",
+        )?;
+        authorize()?;
+        let spelled = path
+            .to_str()
+            .ok_or_else(|| Error("fallback path encoding".into()))?;
+        operation::query(
+            "/usr/bin/btrfs",
+            &["subvolume", "delete", "--recursive", spelled],
+            Duration::from_secs(300),
+            65536,
+            &[0],
+        )?;
+    }
+    top.close()?;
+    if let Some(number) = record["snapshot"]["number"].as_u64() {
+        let relative = format!(
+            "{}/.snapshots/{number}/snapshot",
+            json::string(&record["source"]["path"])?
+        );
+        let snapshot = Path::new("/.snapshots")
+            .join(number.to_string())
+            .join("snapshot");
+        if std::fs::symlink_metadata(&snapshot).is_ok() {
+            let (_, object, readonly) =
+                crate::birth_runtime::observe(&snapshot, &relative, filesystem)?;
+            require(
+                readonly && object == record["snapshot"]["object"],
+                "fallback source snapshot differs from its record",
+            )?;
+            authorize()?;
+            operation::query(
+                "/usr/bin/snapper",
+                &["--no-dbus", "-c", "root", "delete", &number.to_string()],
+                Duration::from_secs(120),
+                65536,
+                &[0],
+            )?;
+        }
+    }
+    authorize()?;
+    retire_record(guard, BIRTHS, id, |v, id| {
+        birth::validate(v, id, filesystem)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_only_update_and_restore_point_names() {
+        let request = "0123456789abcdef0123456789abcdef";
+        assert!(recognized(&format!("api-{request}")));
+        assert!(recognized(&format!("old-api-{request}")));
+        assert!(recognized("old-manual-0123456789abcdef01234567"));
+        for other in [
+            "api-short",
+            "initial",
+            "old-initial",
+            "manual-0123456789abcdef01234567",
+            &format!("old-old-api-{request}"),
+            &format!("api-{request}0"),
+        ] {
+            assert!(!recognized(other), "{other}");
+        }
+    }
+}

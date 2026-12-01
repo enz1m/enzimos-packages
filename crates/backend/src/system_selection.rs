@@ -7,7 +7,7 @@ use serde_json::Value;
 pub(crate) const RETENTION_TIERS: [&str; 5] = ["last", "daily", "weekly", "monthly", "yearly"];
 
 pub(crate) const fn has_client_selection(schema: u64) -> bool {
-    !matches!(schema, 3 | 5 | 34)
+    !matches!(schema, 3 | 5 | 34 | 35)
 }
 
 fn fields(v: &Value, names: &str) -> Result<()> {

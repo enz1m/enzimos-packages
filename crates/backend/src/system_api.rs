@@ -41,14 +41,20 @@ pub(crate) fn query_failure(query: &str, error: Error, worker_active: bool) -> E
         error
     }
 }
-/// Jobs that, once started, keep running without the approving session, like
-/// the scheduled backup: `backup-create` only reads sources and adds a
-/// snapshot (and copies it to a configured NAS share), and its retention steps
-/// remove snapshots only by the policy that was approved separately. Planning,
+/// Jobs that, once started, keep running without the approving session.
+/// `backup-create` only reads sources and adds a snapshot (and copies it to a
+/// configured NAS share), and its retention steps remove snapshots only by the
+/// policy that was approved separately. `update-apply` builds and publishes a
+/// new generation beside the running one, and `update-recovery` removes what
+/// an interrupted update left behind; stopping either at a screen lock leaves
+/// a half-published generation that blocks every later update. Planning,
 /// approval and the start boundary still bind the live caller; every other job
 /// keeps the per-boundary session check.
 pub(crate) fn continues_without_session(operation: &str) -> bool {
-    operation == "backup-create"
+    matches!(
+        operation,
+        "backup-create" | "update-apply" | "update-recovery"
+    )
 }
 /// Session boundary of one admitted job. Returns `Ok(true)` exactly once, on
 /// the check that detaches a continuing job from the session.
@@ -438,3 +444,43 @@ mod setup;
 #[cfg(test)]
 #[path = "system_api_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod start_bound_tests {
+    use super::*;
+
+    #[test]
+    fn updates_and_backups_continue_after_the_start_boundary() {
+        for operation in ["backup-create", "update-apply", "update-recovery"] {
+            assert!(continues_without_session(operation), "{operation}");
+        }
+        for operation in ["recovery-prepare", "boot-retire", "network-trust-set"] {
+            assert!(!continues_without_session(operation), "{operation}");
+        }
+    }
+
+    #[test]
+    fn a_detached_job_stops_checking_the_session_after_both_start_checks() {
+        let calls = std::cell::Cell::new(0);
+        let locked = std::cell::Cell::new(false);
+        let mut bound = StartBound::new(true, || {
+            calls.set(calls.get() + 1);
+            require(!locked.get(), "not-authorized")
+        });
+        assert!(!bound.check().unwrap());
+        assert!(bound.check().unwrap());
+        locked.set(true);
+        assert!(!bound.check().unwrap());
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn a_bound_job_stops_at_the_next_boundary_after_a_lock() {
+        let locked = std::cell::Cell::new(false);
+        let mut bound = StartBound::new(false, || require(!locked.get(), "not-authorized"));
+        assert!(!bound.check().unwrap());
+        assert!(!bound.check().unwrap());
+        locked.set(true);
+        assert!(bound.check().is_err());
+    }
+}

@@ -988,7 +988,32 @@ pub fn apply(
         return Ok(unchanged(id, "review-changed"));
     }
     progress("capturing")?;
-    let snapshot = Snapshot::online()?;
+    // An earlier attempt that stopped part way blocks every transition. The
+    // same administrator approval that installs updates discards it first.
+    match crate::update_interruption::review_locked(lock) {
+        Ok(Some(interrupted)) => {
+            let discarded =
+                crate::update_interruption::discard_locked(lock, &interrupted, authorize)?;
+            eprintln!(
+                "rolling update {id}: discarded interrupted update remainder {}",
+                discarded.join(" ")
+            );
+        }
+        Ok(None) => (),
+        Err(error) => {
+            eprintln!("rolling update {id}: {}", error.0);
+            return failed_before_publication(
+                id,
+                &Error(crate::update_interruption::REVIEW_REQUIRED.into()),
+            );
+        }
+    }
+    // Nothing has changed yet: a refusal here is a known failure, not an
+    // uncertain result that blocks the next attempt.
+    let snapshot = match Snapshot::online() {
+        Ok(snapshot) => snapshot,
+        Err(error) => return failed_before_publication(id, &error),
+    };
     let guard = &snapshot.guard;
     let check = match Check::observe() {
         Ok(check) => check,

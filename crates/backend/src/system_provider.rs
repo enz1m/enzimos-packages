@@ -275,6 +275,7 @@ impl Native {
             "recovery-preparation-retry" => {
                 enzimos_policy::recovery_image_build::retry_observation()?
             }
+            "update-recovery" => enzimos_policy::update_interruption::observation()?,
             "recovery-prepare" => enzimos_policy::recovery_prepare::observation(selection)?,
             "file-restore-deliver" => enzimos_policy::delivery_control::observation(selection)?,
             "file-restore-grant" => enzimos_policy::delivery_grant::observation(selection)?,
@@ -405,6 +406,7 @@ impl Provider for Native {
             "credential-complete",
             "recovery-prepare",
             "recovery-preparation-retry",
+            "update-recovery",
             "file-restore-deliver",
             "file-restore-grant",
             "delivery-cancel",
@@ -887,6 +889,9 @@ impl Provider for Native {
         let out = match plan["operation"].as_str() {
             Some("recovery-preparation-retry") => {
                 enzimos_policy::recovery_image_build::retry_preparation(expected, &mut preflight)?
+            }
+            Some("update-recovery") => {
+                enzimos_policy::update_interruption::recover(expected, &mut preflight)?
             }
             Some("recovery-prepare") => enzimos_policy::recovery_prepare::prepare(
                 selection,

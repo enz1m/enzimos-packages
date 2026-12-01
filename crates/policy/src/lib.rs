@@ -275,6 +275,7 @@ pub mod update_apply_store;
 pub mod update_boot_stage;
 pub mod update_cohort;
 pub mod update_cohort_root;
+pub mod update_interruption;
 pub mod update_plan;
 mod update_resolution;
 mod update_resources;
