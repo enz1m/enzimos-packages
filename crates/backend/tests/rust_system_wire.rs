@@ -42,7 +42,7 @@ fn selection(schema: u64) -> Value {
 fn request(schema: u64, action: &str) -> Value {
     let mut body = v!({"schema":schema,"operation":wire::OPERATIONS[(schema-3)as usize],"action":action,
         "request_id":ID,"plan_sha256":if matches!(action,"submit"|"cancel") {v!("b".repeat(64))}else{Value::Null},"allow_interaction":true});
-    if !matches!(schema, 3 | 5) {
+    if !matches!(schema, 3 | 5 | 34) {
         body["selection"] = if action == "plan" {
             selection(schema)
         } else {
@@ -54,6 +54,17 @@ fn request(schema: u64, action: &str) -> Value {
 fn admitted(body: &Value) -> bool {
     wire::Operation::decode(&json::canonical(body).expect("canonical fixture")).is_ok()
 }
+
+#[test]
+fn recovery_preparation_retry_uses_the_server_measured_selection() {
+    for action in ["plan", "submit", "status", "cancel"] {
+        let mut body = request(34, action);
+        assert!(admitted(&body), "{action} without a client selection");
+        body["selection"] = Value::Null;
+        assert!(!admitted(&body), "{action} with an extra selection field");
+    }
+}
+
 #[test]
 fn malformed_wire_and_restore_or_risk_boundary_inputs_never_become_operations() {
     assert_eq!(
