@@ -12,6 +12,12 @@ the Secret Service bus name. oo7 handles migration of existing keyrings and
 updates matching keyrings on password changes. A password reset without the
 previous password leaves the old keyring encrypted.
 
+An expired password is changed at login before the user's session exists, so
+the PAM module keeps that change on the PAM handle. When the session opens, the
+helper unlocks the keyrings with the old password and the module sends the
+change to the starting daemon, which applies it once its collections are
+loaded.
+
 The patch sends every graphical prompt to `dev.enzui.SecretPrompter` when the
 account's desktop is enzUI and the prompt service is installed. It recognises
 enzUI from `XDG_CURRENT_DESKTOP`, from the user manager's environment or from an

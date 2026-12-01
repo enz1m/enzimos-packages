@@ -1,8 +1,23 @@
 diff --git a/pam/src/lib.rs b/pam/src/lib.rs
-index 17ae797..8e064e0 100644
+index 17ae797..d52d015 100644
 --- a/pam/src/lib.rs
 +++ b/pam/src/lib.rs
-@@ -76,12 +76,6 @@ unsafe fn get_auth_token_internal(
+@@ -24,6 +24,14 @@ use crate::{
+ };
+ 
+ const STASHED_PASSWORD_KEY: &CStr = c"oo7_stashed_password";
++const PENDING_CHANGE_KEY: &CStr = c"oo7_pending_password_change";
++
++/// A password change that the daemon could not receive, such as an expired
++/// password changed at login before the user's session exists.
++struct PendingChange {
++    old_password: Zeroizing<Vec<u8>>,
++    new_password: Zeroizing<Vec<u8>>,
++}
+ 
+ /// Get the username
+ unsafe fn get_user(pamh: *mut pam_handle_t) -> Result<String, c_int> {
+@@ -76,12 +84,6 @@ unsafe fn get_auth_token_internal(
      let password_cstr = unsafe { CStr::from_ptr(authtok_ptr as *const c_char) };
      let password_bytes = password_cstr.to_bytes().to_vec();
  
@@ -15,7 +30,65 @@ index 17ae797..8e064e0 100644
      Ok(Zeroizing::new(password_bytes))
  }
  
-@@ -152,13 +146,7 @@ pub unsafe extern "C" fn pam_sm_authenticate(
+@@ -112,6 +114,57 @@ unsafe extern "C" fn cleanup_password(
+     }
+ }
+ 
++unsafe fn stash_password(pamh: *mut pam_handle_t, password: Zeroizing<Vec<u8>>) -> c_int {
++    let password_ptr = Box::into_raw(Box::new(password)) as *mut std::os::raw::c_void;
++    let ret = unsafe {
++        ffi::pam_set_data(
++            pamh,
++            STASHED_PASSWORD_KEY.as_ptr(),
++            password_ptr,
++            Some(cleanup_password),
++        )
++    };
++    if ret != PAM_SUCCESS {
++        // pam_set_data did not take ownership
++        drop(unsafe { Box::from_raw(password_ptr as *mut Zeroizing<Vec<u8>>) });
++    }
++    ret
++}
++
++#[allow(clippy::missing_safety_doc)]
++unsafe extern "C" fn cleanup_pending_change(
++    _pamh: *mut pam_handle_t,
++    data: *mut std::os::raw::c_void,
++    _status: c_int,
++) {
++    if !data.is_null() {
++        drop(unsafe { Box::from_raw(data as *mut PendingChange) });
++    }
++}
++
++/// Keep a password change for [`pam_sm_open_session`] to deliver.
++unsafe fn stash_pending_change(pamh: *mut pam_handle_t, change: PendingChange) -> c_int {
++    let data = Box::into_raw(Box::new(change)) as *mut std::os::raw::c_void;
++    let ret = unsafe {
++        ffi::pam_set_data(
++            pamh,
++            PENDING_CHANGE_KEY.as_ptr(),
++            data,
++            Some(cleanup_pending_change),
++        )
++    };
++    if ret != PAM_SUCCESS {
++        drop(unsafe { Box::from_raw(data as *mut PendingChange) });
++    }
++    ret
++}
++
++unsafe fn pending_change<'a>(pamh: *mut pam_handle_t) -> Option<&'a PendingChange> {
++    let mut data: *const std::os::raw::c_void = std::ptr::null();
++    let ret = unsafe { ffi::pam_get_data(pamh, PENDING_CHANGE_KEY.as_ptr(), &mut data) };
++    (ret == PAM_SUCCESS && !data.is_null()).then(|| unsafe { &*(data as *const PendingChange) })
++}
++
+ /// PAM authentication entry point
+ #[allow(clippy::missing_safety_doc)]
+ #[unsafe(no_mangle)]
+@@ -152,30 +205,8 @@ pub unsafe extern "C" fn pam_sm_authenticate(
          return PAM_SUCCESS;
      }
  
@@ -26,11 +99,28 @@ index 17ae797..8e064e0 100644
 -
 -    // Stash the password for later use in pam_sm_open_session
 -    let boxed_password = Box::new(password.clone());
-+    let boxed_password = Box::new(password);
-     let password_ptr = Box::into_raw(boxed_password) as *mut std::os::raw::c_void;
+-    let password_ptr = Box::into_raw(boxed_password) as *mut std::os::raw::c_void;
+-
+-    let ret = unsafe {
+-        ffi::pam_set_data(
+-            pamh,
+-            STASHED_PASSWORD_KEY.as_ptr(),
+-            password_ptr,
+-            Some(cleanup_password),
+-        )
+-    };
+-
+-    if ret != PAM_SUCCESS {
++    if unsafe { stash_password(pamh, password) } != PAM_SUCCESS {
+         tracing::error!("Failed to stash password for session");
+-        // Clean up the box ourselves since pam_set_data failed
+-        unsafe {
+-            let _ = Box::from_raw(password_ptr as *mut Zeroizing<Vec<u8>>);
+-        }
+         return PAM_AUTHTOK_RECOVER_ERR;
+     }
  
-     let ret = unsafe {
-@@ -252,12 +240,7 @@ pub unsafe extern "C" fn pam_sm_open_session(
+@@ -252,12 +283,7 @@ pub unsafe extern "C" fn pam_sm_open_session(
          let password_cstr = unsafe { CStr::from_ptr(password_ptr as *const c_char) };
          &Zeroizing::new(password_cstr.to_bytes().to_vec())
      } else {
@@ -44,7 +134,25 @@ index 17ae797..8e064e0 100644
      };
  
      // Get username and UID
-@@ -372,13 +355,6 @@ pub unsafe extern "C" fn pam_sm_chauthtok(
+@@ -277,7 +303,16 @@ pub unsafe extern "C" fn pam_sm_open_session(
+         }
+     };
+ 
+-    let message = PamMessage::unlock(username.clone(), password.to_vec());
++    // After a password change at login the keyrings still use the old
++    // password: unlock with it, then change it to the new one.
++    let message = match unsafe { pending_change(pamh) } {
++        Some(change) => PamMessage::change_password(
++            username.clone(),
++            change.old_password.to_vec(),
++            change.new_password.to_vec(),
++        ),
++        None => PamMessage::unlock(username.clone(), password.to_vec()),
++    };
+ 
+     // Complete delivery before the caller can exit or unload the PAM module.
+     match send_secret_to_daemon(message, user_uid, user_gid, auto_start) {
+@@ -372,13 +407,6 @@ pub unsafe extern "C" fn pam_sm_chauthtok(
              return PAM_SUCCESS;
          }
  
@@ -58,11 +166,83 @@ index 17ae797..8e064e0 100644
          let message = PamMessage::change_password(
              username.clone(),
              old_password.to_vec(),
+@@ -393,9 +421,24 @@ pub unsafe extern "C" fn pam_sm_chauthtok(
+                     "Successfully sent password change request to oo7 daemon for user: {}",
+                     username
+                 );
++                // A session opened by this PAM handle unlocks with the new
++                // password.
++                if unsafe { stash_password(pamh, new_password) } != PAM_SUCCESS {
++                    tracing::warn!("Failed to stash the new password for the session");
++                }
+             }
+             Err(e) => {
+-                tracing::error!("Failed to send password change to oo7 daemon: {}", e);
++                // An expired password changed at login runs before the
++                // session starts the daemon. A session opened by this PAM
++                // handle delivers the change.
++                tracing::info!("Deferring password change to the session: {}", e);
++                let change = PendingChange {
++                    old_password,
++                    new_password,
++                };
++                if unsafe { stash_pending_change(pamh, change) } != PAM_SUCCESS {
++                    tracing::error!("Failed to keep the password change for the session");
++                }
+             }
+         }
+ 
+diff --git a/pam/src/protocol.rs b/pam/src/protocol.rs
+index 687635e..de70775 100644
+--- a/pam/src/protocol.rs
++++ b/pam/src/protocol.rs
+@@ -40,6 +40,18 @@ impl PamMessage {
+         }
+     }
+ 
++    pub fn is_password_change(&self) -> bool {
++        self.operation == PamOperation::ChangePassword
++    }
++
++    /// The secret that unlocks the keyrings before this message applies
++    pub fn login_secret(&self) -> &[u8] {
++        match self.operation {
++            PamOperation::Unlock => &self.new_secret,
++            PamOperation::ChangePassword => &self.old_secret,
++        }
++    }
++
+     pub fn to_bytes(&self) -> Result<Vec<u8>, zgvariant::Error> {
+         let ctxt = Context::new(zgvariant::LE, 0);
+         to_bytes(ctxt, self).map(|data| data.to_vec())
 diff --git a/pam/src/socket.rs b/pam/src/socket.rs
-index ba1e2be..d4cb735 100644
+index ba1e2be..93541fe 100644
 --- a/pam/src/socket.rs
 +++ b/pam/src/socket.rs
-@@ -200,7 +200,7 @@ pub fn send_secret_to_daemon(
+@@ -4,9 +4,9 @@ use std::{
+         fs::{FileTypeExt, MetadataExt},
+         process::CommandExt,
+     },
+-    path::PathBuf,
++    path::{Path, PathBuf},
+     process::{Command, Stdio},
+-    time::Duration,
++    time::{Duration, Instant},
+ };
+ 
+ use tokio::{io::AsyncWriteExt, net::UnixStream, time::timeout};
+@@ -17,6 +17,10 @@ use crate::protocol::PamMessage;
+ /// Timeout for socket operations (in milliseconds)
+ const SOCKET_TIMEOUT_MS: u64 = 5000;
+ 
++/// How long a password change at login waits for the daemon to start
++const DAEMON_START_TIMEOUT_MS: u64 = 10_000;
++const DAEMON_START_POLL_MS: u64 = 50;
++
+ struct SavedSignals {
+     sigpipe: libc::sigaction,
+     sigchld: libc::sigaction,
+@@ -200,7 +204,7 @@ pub fn send_secret_to_daemon(
  ///
  /// The helper holds the secret on a socket until oo7-daemon connects and
  /// retrieves it via memfd.
@@ -71,7 +251,7 @@ index ba1e2be..d4cb735 100644
      tracing::info!("Starting oo7-daemon-login helper");
  
      let (pipe_read, mut pipe_write) = io::pipe().map_err(SocketError::Connect)?;
-@@ -231,6 +231,22 @@ fn start_login_helper(secret: &[u8]) -> Result<(), SocketError> {
+@@ -231,6 +235,22 @@ fn start_login_helper(secret: &[u8]) -> Result<(), SocketError> {
      drop(pipe_write);
      drop(saved_signals);
      tracing::info!("Started oo7-daemon-login with PID {}", child.id());
@@ -94,24 +274,439 @@ index ba1e2be..d4cb735 100644
      Ok(())
  }
  
-@@ -270,7 +286,7 @@ async fn send_secret_to_daemon_async(
+@@ -246,58 +266,95 @@ async fn send_secret_to_daemon_async(
+ 
+     tracing::debug!("Connecting to daemon socket at: {}", socket_path.display());
+ 
++    let stream = match connect_to_daemon(&socket_path, uid).await {
++        Ok(stream) => stream,
++        Err(ConnectError::Unavailable(e)) if auto_start => {
++            tracing::info!("Daemon not running ({}), starting login helper", e.kind());
++            start_login_helper(message.login_secret(), uid)?;
++            if !message.is_password_change() {
++                return Ok(());
++            }
++            // The helper unlocks the keyrings with the old password, the
++            // daemon then needs the change itself.
++            wait_for_daemon(&socket_path, uid).await?
++        }
++        Err(e) => return Err(e.into()),
++    };
++
++    write_message(stream, &message).await
++}
++
++enum ConnectError {
++    /// The daemon's socket is missing or nothing listens on it
++    Unavailable(io::Error),
++    Other(SocketError),
++}
++
++impl From<ConnectError> for SocketError {
++    fn from(error: ConnectError) -> Self {
++        match error {
++            ConnectError::Unavailable(e) => SocketError::Connect(e),
++            ConnectError::Other(e) => e,
++        }
++    }
++}
++
++async fn connect_to_daemon(socket_path: &Path, uid: u32) -> Result<UnixStream, ConnectError> {
+     // Validate socket ownership before connecting to prevent interception
+     // by a fake socket placed by another user.
+     match socket_path.symlink_metadata() {
+         Ok(meta) => {
+             if meta.file_type().is_symlink() {
+-                return Err(SocketError::InvalidSocket(
++                return Err(ConnectError::Other(SocketError::InvalidSocket(
+                     "socket path is a symlink".to_string(),
+-                ));
++                )));
+             }
+             if !meta.file_type().is_socket() {
+-                return Err(SocketError::InvalidSocket(
++                return Err(ConnectError::Other(SocketError::InvalidSocket(
+                     "path is not a socket".to_string(),
+-                ));
++                )));
+             }
+             if meta.uid() != uid {
+-                return Err(SocketError::InvalidSocket(format!(
++                return Err(ConnectError::Other(SocketError::InvalidSocket(format!(
+                     "socket owned by UID {} but expected {}",
+                     meta.uid(),
+                     uid
+-                )));
++                ))));
+             }
          }
-         Err(e) if auto_start && e.kind() == io::ErrorKind::NotFound => {
-             tracing::info!("Socket not found, starting login helper");
+-        Err(e) if auto_start && e.kind() == io::ErrorKind::NotFound => {
+-            tracing::info!("Socket not found, starting login helper");
 -            start_login_helper(&message.new_secret)?;
-+            start_login_helper(&message.new_secret, uid)?;
-             return Ok(());
+-            return Ok(());
+-        }
+-        Err(e) => {
+-            return Err(SocketError::Connect(e));
++        Err(e) if e.kind() == io::ErrorKind::NotFound => {
++            return Err(ConnectError::Unavailable(e));
          }
-         Err(e) => {
-@@ -287,7 +303,7 @@ async fn send_secret_to_daemon_async(
-         Ok(Ok(s)) => s,
-         Ok(Err(e)) if auto_start => {
-             tracing::info!("Daemon not running ({}), starting login helper", e.kind());
++        Err(e) => return Err(ConnectError::Other(SocketError::Connect(e))),
+     }
+ 
+-    let mut stream = match timeout(
++    match timeout(
+         Duration::from_millis(SOCKET_TIMEOUT_MS),
+-        UnixStream::connect(&socket_path),
++        UnixStream::connect(socket_path),
+     )
+     .await
+     {
+-        Ok(Ok(s)) => s,
+-        Ok(Err(e)) if auto_start => {
+-            tracing::info!("Daemon not running ({}), starting login helper", e.kind());
 -            start_login_helper(&message.new_secret)?;
-+            start_login_helper(&message.new_secret, uid)?;
-             return Ok(());
+-            return Ok(());
+-        }
+-        Ok(Err(e)) => {
+-            return Err(SocketError::Connect(e));
+-        }
+-        Err(_) => {
+-            return Err(SocketError::Timeout);
++        Ok(Ok(stream)) => Ok(stream),
++        Ok(Err(e)) => Err(ConnectError::Unavailable(e)),
++        Err(_) => Err(ConnectError::Other(SocketError::Timeout)),
++    }
++}
++
++/// Wait for a daemon started by the login helper to listen on its socket.
++async fn wait_for_daemon(socket_path: &Path, uid: u32) -> Result<UnixStream, SocketError> {
++    let deadline = Instant::now() + Duration::from_millis(DAEMON_START_TIMEOUT_MS);
++    loop {
++        match connect_to_daemon(socket_path, uid).await {
++            Ok(stream) => return Ok(stream),
++            Err(ConnectError::Unavailable(_)) if Instant::now() < deadline => {
++                tokio::time::sleep(Duration::from_millis(DAEMON_START_POLL_MS)).await;
++            }
++            Err(e) => return Err(e.into()),
          }
-         Ok(Err(e)) => {
+-    };
++    }
++}
+ 
++async fn write_message(mut stream: UnixStream, message: &PamMessage) -> Result<(), SocketError> {
+     tracing::debug!("Connected to daemon socket");
+ 
+     tracing::debug!("Sending message for user {}", message.username);
+@@ -364,4 +421,48 @@ mod tests {
+ 
+         Ok(())
+     }
++
++    // A password changed at login reaches a daemon that the login helper is
++    // still starting: keep trying until it listens, then send the change.
++    #[tokio::test]
++    async fn password_change_waits_for_daemon() -> Result<(), Box<dyn std::error::Error>> {
++        let temp_dir = tempfile::tempdir()?;
++        let socket_path = temp_dir.path().join("late.sock");
++        let uid = unsafe { libc::getuid() };
++
++        let message = PamMessage::change_password(
++            "testuser".to_string(),
++            b"old-password".to_vec(),
++            b"new-password".to_vec(),
++        );
++        assert_eq!(message.login_secret(), b"old-password");
++
++        let socket_path_clone = socket_path.clone();
++        let server = tokio::spawn(async move {
++            tokio::time::sleep(Duration::from_millis(300)).await;
++            let listener = UnixListener::bind(&socket_path_clone).unwrap();
++            let (mut stream, _) = listener.accept().await.unwrap();
++
++            let mut length_bytes = [0u8; 4];
++            stream.read_exact(&mut length_bytes).await.unwrap();
++            let mut message_bytes = vec![0u8; u32::from_le_bytes(length_bytes) as usize];
++            stream.read_exact(&mut message_bytes).await.unwrap();
++            PamMessage::from_bytes(&message_bytes).unwrap()
++        });
++
++        assert!(matches!(
++            connect_to_daemon(&socket_path, uid).await,
++            Err(ConnectError::Unavailable(_))
++        ));
++        let stream = wait_for_daemon(&socket_path, uid).await?;
++        write_message(stream, &message).await?;
++
++        let received = server.await?;
++        assert!(received.is_password_change());
++        assert_eq!(received.username, "testuser");
++        assert_eq!(received.old_secret, b"old-password");
++        assert_eq!(received.new_secret, b"new-password");
++
++        Ok(())
++    }
+ }
+diff --git a/pam/tests/pam.rs b/pam/tests/pam.rs
+index 2111acb..9b3ad1c 100644
+--- a/pam/tests/pam.rs
++++ b/pam/tests/pam.rs
+@@ -83,6 +83,49 @@ fn chauthtok_delivers_password_change() {
+     assert_eq!(take_request(&listener), expected.to_bytes().unwrap());
+ }
+ 
++// An expired password is changed at login before the session starts the
++// daemon. The session must deliver the change, not unlock with the old
++// password and leave the keyring on it.
++#[test]
++fn open_session_delivers_deferred_password_change() {
++    let fixture = common::fixture();
++    let mut pam = fixture.start();
++
++    assert_eq!(pam.authenticate(), PAM_SUCCESS);
++    assert_eq!(pam.chauthtok(), PAM_SUCCESS);
++
++    let listener = fixture.listen();
++    let start = Instant::now();
++    assert_eq!(pam.open_session(), PAM_SUCCESS);
++    assert_quick(start);
++
++    let expected = PamMessage::change_password(
++        fixture.username.clone(),
++        b"old-password".to_vec(),
++        b"new-password".to_vec(),
++    );
++    assert_eq!(take_request(&listener), expected.to_bytes().unwrap());
++    assert_eq!(pam.close_session(), PAM_SUCCESS);
++}
++
++// After a change the daemon received, the session unlocks with the new
++// password.
++#[test]
++fn open_session_after_password_change_uses_new_password() {
++    let fixture = common::fixture();
++    let mut pam = fixture.start();
++    let listener = fixture.listen();
++
++    assert_eq!(pam.authenticate(), PAM_SUCCESS);
++    assert_eq!(pam.chauthtok(), PAM_SUCCESS);
++    take_request(&listener);
++    assert_eq!(pam.open_session(), PAM_SUCCESS);
++
++    let expected = PamMessage::unlock(fixture.username.clone(), b"new-password".to_vec());
++    assert_eq!(take_request(&listener), expected.to_bytes().unwrap());
++    assert_eq!(pam.close_session(), PAM_SUCCESS);
++}
++
+ #[test]
+ fn missing_daemon_is_not_fatal() {
+     let fixture = common::fixture();
+diff --git a/server/src/pam_listener/mod.rs b/server/src/pam_listener/mod.rs
+index e3090a0..6e05f5b 100644
+--- a/server/src/pam_listener/mod.rs
++++ b/server/src/pam_listener/mod.rs
+@@ -89,6 +89,15 @@ pub struct PamListener {
+     service: Service,
+     /// Current user's secret, used to unlock their keyring <username, secret>
+     user_secrets: Arc<RwLock<std::collections::HashMap<String, Secret>>>,
++    /// Password changes received before the collections are loaded, applied
++    /// by [`Self::replay_buffered_secrets`]. `None` once the service is ready.
++    pending_changes: Arc<tokio::sync::Mutex<Option<Vec<PendingChange>>>>,
++}
++
++struct PendingChange {
++    username: String,
++    old_secret: Secret,
++    new_secret: Secret,
+ }
+ 
+ impl PamListener {
+@@ -98,11 +107,13 @@ impl PamListener {
+             .pam_socket
+             .clone()
+             .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}/oo7-pam.sock")));
++        let pending_changes = (!service.is_initialized()).then(Vec::new);
+ 
+         Self {
+             socket_path,
+             service,
+             user_secrets: Arc::new(RwLock::new(std::collections::HashMap::new())),
++            pending_changes: Arc::new(tokio::sync::Mutex::new(pending_changes)),
+         }
+     }
+ 
+@@ -232,33 +243,24 @@ impl PamListener {
+                     message.new_secret.len()
+                 );
+ 
+-                let old_secret = Secret::from(message.old_secret.to_vec());
+-                let new_secret = Secret::from(message.new_secret.to_vec());
+-
+-                match self
+-                    .change_collection_passwords(&old_secret, &new_secret)
+-                    .await
+-                {
+-                    Ok(changed_count) => {
+-                        tracing::info!(
+-                            "Successfully changed password for {} collection(s) for user: {}",
+-                            changed_count,
+-                            message.username
+-                        );
+-                        // Update stored secret
+-                        self.user_secrets
+-                            .write()
+-                            .await
+-                            .insert(message.username.clone(), new_secret);
+-                        PamResponse::success()
+-                    }
+-                    Err(e) => {
+-                        tracing::error!(
+-                            "Failed to change password for user {}: {}",
+-                            message.username,
+-                            e
+-                        );
+-                        PamResponse::error(e.to_string())
++                let change = PendingChange {
++                    username: message.username.clone(),
++                    old_secret: Secret::from(message.old_secret.to_vec()),
++                    new_secret: Secret::from(message.new_secret.to_vec()),
++                };
++
++                // A password changed at login before the session started
++                // reaches a daemon that is still loading its collections.
++                let mut pending = self.pending_changes.lock().await;
++                if let Some(queue) = pending.as_mut() {
++                    tracing::info!("Deferring password change until collections are loaded");
++                    queue.push(change);
++                    PamResponse::success()
++                } else {
++                    drop(pending);
++                    match self.apply_password_change(&change).await {
++                        Ok(()) => PamResponse::success(),
++                        Err(e) => PamResponse::error(e.to_string()),
+                     }
+                 }
+             }
+@@ -276,6 +278,42 @@ impl PamListener {
+ 
+     /// Replay any secrets buffered before collections were initialized.
+     pub async fn replay_buffered_secrets(&self) {
++        self.replay_unlocks().await;
++        let changes = self.pending_changes.lock().await.take().unwrap_or_default();
++        for change in &changes {
++            let _ = self.apply_password_change(change).await;
++        }
++    }
++
++    async fn apply_password_change(&self, change: &PendingChange) -> Result<(), Error> {
++        match self
++            .change_collection_passwords(&change.old_secret, &change.new_secret)
++            .await
++        {
++            Ok(changed_count) => {
++                tracing::info!(
++                    "Successfully changed password for {} collection(s) for user: {}",
++                    changed_count,
++                    change.username
++                );
++                self.user_secrets
++                    .write()
++                    .await
++                    .insert(change.username.clone(), change.new_secret.clone());
++                Ok(())
++            }
++            Err(e) => {
++                tracing::error!(
++                    "Failed to change password for user {}: {}",
++                    change.username,
++                    e
++                );
++                Err(e)
++            }
++        }
++    }
++
++    async fn replay_unlocks(&self) {
+         let secrets = self.user_secrets.read().await;
+         if secrets.is_empty() {
+             return;
+diff --git a/server/src/pam_listener/tests.rs b/server/src/pam_listener/tests.rs
+index 8febdad..7212433 100644
+--- a/server/src/pam_listener/tests.rs
++++ b/server/src/pam_listener/tests.rs
+@@ -547,6 +547,73 @@ async fn pam_secret_before_initialization_is_replayed() -> Result<(), Box<dyn st
+     Ok(())
+ }
+ 
++// An expired password changed at login: the daemon started with the old
++// login password receives the change before its collections are loaded
++#[tokio::test]
++async fn pam_change_before_initialization_is_replayed() -> Result<(), Box<dyn std::error::Error>> {
++    let temp_dir = tempfile::tempdir()?;
++    let keyrings_dir = temp_dir.path().join("keyrings");
++    tokio::fs::create_dir_all(keyrings_dir.join("v1")).await?;
++
++    let old_secret = Secret::from("old-password");
++    let keyring =
++        UnlockedKeyring::open_at(temp_dir.path(), "login", Some(old_secret.clone())).await?;
++    keyring
++        .create_item(
++            "Login Item",
++            &[("app", "pam-change")],
++            Secret::text("item-secret"),
++            false,
++        )
++        .await?;
++    keyring.write().await?;
++
++    let (server, server_conn, _client_conn, _parts_temp) =
++        crate::tests::TestServiceSetup::uninitialized_service(
++            temp_dir.path().to_path_buf(),
++            Some(temp_dir.path().join("pam.sock")),
++        )
++        .await?;
++
++    let (socket_path, listener) = spawn_pam_listener(&server).await;
++    let new_secret = Secret::from("new-password");
++    let message = create_pam_message(
++        PamOperation::ChangePassword,
++        "testuser",
++        old_secret.as_bytes(),
++        new_secret.as_bytes(),
++    );
++    send_pam_message(&socket_path, &message).await?;
++
++    // Initialize with the old password from the login helper
++    let discovered = server.discover_keyrings(Some(old_secret.clone())).await?;
++    server
++        .initialize(server_conn, discovered, Some(old_secret.clone()), false)
++        .await?;
++    listener.replay_buffered_secrets().await;
++
++    let login = server
++        .collection_by_label("Login")
++        .await
++        .expect("Login collection should exist");
++    assert!(!login.is_locked().await, "Login stays unlocked");
++
++    assert!(
++        UnlockedKeyring::open_at(temp_dir.path(), "login", Some(old_secret))
++            .await
++            .is_err(),
++        "The old password no longer opens Login"
++    );
++    let keyring = UnlockedKeyring::open_at(temp_dir.path(), "login", Some(new_secret)).await?;
++    let items = keyring.items().await?;
++    assert_eq!(items.len(), 1);
++    let item = &items[0];
++    assert_eq!(item.label(), "Login Item");
++    assert_eq!(item.secret(), Secret::text("item-secret"));
++
++    Ok(())
++}
++
+ // Garbage on the PAM socket fails the connection cleanly
+ #[tokio::test]
+ async fn pam_malformed_message() -> Result<(), Box<dyn std::error::Error>> {
 diff --git a/server/src/plasma/prompter.rs b/server/src/plasma/prompter.rs
 index bf41987..b4601bb 100644
 --- a/server/src/plasma/prompter.rs
@@ -425,7 +1020,7 @@ index 394cc91..2e2afc9 100644
  
      #[cfg(any(feature = "gnome_native_crypto", feature = "gnome_openssl_crypto"))]
 diff --git a/server/src/service/mod.rs b/server/src/service/mod.rs
-index e56bef0..fbf618a 100644
+index e56bef0..b97a062 100644
 --- a/server/src/service/mod.rs
 +++ b/server/src/service/mod.rs
 @@ -30,7 +30,7 @@ use zbus::{
@@ -455,6 +1050,17 @@ index e56bef0..fbf618a 100644
                  if in_plasma_environment(&self.connection()).await {
                      return PrompterType::Plasma;
                  }
+@@ -496,6 +500,10 @@ impl Service {
+         }
+     }
+ 
++    pub(crate) fn is_initialized(&self) -> bool {
++        self.connection.read().unwrap().is_some()
++    }
++
+     pub fn connection(&self) -> zbus::Connection {
+         self.connection
+             .read()
 diff --git a/server/src/session.rs b/server/src/session.rs
 index f7113e7..1f857a6 100644
 --- a/server/src/session.rs
