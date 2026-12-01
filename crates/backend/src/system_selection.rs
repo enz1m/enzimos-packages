@@ -47,7 +47,7 @@ pub(crate) fn validate(schema: u64, v: &Value) -> Result<()> {
     let valid = match schema {
         // backup-create and update-apply take no selection; the server
         // measures everything it plans.
-        3 | 5 => v.is_null(),
+        3 | 5 | 34 => v.is_null(),
         4 => {
             fields(v, "birth generation")?;
             safe(&v["birth"], 81) && safe(&v["generation"], 81)

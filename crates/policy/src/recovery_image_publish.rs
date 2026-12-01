@@ -189,6 +189,21 @@ fn folder(volume: &Volume, name: &str, create: bool) -> Result<File> {
     volume.recheck()?;
     Ok(file)
 }
+pub(crate) fn archive_retried_input(id: &str, manifest: &Value) -> Result<()> {
+    match std::fs::symlink_metadata(INPUT) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+        Ok(_) => {
+            let input = Input::observe()?;
+            require(
+                input.manifest == *manifest,
+                "first-boot staged input differs from published recovery image",
+            )?;
+            input.archive(id)
+        }
+    }
+}
+
 /// Publish a new recovery image with kernel `options` while `lock` is held.
 ///
 /// # Errors

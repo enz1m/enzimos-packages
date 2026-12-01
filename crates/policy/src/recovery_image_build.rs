@@ -161,7 +161,21 @@ struct FirstBootClaim<'a> {
     pending: File,
     original: files::FileIdentity,
 }
-impl FirstBootClaim<'_> {
+impl<'a> FirstBootClaim<'a> {
+    fn observe(parent: &'a File) -> Result<Self> {
+        let pending = files::open_relative(parent, Path::new("recovery-image-pending"))?;
+        require(
+            pending.metadata()?.mode() & 0o7777 == 0o600
+                && files::read_file(&pending, 1, Some(0), true)?.is_empty(),
+            "original empty first-boot pending flag required",
+        )?;
+        let original = files::identity(&pending.metadata()?);
+        Ok(Self {
+            parent,
+            pending,
+            original,
+        })
+    }
     #[allow(unsafe_code, reason = "Linux syscall ABI (unlinkat).")]
     fn finish(self) -> Result<()> {
         let named = files::open_relative(self.parent, Path::new("recovery-image-pending"))?;
@@ -189,35 +203,155 @@ impl FirstBootClaim<'_> {
         )
     }
 }
-fn claim_first_boot<'a>(parent: &'a File, body: &[u8], owner: u32) -> Result<FirstBootClaim<'a>> {
-    let pending = files::open_relative(parent, Path::new("recovery-image-pending"))?;
-    require(
-        pending.metadata()?.mode() & 0o7777 == 0o600
-            && files::read_file(&pending, 1, Some(owner), true)?.is_empty(),
-        "original empty first-boot pending flag required",
-    )?;
-    let original = files::identity(&pending.metadata()?);
+fn claim_first_boot<'a>(parent: &'a File, body: &[u8]) -> Result<FirstBootClaim<'a>> {
+    let claim = FirstBootClaim::observe(parent)?;
     files::atomic_relative(
         parent,
         Path::new("recovery-image-attempted"),
         body,
         0o600,
-        Some(owner),
+        Some(0),
         false,
         128 * 1024,
     )?;
     let named = files::open_relative(parent, Path::new("recovery-image-pending"))?;
     require(
-        files::identity(&named.metadata()?) == original
-            && files::identity(&pending.metadata()?) == original,
+        files::identity(&named.metadata()?) == claim.original
+            && files::identity(&claim.pending.metadata()?) == claim.original,
         "first-boot pending flag changed after claim; no replay",
     )?;
-    Ok(FirstBootClaim {
-        parent,
-        pending,
-        original,
-    })
+    Ok(claim)
 }
+
+pub(crate) fn interrupted_attempt(parent: &File) -> Result<Option<Value>> {
+    if files::optional_relative(parent, Path::new("recovery-image-pending"))?.is_none() {
+        return Ok(None);
+    }
+    let Some(file) = files::optional_relative(parent, Path::new("recovery-image-attempted"))?
+    else {
+        return Ok(None);
+    };
+    let attempt = json::decode(
+        &files::read_file(&file, 128 * 1024, Some(0), true)?,
+        128 * 1024,
+    )?;
+    json::fields(&attempt, "schema boot kernel options automatic_replay")?;
+    require(
+        attempt["schema"] == 1 && attempt["automatic_replay"] == false,
+        "invalid first-boot recovery attempt",
+    )?;
+    Ok(Some(attempt))
+}
+
+pub(crate) fn retry_matches(attempt: &Value, id: &str, record: &Value) -> Result<bool> {
+    let options = crate::recovery_records::text(attempt, "options")?;
+    Ok(
+        matches!(record["phase"].as_str(), Some("artifacts" | "ready"))
+            && record["created_boot"] == attempt["boot"]
+            && record["inputs"]["identity"]["kernel_release"] == attempt["kernel"]
+            && record["options"] == format!("{} enzimos.recovery={id}", options.trim()),
+    )
+}
+
+struct Retry {
+    id: String,
+    journal_sha256: String,
+    record: Value,
+    attempt: Value,
+}
+impl Retry {
+    fn observe(guard: &crate::storage_runtime::Guard) -> Result<Self> {
+        let attempt = interrupted_attempt(guard.control())?
+            .ok_or_else(|| Error("interrupted first-boot recovery attempt required".into()))?;
+        use crate::recovery_journal::{Journal, Kind};
+        let images = Journal::open(Kind::Images, false)?;
+        let publications = Journal::open(Kind::Publications, false)?;
+        let mut candidate = None;
+        for (id, record) in &images.records {
+            if retry_matches(&attempt, id, record)? {
+                require(candidate.is_none(), "multiple interrupted recovery images")?;
+                let journal = publications
+                    .records
+                    .get(id)
+                    .ok_or_else(|| Error("original recovery publication missing".into()))?;
+                crate::recovery_publication::expected_record(journal, record)?;
+                candidate = Some(Self {
+                    id: id.clone(),
+                    record: record.clone(),
+                    journal_sha256: crate::recovery_records::text(journal, "journal_sha256")?
+                        .to_owned(),
+                    attempt: attempt.clone(),
+                });
+            }
+        }
+        guard.recheck()?;
+        images.unchanged()?;
+        publications.unchanged()?;
+        candidate.ok_or_else(|| Error("no verified recovery artifacts to retry".into()))
+    }
+    fn review(&self) -> Result<Value> {
+        Ok(value!({
+            "id":self.id,
+            "journal_sha256":self.journal_sha256,
+            "attempt_sha256":json::fingerprint(&self.attempt)?,
+            "phase":self.record["phase"],
+        }))
+    }
+}
+
+/// Read the interrupted first-boot attempt and its publication checkpoint.
+///
+/// # Errors
+///
+/// Fails if the operation is busy or no matching checkpoint can be reviewed.
+pub fn retry_observation() -> Result<Value> {
+    let lock = operation::lock()?;
+    let guard = crate::storage_runtime::Guard::observe()?;
+    let review = Retry::observe(&guard)?.review()?;
+    lock.recheck()?;
+    Ok(review)
+}
+
+/// Continue an authorized attempt from its verified artifacts.
+///
+/// # Errors
+///
+/// Fails if the reviewed state changed or if signing or publication fails.
+pub fn retry_preparation(
+    expected: &Value,
+    authorize: &mut dyn FnMut() -> Result<()>,
+) -> Result<Value> {
+    authorize()?;
+    let lock = operation::lock()?;
+    let guard = crate::storage_runtime::Guard::observe()?;
+    let retry = Retry::observe(&guard)?;
+    require(
+        retry.review()? == *expected,
+        "first-boot recovery review changed",
+    )?;
+    let claim = FirstBootClaim::observe(guard.control())?;
+    let mut check = || {
+        authorize()?;
+        guard.recheck()?;
+        lock.recheck()?;
+        require(
+            interrupted_attempt(guard.control())?.as_ref() == Some(&retry.attempt),
+            "first-boot recovery attempt changed",
+        )
+    };
+    crate::recovery_publication_runtime::retry_first_boot(
+        &retry.id,
+        &retry.journal_sha256,
+        &lock,
+        &mut check,
+    )?;
+    check()?;
+    recovery_image_publish::archive_retried_input(&retry.id, &retry.record["inputs"])?;
+    check()?;
+    claim.finish()?;
+    Ok(value!({"status":"recovery-preparation-completed"}))
+}
+
 /// Automatic first boot claims one durable attempt before invoking any builder.
 /// Failures retain the attempt; an administrator may separately review/build.
 ///
@@ -233,7 +367,7 @@ pub fn first_boot_locked(release: &str, options: &str, lock: &files::Lock) -> Re
     lock.recheck()?;
     let body = json::canonical(&value!({"schema":1,"boot":operation::boot_id()?,
         "kernel":release,"options":options,"automatic_replay":false}))?;
-    let claim = claim_first_boot(parent, &body, 0)?;
+    let claim = claim_first_boot(parent, &body)?;
     idle.recheck()?;
     lock.recheck()?;
     let result = build_locked(release, options, lock)?;

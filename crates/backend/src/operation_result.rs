@@ -275,6 +275,10 @@ pub(crate) fn validate(record: &Value) -> Result<()> {
                 })
                 && r["reboot_requested"] == false
         }
+        Some("recovery-preparation-retry") => {
+            fields(r, "status")?;
+            r["status"] == "recovery-preparation-completed"
+        }
         Some("recovery-prepare") => {
             fields(r, "recovery_id plan_sha256 activation_available")?;
             r["recovery_id"] == format!("api-{}", record["request_id"].as_str().unwrap_or(""))

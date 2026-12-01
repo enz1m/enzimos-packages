@@ -11,7 +11,10 @@ use enzimos_platform::{
 use serde_json::{Value, json as value};
 use std::{
     fs::File,
-    os::{fd::AsFd, unix::fs::MetadataExt},
+    os::{
+        fd::{AsFd, AsRawFd},
+        unix::fs::MetadataExt,
+    },
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -132,6 +135,153 @@ impl Source {
         Ok(copied)
     }
 }
+#[allow(unsafe_code, reason = "Linux syscall ABI (renameat2).")]
+fn retain_interrupted(
+    source: &File,
+    leaf: &str,
+    original: &File,
+    archive: &File,
+    archived: &str,
+) -> Result<()> {
+    let before = original.metadata()?;
+    require(
+        before.is_file()
+            && before.nlink() == 1
+            && before.uid() == 0
+            && before.gid() == 0
+            && before.mode() & 0o7022 == 0
+            && files::identity(&files::open_relative(source, Path::new(leaf))?.metadata()?)
+                == files::identity(&before)
+            && mount_identity::id(original.as_fd(), true)?
+                == mount_identity::id(source.as_fd(), true)?
+            && mount_identity::id(source.as_fd(), true)?
+                == mount_identity::id(archive.as_fd(), true)?,
+        "interrupted signing file changed or crosses another mount",
+    )?;
+    let leaf = std::ffi::CString::new(leaf).map_err(|_| Error("signing filename".into()))?;
+    let archived =
+        std::ffi::CString::new(archived).map_err(|_| Error("archive filename".into()))?;
+    // SAFETY: Both descriptors and both NUL-terminated names stay live across the syscall.
+    if unsafe {
+        libc::renameat2(
+            source.as_fd().as_raw_fd(),
+            leaf.as_ptr(),
+            archive.as_fd().as_raw_fd(),
+            archived.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    source.sync_all()?;
+    archive.sync_all()?;
+    let named = files::open_relative(
+        archive,
+        Path::new(
+            archived
+                .to_str()
+                .map_err(|_| Error("archive filename".into()))?,
+        ),
+    )?;
+    require(
+        files::identity(&named.metadata()?) == files::identity(&original.metadata()?)
+            && named.metadata()?.ino() == before.ino(),
+        "archived signing file changed",
+    )
+}
+
+pub(crate) fn retain_interrupted_uki(
+    destination: &Path,
+    kernel: &crate::boot_volume::Artifact,
+    initrd: &crate::boot_volume::Artifact,
+    options: &str,
+    owner: &Value,
+    authorize: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    authorize()?;
+    let directory = Path::new(secure_boot::DIRECTORY).join("signing");
+    let signing = files::directory(&directory, Some(0))?;
+    let destination_text = spelling(destination)?;
+    let digest = json::fingerprint(&value!(destination_text))?;
+    let receipt_name = format!("{digest}.json");
+    let parent_path = destination
+        .parent()
+        .ok_or_else(|| Error("missing signing parent".into()))?;
+    let parent = files::directory(parent_path, Some(0))?;
+    let destination_name = name(destination)?;
+    let temp_name = format!("{destination_name}.signed-new");
+    let temp = files::optional_relative(&parent, Path::new(&temp_name))?;
+    let Some(receipt) = files::optional_relative(&signing, Path::new(&receipt_name))? else {
+        return require(
+            temp.is_none(),
+            "temporary recovery UKI has no signing receipt",
+        );
+    };
+    let record = json::decode(&files::read_file(&receipt, 16384, Some(0), true)?, 16384)?;
+    json::fields(
+        &record,
+        "schema phase destination sources staging output_sha256",
+    )?;
+    require(
+        record["schema"] == 1 && record["destination"] == destination_text,
+        "foreign recovery signing receipt",
+    )?;
+    if record["phase"] == "complete" {
+        return require(
+            temp.is_none(),
+            "completed recovery signing has a temporary UKI",
+        );
+    }
+    let stage = crate::recovery_records::text(&record, "staging")?;
+    require(
+        stage.len() == 32
+            && stage
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "invalid recovery signing stage",
+    )?;
+    let sources = &record["sources"];
+    json::fields(sources, "kernel initrd options_sha256 owner")?;
+    require(
+        record["phase"] == "prepared"
+            && record["output_sha256"].is_null()
+            && sources["kernel"]["path"] == value!(kernel.path)
+            && sources["kernel"]["sha256"] == kernel.sha
+            && sources["initrd"]["path"] == value!(initrd.path)
+            && sources["initrd"]["sha256"] == initrd.sha
+            && sources["options_sha256"] == json::sha256(options.as_bytes())
+            && sources["owner"] == *owner,
+        "interrupted signing does not belong to this recovery image",
+    )?;
+    authorize()?;
+    if let Some(temp) = temp {
+        let archive = files::ensure_directory(
+            &parent_path.join("interrupted"),
+            files::public_directory_mode(&parent)?,
+            0,
+        )?;
+        authorize()?;
+        retain_interrupted(
+            &parent,
+            &temp_name,
+            &temp,
+            &archive,
+            &format!("{stage}.retained"),
+        )?;
+    }
+    let archive = files::ensure_directory(&directory.join("interrupted"), 0o700, 0)?;
+    authorize()?;
+    retain_interrupted(
+        &signing,
+        &receipt_name,
+        &receipt,
+        &archive,
+        &format!("{stage}.json"),
+    )?;
+    authorize()
+}
+
 struct Stage {
     path: PathBuf,
     directory: File,

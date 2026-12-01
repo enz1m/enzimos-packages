@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Explicit journal-bound loader continuation; image and package creation never replay.
+//! Continue a verified recovery publication from retained artifacts.
 use crate::{
     boot_entries,
     boot_volume::{Artifact, ReplacedArtifact, Volume},
@@ -119,6 +119,7 @@ struct Admission {
     record: Value,
     intent: Value,
     uefi: String,
+    signing_pending: bool,
     bios_after: String,
     entry_name: String,
     uefi_state: State,
@@ -144,7 +145,7 @@ fn legal_order(ready: bool, uefi: State, bios: State) -> Result<()> {
     )
 }
 impl Admission {
-    fn observe(id: &str, lock: &files::Lock) -> Result<Self> {
+    fn observe(id: &str, lock: &files::Lock, retry_signing: bool) -> Result<Self> {
         operation::root_only()?;
         crate::namespaces::initial()?;
         recovery_image::identifier(id)?;
@@ -190,9 +191,6 @@ impl Admission {
         let (entry_name, _) = recovery_image::entry_names(id)?;
         let (plain, addition) =
             recovery_image::entry_texts(id, recovery_records::text(&record, "options")?)?;
-        // Existing UKIs only: observation never invokes a signer or adopts an unrelated image.
-        let uefi = signed_entry::render_existing(&plain)?;
-        let signature = signed_entry::retain(&boot_entries::fields(&uefi, false)?)?;
         let bios_after = format!(
             "{}\n{addition}",
             recovery_records::text(&intent, "bios_before")?.trim_end()
@@ -217,6 +215,14 @@ impl Admission {
             )?)
         } else {
             None
+        };
+        let signing_pending = retry_signing && entry.is_none() && crate::secure_boot::configured()?;
+        let (uefi, signature) = if signing_pending {
+            (signed_entry::recovery_retry_entry(&plain)?, None)
+        } else {
+            let uefi = signed_entry::render_existing(&plain)?;
+            let signature = signed_entry::retain(&boot_entries::fields(&uefi, false)?)?;
+            (uefi, signature)
         };
         let actual = entry.as_ref().map(body).transpose()?;
         let uefi_state =
@@ -245,6 +251,7 @@ impl Admission {
             record,
             intent,
             uefi,
+            signing_pending,
             bios_after,
             entry_name,
             uefi_state,
@@ -289,7 +296,12 @@ impl Admission {
     fn review(&self) -> Value {
         value!({"id":self.id,"journal_sha256":self.intent["journal_sha256"],"phase":self.record["phase"],"metadata_states":{"uefi":if self.uefi_state==State::Before{"before"}else{"after"},"bios":if self.bios_state==State::Before{"before"}else{"after"}},"resume_available":self.record["phase"]=="artifacts","artifact_replay_available":false,"selection_changes":false,"retirement_enabled":false})
     }
-    fn execute(mut self, digest: &str, lock: &files::Lock) -> Result<Value> {
+    fn execute(
+        mut self,
+        digest: &str,
+        lock: &files::Lock,
+        authorize: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Value> {
         crate::identity::sha(digest)?;
         require(
             self.intent["journal_sha256"] == digest,
@@ -301,7 +313,25 @@ impl Admission {
                 value!({"id":self.id,"status":"already-ready","retirement_enabled":false,"selection_changed":false}),
             );
         }
+        if self.signing_pending {
+            let (plain, _) = recovery_image::entry_texts(
+                &self.id,
+                recovery_records::text(&self.record, "options")?,
+            )?;
+            let mut check = || {
+                authorize()?;
+                self.recheck(lock, None, None)
+            };
+            let signed = signed_entry::retry_recovery_signing(&plain, lock, &mut check)?;
+            require(
+                signed.text(&mut check)? == self.uefi,
+                "signed recovery entry changed",
+            )?;
+            self.signature = signed_entry::retain(&boot_entries::fields(&self.uefi, false)?)?;
+            self.recheck(lock, None, None)?;
+        }
         if self.uefi_state == State::Before {
+            authorize()?;
             self.volume.writable()?;
             let path = self
                 .volume
@@ -322,6 +352,7 @@ impl Admission {
             self.recheck(lock, None, None)?;
         }
         if self.bios_state == State::Before {
+            authorize()?;
             self.volume.writable()?;
             let prepared = Prepared::write(
                 &self.volume.path(Path::new("limine/limine.conf"))?,
@@ -348,6 +379,7 @@ impl Admission {
         let published = recovery_image::Published::observe(&self.record)?;
         published.recheck()?;
         self.recheck(lock, None, None)?;
+        authorize()?;
         let mut next = self.record.clone();
         next["phase"] = value!("ready");
         self.images
@@ -368,7 +400,7 @@ impl Admission {
 ///
 /// Fails when the journal is missing or invalid.
 pub fn review_locked(id: &str, lock: &files::Lock) -> Result<Value> {
-    let original = Admission::observe(id, lock)?;
+    let original = Admission::observe(id, lock, false)?;
     let data = original.review();
     original.recheck(lock, None, None)?;
     Ok(data)
@@ -379,5 +411,14 @@ pub fn review_locked(id: &str, lock: &files::Lock) -> Result<Value> {
 ///
 /// Fails when the review changed or a step fails.
 pub fn resume_locked(id: &str, digest: &str, lock: &files::Lock) -> Result<Value> {
-    Admission::observe(id, lock)?.execute(digest, lock)
+    Admission::observe(id, lock, false)?.execute(digest, lock, &mut || lock.recheck())
+}
+
+pub(crate) fn retry_first_boot(
+    id: &str,
+    digest: &str,
+    lock: &files::Lock,
+    authorize: &mut dyn FnMut() -> Result<()>,
+) -> Result<Value> {
+    Admission::observe(id, lock, true)?.execute(digest, lock, authorize)
 }

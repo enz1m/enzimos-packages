@@ -45,6 +45,15 @@
       <allow_active>yes</allow_active>
     </defaults>
   </action>
+  <action id="org.enzimos.system.recovery-preparation-retry">
+    <description>Retry recovery preparation</description>
+    <message>Administrator authentication is required to retry recovery preparation.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
   <action id="org.enzimos.system.recovery-prepare">
     <description>Prepare a recovery plan from a recorded source</description>
     <description xml:lang="es">Preparar un plan de recuperación desde un origen registrado</description>

@@ -375,6 +375,39 @@ impl Wrapped {
         )
     }
 }
+pub(crate) fn recovery_retry_entry(text: &str) -> Result<String> {
+    let fields = boot_entries::fields(text, false)?;
+    let binding = Binding::observe(&fields)?;
+    binding.recheck()?;
+    rewrite(text, &binding.relative)
+}
+
+pub(crate) fn retry_recovery_signing(
+    text: &str,
+    lock: &files::Lock,
+    authorize: &mut dyn FnMut() -> Result<()>,
+) -> Result<Wrapped> {
+    let fields = boot_entries::fields(text, false)?;
+    let binding = Binding::observe(&fields)?;
+    binding.volume.writable()?;
+    let destination = secure_boot::source_path(&binding.relative)?;
+    if destination.exists() {
+        binding.verify(None)?;
+    }
+    secure_artifacts::retain_interrupted_uki(
+        &destination,
+        &binding.kernel,
+        &binding.initrd,
+        &binding.options,
+        &binding.owner.identity()?,
+        &mut || {
+            authorize()?;
+            binding.recheck()
+        },
+    )?;
+    wrap_retained_authorized(text, lock, authorize)
+}
+
 /// Sign `text` while `lock` is held and return the rewritten entry.
 ///
 /// # Errors

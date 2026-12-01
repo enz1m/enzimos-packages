@@ -325,6 +325,8 @@ pub fn system() -> Result<Value> {
         &data,
         enzimos_platform::json::string(&guard.configuration["filesystem_uuid"])?,
     )?;
+    let attempted = crate::recovery_image_build::interrupted_attempt(guard.control())?;
+    let mut retryable = false;
     let mut ready = 0;
     for (name, record) in &recovery.records {
         let body = json::decode(&record.bytes, catalog::MAX_CATALOG)?;
@@ -334,6 +336,9 @@ pub fn system() -> Result<Value> {
                 .ok_or_else(|| enzimos_platform::Error("unexpected name".into()))?,
         )?;
         ready += usize::from(body["phase"] == "ready");
+        if let (Some(attempt), Some(id)) = (&attempted, name.strip_suffix(".json")) {
+            retryable |= crate::recovery_image_build::retry_matches(attempt, id, &body)?;
+        }
     }
     let etc = files::directory(Path::new("/etc"), Some(0))?;
     let alias_path = Path::new("/etc/os-release");
@@ -392,6 +397,15 @@ pub fn system() -> Result<Value> {
     };
     let mut result = value!({"os":os_release(&release.bytes)?,"kernel":kernel,"firmware":if uefi {"uefi"} else {"bios"},
         "packages":packages,"generations":generations(&data)?,"current_generation":current,"recovery_images_ready":ready});
+    if attempted.is_some() {
+        result["recovery_preparation"] = value!(if crate::operation::busy()? {
+            "preparing"
+        } else if retryable {
+            "retryable"
+        } else {
+            "interrupted"
+        });
+    }
     use crate::rolling_update::Source;
     let status = match crate::rolling_update::source() {
         Ok(Source::Tuf) => None,
