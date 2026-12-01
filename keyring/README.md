@@ -1,6 +1,6 @@
 # System credential storage
 
-`enzimos-keyring` packages oo7 0.7.1, its PAM module and login helper, CLI,
+`enzimos-keyring` packages oo7 0.7.3, its PAM module and login helper, CLI,
 and Secret portal backend. Native applications use `org.freedesktop.secrets`.
 Flatpaks can use the Secret portal. The package replaces GNOME Keyring on the
 enzimOS image and conflicts with a second oo7 provider.
@@ -25,8 +25,8 @@ with the enzUI dialog. Other desktops retain oo7's prompt selection. The
 package's PAM configuration helper covers installed greetd, SDDM, GDM and
 console login stacks and preserves administrator oo7 rules.
 
-Build oo7-daemon, oo7-pam, oo7-cli and oo7-portal from the pinned oo7 0.7.1
-source with `oo7-0.7.1-enzui.patch` applied and
+Build oo7-daemon, oo7-pam, oo7-cli and oo7-portal from the pinned oo7 0.7.3
+source with `oo7-0.7.3-enzui.patch` applied and
 `OO7_DAEMON_LOGIN_PATH=/usr/lib/oo7-daemon-login`. The package includes the
 source archive and patch. A build without the patch silently falls back to the
 GNOME prompter and leaves the login keyring locked: its PAM module no longer

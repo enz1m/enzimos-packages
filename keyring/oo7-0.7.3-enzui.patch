@@ -1,5 +1,5 @@
 diff --git a/pam/src/lib.rs b/pam/src/lib.rs
-index a3c713f..3225dce 100644
+index 17ae797..8e064e0 100644
 --- a/pam/src/lib.rs
 +++ b/pam/src/lib.rs
 @@ -76,12 +76,6 @@ unsafe fn get_auth_token_internal(
@@ -30,33 +30,21 @@ index a3c713f..3225dce 100644
      let password_ptr = Box::into_raw(boxed_password) as *mut std::os::raw::c_void;
  
      let ret = unsafe {
-@@ -241,21 +229,13 @@ pub unsafe extern "C" fn pam_sm_open_session(
-     let ret = unsafe { ffi::pam_get_data(pamh, STASHED_PASSWORD_KEY.as_ptr(), &mut password_ptr) };
- 
-     if ret != PAM_SUCCESS || password_ptr.is_null() {
--        // Try to fall back to PAM_AUTHTOK, it may have been set by a previous
--        // module.
--        password_ptr = std::ptr::null();
--        let ret = unsafe { ffi::pam_get_item(pamh, PAM_AUTHTOK, &mut password_ptr) };
--        if ret != PAM_SUCCESS || password_ptr.is_null() {
--            tracing::debug!("No stashed password found in session");
--            return PAM_SUCCESS;
--        }
-+        tracing::debug!("No stashed password found in session");
-+        return PAM_SUCCESS;
-     }
- 
-+    // PAM clears PAM_AUTHTOK after authentication. The value stored via
-+    // pam_set_data is a Rust allocation and remains valid for this PAM handle.
-     let password = unsafe { &*(password_ptr as *const Zeroizing<Vec<u8>>) };
--    tracing::debug!(
--        "Retrieved stashed password of length {} bytes",
--        password.len()
--    );
+@@ -252,12 +240,7 @@ pub unsafe extern "C" fn pam_sm_open_session(
+         let password_cstr = unsafe { CStr::from_ptr(password_ptr as *const c_char) };
+         &Zeroizing::new(password_cstr.to_bytes().to_vec())
+     } else {
+-        let password = unsafe { &*(password_ptr as *const Zeroizing<Vec<u8>>) };
+-        tracing::debug!(
+-            "Retrieved stashed password of length {} bytes",
+-            password.len()
+-        );
+-        password
++        unsafe { &*(password_ptr as *const Zeroizing<Vec<u8>>) }
+     };
  
      // Get username and UID
-     let username = match unsafe { get_user(pamh) } {
-@@ -369,13 +349,6 @@ pub unsafe extern "C" fn pam_sm_chauthtok(
+@@ -372,13 +355,6 @@ pub unsafe extern "C" fn pam_sm_chauthtok(
              return PAM_SUCCESS;
          }
  
@@ -392,7 +380,7 @@ index bf41987..b4601bb 100644
              Some(id) => id.to_string(),
              None => String::new(),
 diff --git a/server/src/prompt/mod.rs b/server/src/prompt/mod.rs
-index 8542f7d..0848b0b 100644
+index 394cc91..2e2afc9 100644
 --- a/server/src/prompt/mod.rs
 +++ b/server/src/prompt/mod.rs
 @@ -117,7 +117,19 @@ impl Prompt {
@@ -416,7 +404,7 @@ index 8542f7d..0848b0b 100644
              #[cfg(any(feature = "gnome_native_crypto", feature = "gnome_openssl_crypto"))]
              PrompterType::GNOME => self.prompt_gnome(window_id).await,
              PrompterType::Cli => self.prompt_cli().await,
-@@ -357,6 +369,8 @@ impl Prompt {
+@@ -380,6 +392,8 @@ impl Prompt {
      async fn prompt_plasma(
          &self,
          window_id: Option<ashpd::WindowIdentifierType>,
@@ -425,7 +413,7 @@ index 8542f7d..0848b0b 100644
      ) -> Result<(), ServiceError> {
          if self.plasma_callback.get().is_some() {
              return Ok(());
-@@ -372,7 +386,9 @@ impl Prompt {
+@@ -395,7 +409,9 @@ impl Prompt {
              .await?;
          tracing::debug!("Prompt `{}` created.", self.path);
  
@@ -437,19 +425,19 @@ index 8542f7d..0848b0b 100644
  
      #[cfg(any(feature = "gnome_native_crypto", feature = "gnome_openssl_crypto"))]
 diff --git a/server/src/service/mod.rs b/server/src/service/mod.rs
-index fe3ea29..d43c9d7 100644
+index e56bef0..fbf618a 100644
 --- a/server/src/service/mod.rs
 +++ b/server/src/service/mod.rs
-@@ -29,7 +29,7 @@ use zbus::{
- #[cfg(any(feature = "gnome_native_crypto", feature = "gnome_openssl_crypto"))]
- pub use crate::gnome::internal::InternalInterface;
+@@ -30,7 +30,7 @@ use zbus::{
+ };
+ 
  #[cfg(any(feature = "plasma_native_crypto", feature = "plasma_openssl_crypto"))]
 -use crate::plasma::prompter::in_plasma_environment;
 +use crate::plasma::prompter::{in_enzui_environment, in_plasma_environment};
  use crate::{
      collection::Collection,
-     error::{Error, custom_service_error},
-@@ -47,6 +47,7 @@ pub enum PrompterType {
+     error::custom_service_error,
+@@ -48,6 +48,7 @@ pub enum PrompterType {
      #[allow(clippy::upper_case_acronyms)]
      GNOME,
      Plasma,
@@ -457,7 +445,7 @@ index fe3ea29..d43c9d7 100644
      Cli,
  }
  
-@@ -568,6 +569,9 @@ impl Service {
+@@ -463,6 +464,9 @@ impl Service {
  
              #[cfg(any(feature = "plasma_native_crypto", feature = "plasma_openssl_crypto"))]
              {
@@ -468,10 +456,10 @@ index fe3ea29..d43c9d7 100644
                      return PrompterType::Plasma;
                  }
 diff --git a/server/src/session.rs b/server/src/session.rs
-index 5f0cd6a..e93d061 100644
+index f7113e7..1f857a6 100644
 --- a/server/src/session.rs
 +++ b/server/src/session.rs
-@@ -164,6 +164,10 @@ impl PeerInfo {
+@@ -194,6 +194,10 @@ impl PeerInfo {
      pub fn session_type(&self) -> SessionType {
          self.session_type
      }
