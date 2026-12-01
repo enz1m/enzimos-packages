@@ -204,7 +204,44 @@ fn run(
         descriptors,
         authorize,
     )?;
-    require(result.status.success(), failure)
+    if result.status.success() {
+        return Ok(());
+    }
+    let detail = diagnostic(&result.stderr);
+    eprintln!(
+        "enzimos-policy: {} failed ({}): {detail}",
+        Path::new(tool).display(),
+        result.status
+    );
+    Err(Error(refusal(&detail, failure).into()))
+}
+
+// systemd-cryptenroll reports errors only; its stderr carries no key material without debug logging.
+fn diagnostic(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let tail = lines[lines.len().saturating_sub(6)..].join(" | ");
+    tail.chars()
+        .filter(|c| !c.is_control())
+        .take(1024)
+        .collect()
+}
+
+fn refusal<'a>(detail: &str, failure: &'a str) -> &'a str {
+    if failure != "disk-tpm-enrollment-incomplete" {
+        failure
+    } else if detail.contains("Esys_LoadExternal") {
+        // Loading the UKI's PCR policy public key is the only external key load in enrollment.
+        "disk-tpm-key-unsupported"
+    } else if detail.contains("lockout") || detail.contains("ErrorCode (0x00000921)") {
+        "disk-tpm-locked-out"
+    } else {
+        failure
+    }
 }
 
 /// Change the TPM token for the current authenticated LUKS2 root.
@@ -353,6 +390,25 @@ pub fn set_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_a_tpm_that_refuses_the_policy_key() {
+        let stderr = b"WARNING:esys:src/tss2-esys/api/Esys_LoadExternal.c:303:Esys_LoadExternal_Finish() Received TPM Error \nERROR:esys:src/tss2-esys/api/Esys_LoadExternal.c:106:Esys_LoadExternal() Esys Finish ErrorCode (0x000002c4) \nFailed to unseal secret using TPM2: State not recoverable\n";
+        let detail = diagnostic(stderr);
+        assert!(detail.ends_with("Failed to unseal secret using TPM2: State not recoverable"));
+        assert_eq!(
+            refusal(&detail, "disk-tpm-enrollment-incomplete"),
+            "disk-tpm-key-unsupported"
+        );
+        assert_eq!(
+            refusal(&detail, "disk-tpm-removal-incomplete"),
+            "disk-tpm-removal-incomplete"
+        );
+        assert_eq!(
+            refusal("Device busy", "disk-tpm-enrollment-incomplete"),
+            "disk-tpm-enrollment-incomplete"
+        );
+    }
 
     #[test]
     fn recognizes_passphrase_fallback_after_a_pcr_mismatch() {

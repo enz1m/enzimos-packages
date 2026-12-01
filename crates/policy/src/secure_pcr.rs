@@ -30,13 +30,14 @@ pub struct PolicyKey {
 }
 
 impl PolicyKey {
-    /// Generate an RSA key for a new machine's PCR policy.
+    /// Generate an RSA 2048 key for a new machine's PCR policy.
     ///
     /// # Errors
     ///
     /// Fails if a key cannot be generated.
     pub fn generate() -> Result<Self> {
-        let key = crypto(PKey::from_rsa(crypto(Rsa::generate(3072))?))?;
+        // TPM 2.0 PC Client TPMs need only support RSA 2048; some refuse a 3072-bit LoadExternal.
+        let key = crypto(PKey::from_rsa(crypto(Rsa::generate(2048))?))?;
         Ok(Self {
             private: Zeroizing::new(crypto(key.private_key_to_pem_pkcs8())?),
             public: crypto(key.public_key_to_pem())?,
@@ -160,4 +161,16 @@ pub(crate) fn verify(
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generates_a_key_every_tpm_can_load() {
+        let key = PolicyKey::generate().unwrap();
+        let public = PKey::public_key_from_pem(&key.public).unwrap();
+        assert_eq!(public.rsa().unwrap().size() * 8, 2048);
+    }
 }
