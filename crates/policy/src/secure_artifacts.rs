@@ -905,16 +905,16 @@ pub(crate) fn build_uki_retained_authorized(
         "--output",
         &unsigned,
     ];
-    if crate::secure_pcr::PolicyKey::for_options(options)?.is_some() {
+    if let Some((_, private, public)) = crate::secure_pcr::PolicyKey::for_options(options)? {
         require(
             owner.uses_shim(),
             "signed TPM policy requires a shim boot installation",
         )?;
         arguments.extend([
             "--pcr-private-key",
-            crate::secure_pcr::KEY_PATH,
+            private,
             "--pcr-public-key",
-            crate::secure_pcr::PUBLIC_PATH,
+            public,
             "--pcr-banks",
             "sha256",
             "--phases",

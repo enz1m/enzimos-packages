@@ -895,7 +895,15 @@ impl PreparedGeneration {
             .collect::<Vec<_>>()
             .join(" ")
             + " panic=10";
-        let options = boot_options::root_options(&with_panic_reboot, name)?;
+        let bound = boot_options::root_options(&with_panic_reboot, name)?;
+        let options =
+            crate::secure_pcr::rotated_options(&bound, || crate::disk_unlock::tpm_enrolled(guard))?;
+        if options != bound {
+            eprintln!(
+                "rolling update {id}: the new generation binds a rotated RSA 2048 TPM policy key"
+            );
+        }
+        checkpoint()?;
         let identity = value!({"path":name,"id":self.root["id"],"uuid":self.root["uuid"],
         "ownership":"not-established"});
         let mut top = TopMount::open(guard)?;

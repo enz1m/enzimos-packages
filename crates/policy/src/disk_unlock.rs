@@ -184,6 +184,14 @@ pub fn status() -> Result<Value> {
         "passphrase_fallback":mode != "passphrase" && passphrase_fallback(&uuid)?}))
 }
 
+/// Whether the installed root has a TPM token, which binds the running PCR policy key.
+pub(crate) fn tpm_enrolled(guard: &Guard) -> Result<bool> {
+    let block = Block::by_mounted_luks_uuid(&recovery_run_stage::luks_uuid(guard)?)?;
+    let header = header(&block)?;
+    guard.recheck()?;
+    Ok(mode(&header)? != "passphrase")
+}
+
 fn run(
     tool: &str,
     args: &[&str],

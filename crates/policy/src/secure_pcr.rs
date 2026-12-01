@@ -12,12 +12,16 @@ use zeroize::Zeroizing;
 
 const KEY: &str = "pcr.key";
 const PUBLIC: &str = "pcr.pem";
+const ROTATED: &str = "rotated";
+const SIZE: u32 = 2048;
 const MAX: usize = 16384;
 const MARKER: &str = "enzimos.pcr-policy=";
 pub(crate) const PHASES: &str =
     "enter-initrd enter-initrd:leave-initrd:sysinit enter-initrd:leave-initrd:sysinit:ready";
-pub(crate) const KEY_PATH: &str = "/var/lib/enzimos-control/tpm-policy/pcr.key";
-pub(crate) const PUBLIC_PATH: &str = "/var/lib/enzimos-control/tpm-policy/pcr.pem";
+const KEY_PATH: &str = "/var/lib/enzimos-control/tpm-policy/pcr.key";
+const PUBLIC_PATH: &str = "/var/lib/enzimos-control/tpm-policy/pcr.pem";
+const ROTATED_KEY_PATH: &str = "/var/lib/enzimos-control/tpm-policy/rotated/pcr.key";
+const ROTATED_PUBLIC_PATH: &str = "/var/lib/enzimos-control/tpm-policy/rotated/pcr.pem";
 
 fn crypto<T>(result: std::result::Result<T, openssl::error::ErrorStack>) -> Result<T> {
     result.map_err(|_| Error("TPM policy key operation refused".into()))
@@ -37,7 +41,7 @@ impl PolicyKey {
     /// Fails if a key cannot be generated.
     pub fn generate() -> Result<Self> {
         // TPM 2.0 PC Client TPMs need only support RSA 2048; some refuse a 3072-bit LoadExternal.
-        let key = crypto(PKey::from_rsa(crypto(Rsa::generate(2048))?))?;
+        let key = crypto(PKey::from_rsa(crypto(Rsa::generate(SIZE))?))?;
         Ok(Self {
             private: Zeroizing::new(crypto(key.private_key_to_pem_pkcs8())?),
             public: crypto(key.public_key_to_pem())?,
@@ -106,24 +110,112 @@ impl PolicyKey {
         format!("{MARKER}{}", json::sha256(&self.public))
     }
 
-    pub(crate) fn for_options(options: &str) -> Result<Option<Self>> {
+    fn bits(&self) -> Result<u32> {
+        Ok(crypto(PKey::public_key_from_pem(&self.public))?.bits())
+    }
+
+    fn hash(&self) -> String {
+        json::sha256(&self.public)
+    }
+
+    /// The retained key that `options` binds, with the private and public paths for ukify.
+    pub(crate) fn for_options(options: &str) -> Result<Option<(Self, &'static str, &'static str)>> {
         let Some(hash) = policy_hash(options)? else {
             return Ok(None);
         };
-        let control = files::directory(Path::new(operation::CONTROL), Some(0))?;
-        let directory = files::directory_relative(&control, Path::new("tpm-policy"), Some(0))?;
-        require(
-            mount_identity::id(directory.as_fd(), true)?
-                == mount_identity::id(control.as_fd(), true)?,
-            "TPM policy directory crosses the encrypted control volume",
-        )?;
+        let directory = policy_directory()?;
         let original = Self::load(&directory)?;
-        require(
-            json::sha256(&original.public) == hash,
-            "UKI bound to another TPM policy key",
-        )?;
-        Ok(Some(original))
+        if original.hash() == hash {
+            return Ok(Some((original, KEY_PATH, PUBLIC_PATH)));
+        }
+        let rotated = rotated(&directory)?
+            .filter(|key| key.hash() == hash)
+            .ok_or_else(|| Error("UKI bound to another TPM policy key".into()))?;
+        Ok(Some((rotated, ROTATED_KEY_PATH, ROTATED_PUBLIC_PATH)))
     }
+}
+
+fn policy_directory() -> Result<File> {
+    let control = files::directory(Path::new(operation::CONTROL), Some(0))?;
+    let directory = files::directory_relative(&control, Path::new("tpm-policy"), Some(0))?;
+    require(
+        mount_identity::id(directory.as_fd(), true)? == mount_identity::id(control.as_fd(), true)?,
+        "TPM policy directory crosses the encrypted control volume",
+    )?;
+    Ok(directory)
+}
+
+fn rotated(directory: &File) -> Result<Option<PolicyKey>> {
+    let Some(rotated) = files::optional_directory_relative(directory, Path::new(ROTATED), Some(0))?
+    else {
+        return Ok(None);
+    };
+    require(
+        mount_identity::id(rotated.as_fd(), true)? == mount_identity::id(directory.as_fd(), true)?,
+        "rotated TPM policy key crosses a mount",
+    )?;
+    let key = PolicyKey::load(&rotated)?;
+    require(key.bits()? == SIZE, "rotated TPM policy key size")?;
+    Ok(Some(key))
+}
+
+/// Options for a new boot generation whose PCR policy key every TPM can load.
+///
+/// A key other than RSA 2048, such as RSA 3072, can be refused by the TPM.
+/// The new generation binds a retained RSA 2048 key instead. The original key and every
+/// existing entry stay unchanged, so the running generation still boots if the new one fails.
+/// A root already enrolled with the original key keeps it: rotating would leave that TPM
+/// slot unable to unlock.
+pub(crate) fn rotated_options(
+    options: &str,
+    tpm_enrolled: impl FnOnce() -> Result<bool>,
+) -> Result<String> {
+    let Some((current, _, _)) = PolicyKey::for_options(options)? else {
+        return Ok(options.into());
+    };
+    if !rotation_needed(&current, tpm_enrolled)? {
+        return Ok(options.into());
+    }
+    let directory = policy_directory()?;
+    let key = match rotated(&directory)? {
+        Some(key) => key,
+        None => {
+            // A complete pair appears under its final name, or not at all.
+            let staging = format!(".{ROTATED}-{}", files::random_hex(8)?);
+            let created =
+                files::create_directory_relative(&directory, Path::new(&staging), 0o700, 0)?;
+            let key = PolicyKey::generate()?;
+            key.write(&created)?;
+            let parent = Path::new(operation::CONTROL).join("tpm-policy");
+            std::fs::rename(parent.join(&staging), parent.join(ROTATED))?;
+            directory.sync_all()?;
+            rotated(&directory)?
+                .filter(|loaded| loaded.public == key.public)
+                .ok_or_else(|| Error("rotated TPM policy key readback differs".into()))?
+        }
+    };
+    Ok(replace_binding(options, &key.boot_option()))
+}
+
+fn rotation_needed(
+    current: &PolicyKey,
+    tpm_enrolled: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
+    Ok(current.bits()? != SIZE && !tpm_enrolled()?)
+}
+
+fn replace_binding(options: &str, binding: &str) -> String {
+    options
+        .split_whitespace()
+        .map(|word| {
+            if word.starts_with(MARKER) {
+                binding
+            } else {
+                word
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn policy_hash(options: &str) -> Result<Option<&str>> {
@@ -172,5 +264,47 @@ mod tests {
         let key = PolicyKey::generate().unwrap();
         let public = PKey::public_key_from_pem(&key.public).unwrap();
         assert_eq!(public.rsa().unwrap().size() * 8, 2048);
+        assert_eq!(key.bits().unwrap(), SIZE);
+    }
+
+    fn rsa(bits: u32) -> PolicyKey {
+        let key = PKey::from_rsa(Rsa::generate(bits).unwrap()).unwrap();
+        PolicyKey {
+            private: Zeroizing::new(key.private_key_to_pem_pkcs8().unwrap()),
+            public: key.public_key_to_pem().unwrap(),
+        }
+    }
+
+    #[test]
+    fn rotates_only_an_unenrolled_key_that_is_not_rsa_2048() {
+        let current = rsa(2048);
+        assert!(!rotation_needed(&current, || panic!("no TPM check for an RSA 2048 key")).unwrap());
+        let legacy = rsa(3072);
+        assert!(rotation_needed(&legacy, || Ok(false)).unwrap());
+        assert!(!rotation_needed(&legacy, || Ok(true)).unwrap());
+    }
+
+    #[test]
+    fn replaces_only_the_policy_binding() {
+        let old = format!("{MARKER}{}", "a".repeat(64));
+        let new = format!("{MARKER}{}", "b".repeat(64));
+        let options = format!("root=/dev/mapper/enzimos-crypt rw {old} panic=10");
+        assert_eq!(
+            replace_binding(&options, &new),
+            format!("root=/dev/mapper/enzimos-crypt rw {new} panic=10")
+        );
+        assert_eq!(
+            policy_hash(&replace_binding(&options, &new)).unwrap(),
+            Some("b".repeat(64).as_str())
+        );
+    }
+
+    #[test]
+    fn options_without_a_policy_binding_are_unchanged() {
+        let options = "root=/dev/mapper/enzimos-crypt rw lockdown=integrity";
+        assert_eq!(
+            rotated_options(options, || panic!("no TPM check without a binding")).unwrap(),
+            options
+        );
     }
 }
