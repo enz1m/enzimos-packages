@@ -49,10 +49,10 @@ fn restore_path(v: &Value) -> bool {
         })
 }
 pub(crate) fn validate(schema: u64, v: &Value) -> Result<()> {
+    if !has_client_selection(schema) {
+        return require(v.is_null(), "job-plan-invalid");
+    }
     let valid = match schema {
-        // Backup creation and updates take no selection; the server
-        // measures everything it plans.
-        3 | 5 => v.is_null(),
         4 => {
             fields(v, "birth generation")?;
             safe(&v["birth"], 81) && safe(&v["generation"], 81)
@@ -199,4 +199,15 @@ pub(crate) fn validate(schema: u64, v: &Value) -> Result<()> {
         _ => false,
     };
     require(valid, "job-plan-invalid")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_retry_provider_accepts_only_the_measured_plan() {
+        assert!(validate(34, &Value::Null).is_ok());
+        assert!(validate(34, &serde_json::json!({"id":"recovery"})).is_err());
+    }
 }
