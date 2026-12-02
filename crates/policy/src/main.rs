@@ -400,9 +400,12 @@ fn run(args: &[String]) -> Result<Value> {
         }
         return Ok(result);
     }
-    // The one-attempt first-boot image build starts alongside other boot-time
-    // policy units; it waits for them instead of failing on a held lock.
-    let lock = if (scope, action) == ("recovery-image", "first-boot") {
+    // These boot-time steps wait for other boot units: a failed first-boot build
+    // is not retried, and an unconfirmed trial is rolled back.
+    let lock = if matches!(
+        (scope, action),
+        ("recovery-image", "first-boot") | ("generation", "confirm-rolling")
+    ) {
         operation::lock_wait(std::time::Duration::from_secs(900))?
     } else {
         operation::lock()?

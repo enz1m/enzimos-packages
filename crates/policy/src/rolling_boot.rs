@@ -170,13 +170,7 @@ pub(crate) fn promote(
             || field(&actual, "default")? == id,
         "rolling trial predecessor loader default changed",
     )?;
-    let old_bios = boot_entries::menu(bios_initial)?.selected;
-    let new_bios = boot_entries::number(&texts[BIOS], &format!("enzimOS {generation} {flavor}"))?;
-    let current_bios = boot_entries::menu(&texts[BIOS])?.selected;
-    require(
-        current_bios == old_bios || current_bios == new_bios,
-        "rolling trial predecessor BIOS default changed",
-    )?;
+    let new_bios = bios_promotion(bios_initial, &texts[BIOS], generation, flavor)?;
     let base = if texts[LOADER] == with_reboot_on_error(uefi_initial)? {
         uefi_initial
     } else {
@@ -187,6 +181,25 @@ pub(crate) fn promote(
         recovery_boot::replace_default(&texts[BIOS], "default_entry: ", &new_bios.to_string())?;
     replace(volume, LOADER, &texts[LOADER], &next_loader, lock)?;
     replace(volume, BIOS, &texts[BIOS], &next_bios, lock)
+}
+
+// Titles are compared: retiring older entries since publication renumbers the
+// menu but keeps its selected entry.
+fn bios_promotion(initial: &str, current: &str, generation: &str, flavor: &str) -> Result<usize> {
+    let selected = |menu: &boot_entries::Menu| {
+        menu.selected
+            .checked_sub(1)
+            .and_then(|index| menu.entries.get(index))
+            .map(|entry| entry.title.clone())
+    };
+    let before = selected(&boot_entries::menu(initial)?);
+    let trial = boot_entries::number(current, &format!("enzimOS {generation} {flavor}"))?;
+    let current = boot_entries::menu(current)?;
+    require(
+        (before.is_some() && selected(&current) == before) || current.selected == trial,
+        "rolling trial predecessor BIOS default changed",
+    )?;
+    Ok(trial)
 }
 
 pub(crate) fn restore_predecessor(trial: &Value, root: &str, lock: &files::Lock) -> Result<()> {
@@ -251,6 +264,46 @@ mod tests {
             "default linux.conf\ntimeout menu-hidden\nreboot-on-error yes\n"
         );
         assert_eq!(with_reboot_on_error(&changed).unwrap(), changed);
+    }
+
+    #[test]
+    fn promotes_after_older_entries_were_retired() {
+        let entry = |title: &str| format!("/{title}\n  protocol: linux\n");
+        let menu = |selected: usize, titles: &[&str]| {
+            format!(
+                "default_entry: {selected}\n{}",
+                titles.iter().map(|t| entry(t)).collect::<String>()
+            )
+        };
+        let initial = menu(
+            3,
+            &[
+                "enzimOS old linux",
+                "enzimOS old linux-lts",
+                "enzimOS running linux",
+                "enzimOS new linux",
+            ],
+        );
+        // Retiring "old" since publication renumbers the running entry.
+        let current = menu(1, &["enzimOS running linux", "enzimOS new linux"]);
+        assert_eq!(
+            bios_promotion(&initial, &current, "new", "linux").unwrap(),
+            2
+        );
+        let promoted = menu(2, &["enzimOS running linux", "enzimOS new linux"]);
+        assert_eq!(
+            bios_promotion(&initial, &promoted, "new", "linux").unwrap(),
+            2
+        );
+        let elsewhere = menu(
+            2,
+            &[
+                "enzimOS running linux",
+                "enzimOS other linux",
+                "enzimOS new linux",
+            ],
+        );
+        assert!(bios_promotion(&initial, &elsewhere, "new", "linux").is_err());
     }
 
     #[test]
