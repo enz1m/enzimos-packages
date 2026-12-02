@@ -1,0 +1,123 @@
+diff --git a/lib/libalpm/be_package.c b/lib/libalpm/be_package.c
+index 0fecbcb5..e9d6944a 100644
+--- a/lib/libalpm/be_package.c
++++ b/lib/libalpm/be_package.c
+@@ -35,0 +36 @@
++#include "enzimos_live.h"
+@@ -734,0 +736,8 @@ int SYMEXPORT alpm_pkg_load(alpm_handle_t *handle, const char *filename, int ful
++	if(handle->trans && handle->lockfd >= 0 && _alpm_live_enabled(handle)
++			&& !(handle->trans->flags & ALPM_TRANS_FLAG_DOWNLOADONLY)) {
++		level = ALPM_SIG_PACKAGE;
++		filename = _alpm_live_pin(handle, NULL, filename);
++		if(!filename) {
++			RET_ERR(handle, ALPM_ERR_PKG_OPEN, -1);
++		}
++	}
+diff --git a/lib/libalpm/hook.c b/lib/libalpm/hook.c
+index 9386959c..426c81ef 100644
+--- a/lib/libalpm/hook.c
++++ b/lib/libalpm/hook.c
+@@ -660,2 +660,7 @@ int _alpm_hook_run(alpm_handle_t *handle, alpm_hook_when_t when)
+-			if(_alpm_hook_run_hook(handle, hook) != 0 && hook->abort_on_fail) {
+-				ret = -1;
++			if(_alpm_hook_run_hook(handle, hook) != 0) {
++				if(handle->trans->live_entered) {
++					handle->trans->live_error = 1;
++				}
++				if(hook->abort_on_fail || handle->trans->live_entered) {
++					ret = -1;
++				}
+diff --git a/lib/libalpm/meson.build b/lib/libalpm/meson.build
+index c2c605f9..ec7d0446 100644
+--- a/lib/libalpm/meson.build
++++ b/lib/libalpm/meson.build
+@@ -32,0 +33 @@ libalpm_sources = files('''
++  enzimos_live.h enzimos_live.c
+diff --git a/lib/libalpm/sync.c b/lib/libalpm/sync.c
+index c8db3b15..19c7fb84 100644
+--- a/lib/libalpm/sync.c
++++ b/lib/libalpm/sync.c
+@@ -45,0 +46 @@
++#include "enzimos_live.h"
+@@ -208,0 +210 @@ int SYMEXPORT alpm_sync_sysupgrade(alpm_handle_t *handle, int enable_downgrade)
++	trans->live_full_upgrade = !enable_downgrade;
+@@ -1024,0 +1027,10 @@ static int check_validity(alpm_handle_t *handle,
++		if(_alpm_live_enabled(handle) && !(handle->trans->flags & ALPM_TRANS_FLAG_DOWNLOADONLY)) {
++			const char *pinned = _alpm_live_pin(handle, v.pkg, v.path);
++			free(v.path);
++			v.path = pinned ? strdup(pinned) : NULL;
++			if(!v.path) {
++				_alpm_log(handle, ALPM_LOG_ERROR, "could not pin package for managed update\n");
++				RET_ERR(handle, ALPM_ERR_PKG_OPEN, -1);
++			}
++		}
++
+@@ -1183 +1195,6 @@ static int load_packages(alpm_handle_t *handle, alpm_list_t **data,
+-		filepath = _alpm_filecache_find(handle, spkg->filename);
++		if(_alpm_live_enabled(handle)) {
++			const char *pinned = _alpm_live_pinned(handle, spkg);
++			filepath = pinned ? strdup(pinned) : NULL;
++		} else {
++			filepath = _alpm_filecache_find(handle, spkg->filename);
++		}
+diff --git a/lib/libalpm/trans.c b/lib/libalpm/trans.c
+index a545a032..05a7809e 100644
+--- a/lib/libalpm/trans.c
++++ b/lib/libalpm/trans.c
+@@ -43,0 +44 @@
++#include "enzimos_live.h"
+@@ -60,0 +62 @@ int SYMEXPORT alpm_trans_init(alpm_handle_t *handle, int flags)
++	trans->live_gatefd = -1;
+@@ -200,0 +203,7 @@ int SYMEXPORT alpm_trans_commit(alpm_handle_t *handle, alpm_list_t **data)
++	if(trans->flags & ALPM_TRANS_FLAG_DOWNLOADONLY) {
++		return 0;
++	}
++	if(_alpm_live_enabled(handle) && _alpm_live_begin(handle) != 0) {
++		_alpm_log(handle, ALPM_LOG_ERROR, "managed live update admission refused\n");
++		RET_ERR(handle, ALPM_ERR_TRANS_HOOK_FAILED, -1);
++	}
+@@ -202,0 +212 @@ int SYMEXPORT alpm_trans_commit(alpm_handle_t *handle, alpm_list_t **data)
++		_alpm_live_finish(handle, 0);
+@@ -216,0 +227 @@ int SYMEXPORT alpm_trans_commit(alpm_handle_t *handle, alpm_list_t **data)
++			_alpm_live_finish(handle, 0);
+@@ -224,0 +236 @@ int SYMEXPORT alpm_trans_commit(alpm_handle_t *handle, alpm_list_t **data)
++			_alpm_live_finish(handle, 0);
+@@ -238 +250,3 @@ int SYMEXPORT alpm_trans_commit(alpm_handle_t *handle, alpm_list_t **data)
+-			_alpm_hook_run(handle, ALPM_HOOK_POST_TRANSACTION);
++			if(_alpm_hook_run(handle, ALPM_HOOK_POST_TRANSACTION) != 0) {
++				trans->live_error = 1;
++			}
+@@ -241,0 +256,6 @@ int SYMEXPORT alpm_trans_commit(alpm_handle_t *handle, alpm_list_t **data)
++	if(trans->live_entered) {
++		int failed = trans->live_error || trans->state == STATE_INTERRUPTED;
++		if(_alpm_live_finish(handle, !failed) != 0 || failed) {
++			RET_ERR(handle, ALPM_ERR_TRANS_HOOK_FAILED, -1);
++		}
++	}
+@@ -302,0 +323,7 @@ void _alpm_trans_free(alpm_trans_t *trans)
++	_alpm_live_free(trans->live_pins);
++	if(trans->live_gatefd >= 0) {
++		close(trans->live_gatefd);
++	}
++	if(trans->live_input) {
++		fclose(trans->live_input);
++	}
+@@ -423,0 +451,3 @@ cleanup:
++	if(handle->trans->live_entered && retval) {
++		handle->trans->live_error = 1;
++	}
+diff --git a/lib/libalpm/trans.h b/lib/libalpm/trans.h
+index 5f110907..51225d94 100644
+--- a/lib/libalpm/trans.h
++++ b/lib/libalpm/trans.h
+@@ -25,0 +26,2 @@
++#include <stdio.h>
++
+@@ -45,0 +48,7 @@ typedef struct _alpm_trans_t {
++	alpm_list_t *live_pins;
++	FILE *live_input;
++	char live_review[65];
++	int live_full_upgrade;
++	int live_gatefd;
++	int live_entered;
++	int live_error;

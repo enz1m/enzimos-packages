@@ -1,0 +1,12 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Package
+Target = *
+
+[Action]
+Description = Checking managed live update authorization...
+When = PreTransaction
+Exec = /usr/lib/enzimos-native/enzimos-live-gate protect
+AbortOnFail

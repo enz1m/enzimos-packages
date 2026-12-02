@@ -48,15 +48,24 @@ pub fn lock_wait(timeout: std::time::Duration) -> Result<files::Lock> {
 ///
 /// Fails when the lock file is unsafe or an unfinished operation needs review first.
 pub fn try_lock() -> Result<Option<files::Lock>> {
-    root_only()?;
-    let directory = Path::new("/run/enzimos");
-    files::ensure_directory(directory, 0o700, 0)?;
-    let lock = files::Lock::try_acquire(&directory.join("operation.lock"), 0)?;
+    let lock = raw_lock()?;
     if lock.is_some() {
+        crate::live_update::external_writer_idle()?;
         crate::update_apply_pending::entry()?;
         crate::signed_entry::enable::pending_entry()?;
     }
     Ok(lock)
+}
+
+pub(crate) fn lock_for_live_update() -> Result<files::Lock> {
+    raw_lock()?.ok_or_else(|| enzimos_platform::Error(BUSY.into()))
+}
+
+fn raw_lock() -> Result<Option<files::Lock>> {
+    root_only()?;
+    let directory = Path::new("/run/enzimos");
+    files::ensure_directory(directory, 0o700, 0)?;
+    files::Lock::try_acquire(&directory.join("operation.lock"), 0)
 }
 pub(crate) fn lock_graphical_recovery() -> Result<files::Lock> {
     root_only()?;

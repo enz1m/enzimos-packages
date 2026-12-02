@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: MIT
+//! Root-owned review and supervised live apply entry points.
+use super::{LIMIT, State, clock, enabled, field, trust};
+use crate::{generation_stage, operation, rolling_update};
+use enzimos_platform::{Error, Result, files, json, process, require};
+use serde_json::{Value, json as value};
+use std::path::Path;
+use std::time::Duration;
+
+const REVIEW: &str = "review.json";
+const REVIEW_PATH: &str = "/var/lib/enzimos-control/live-update-v1/review.json";
+const GATE: &str = "/usr/lib/enzimos-native/enzimos-live-gate";
+const DB: &str = "/var/lib/pacman";
+const GPG: &str = "/etc/pacman.d/gnupg";
+const CACHE: &str = "/var/cache/pacman/pkg";
+
+fn review_digest(v: &Value) -> Result<String> {
+    Ok(json::sha256(&json::canonical(v)?))
+}
+
+fn recorded_databases(review: &Value) -> Result<Value> {
+    let rows = review["databases"]
+        .as_object()
+        .ok_or_else(|| Error("reviewed sync repositories missing".into()))?;
+    Ok(Value::Object(
+        rows.iter()
+            .map(|(repo, hash)| {
+                (
+                    repo.clone(),
+                    value!({"sha256":hash,"sig_sha256":review["signatures"][repo]}),
+                )
+            })
+            .collect(),
+    ))
+}
+
+/// Resolve a full update in the existing disposable rolling check workspace.
+///
+/// # Errors
+///
+/// Refuses a disabled mode, unsafe storage, a busy writer or an untrusted release.
+pub fn check() -> Result<Value> {
+    require(enabled()?, "managed live update mode disabled")?;
+    let _lock = operation::lock()?;
+    let guard = crate::storage_runtime::Guard::observe()?;
+    require(
+        rolling_update::source()? == rolling_update::Source::Rolling,
+        "managed live qualification requires the rolling check source",
+    )?;
+    let state = State::open(true)?;
+    let check = rolling_update::Check::observe()?;
+    let mut review = check.review;
+    let databases = recorded_databases(&review)?;
+    let epoch = trust::epoch(&state, &databases)?;
+    review["live_schema"] = value!(1);
+    review["live_epoch"] = epoch["manifest_sha256"].clone();
+    review["checked_at"] = value!(clock()?);
+    guard.recheck()?;
+    _lock.recheck()?;
+    state.write(REVIEW, &review)?;
+    let mut result = review.clone();
+    result["review_sha256"] = value!(review_digest(&review)?);
+    if review["status"] == "up-to-date" {
+        result["result"] = value!("nothing-to-do");
+    }
+    Ok(result)
+}
+
+fn approved(expected: &str) -> Result<Value> {
+    crate::identity::sha(expected)?;
+    require(enabled()?, "managed live update mode disabled")?;
+    let review = State::open(false)?
+        .read(REVIEW, LIMIT)?
+        .ok_or_else(|| Error("no live package review".into()))?;
+    require(
+        review["live_schema"] == 1
+            && review_digest(&review)? == expected
+            && matches!(review["status"].as_str(), Some("available" | "up-to-date")),
+        "stale or inapplicable live package review",
+    )?;
+    Ok(review)
+}
+
+pub(super) fn status(state: &State) -> Result<Value> {
+    let Some(mut job) = state.read("job.json", 65536)? else {
+        return Ok(Value::Null);
+    };
+    if matches!(job["phase"].as_str(), Some("queued" | "running"))
+        && (job["boot_id"] != operation::boot_id()?
+            || job["phase"] == "running"
+                && !job["pid"]
+                    .as_u64()
+                    .is_some_and(|pid| Path::new(&format!("/proc/{pid}/stat")).exists()))
+    {
+        job["phase"] = value!("interrupted");
+    }
+    Ok(job)
+}
+
+fn job(state: &State, review: &str, phase: &str, result: Value) -> Result<()> {
+    state.write(
+        "job.json",
+        &value!({"schema":1,"boot_id":operation::boot_id()?,
+        "review_sha256":review,"phase":phase,"pid":std::process::id(),"utc_seconds":clock()?,
+        "result":result}),
+    )
+}
+
+/// Start one transient apply service using a root-approved review digest.
+///
+/// # Errors
+///
+/// Refuses a stale review, an active operation or an unavailable service manager.
+pub fn enqueue(expected: &str) -> Result<Value> {
+    operation::root_only()?;
+    let review = approved(expected)?;
+    if review["status"] == "up-to-date" {
+        require(
+            review["inventory_sha256"] == json::sha256(rolling_update::inventory()?.as_bytes()),
+            "stale live package inventory",
+        )?;
+        return Ok(value!({"schema":1,"result":"nothing-to-do"}));
+    }
+    let state = State::open(false)?;
+    {
+        let _lock = operation::lock()?;
+        let current = status(&state)?;
+        require(
+            !matches!(current["phase"].as_str(), Some("queued" | "running")),
+            "a live update job is already active",
+        )?;
+        job(&state, expected, "queued", Value::Null)?;
+    }
+    let started = operation::query(
+        "/usr/bin/systemd-run",
+        &[
+            "--quiet",
+            "--collect",
+            "--unit=enzimos-live-update",
+            "--property=Type=exec",
+            "--property=UMask=0077",
+            GATE,
+            "apply-worker",
+            expected,
+        ],
+        Duration::from_secs(20),
+        65536,
+        &[0],
+    );
+    if let Err(error) = started {
+        job(
+            &state,
+            expected,
+            "refused",
+            value!(enzimos_platform::diagnostic::bounded(&error.0)),
+        )?;
+        return Err(error);
+    }
+    Ok(value!({"schema":1,"phase":"queued","review_sha256":expected}))
+}
+
+/// Apply a root-approved review from the supervised service.
+///
+/// # Errors
+///
+/// Refuses a stale or incomplete review, an unpatched package manager, or failed admission.
+pub fn apply(expected: &str) -> Result<Value> {
+    operation::root_only()?;
+    crate::identity::sha(expected)?;
+    let state = State::open(false)?;
+    let queued = status(&state)?;
+    require(
+        queued["phase"] == "queued" && queued["review_sha256"] == expected,
+        "no queued live update matches approval",
+    )?;
+    job(&state, expected, "running", Value::Null)?;
+    match apply_reviewed(expected) {
+        Ok(result) => {
+            job(&state, expected, "complete", result["result"].clone())?;
+            super::status()
+        }
+        Err(error) => {
+            job(
+                &state,
+                expected,
+                "failed",
+                value!(enzimos_platform::diagnostic::bounded(&error.0)),
+            )?;
+            Err(error)
+        }
+    }
+}
+
+fn apply_reviewed(expected: &str) -> Result<Value> {
+    let review = approved(expected)?;
+    require(
+        review["status"] == "available",
+        "review has no prepared package writes",
+    )?;
+    {
+        let _lock = operation::lock()?;
+        crate::storage_runtime::Guard::observe()?;
+        require(
+            review["inventory_sha256"] == json::sha256(rolling_update::inventory()?.as_bytes()),
+            "stale live package inventory",
+        )?;
+    }
+    let workspace = tempfile::Builder::new()
+        .prefix("enzimos-live-review-")
+        .tempdir_in("/run")?;
+    let conf = workspace.path().join("pacman.conf");
+    let (body, _) = rolling_update::config()?;
+    require(
+        review["config_sha256"] == json::sha256(&body),
+        "stale live configuration",
+    )?;
+    std::fs::write(&conf, &body)?;
+    let path = conf
+        .to_str()
+        .ok_or_else(|| Error("live configuration path encoding".into()))?;
+    // Refresh never authorizes writes. The transaction verifies exactly these DB bytes under its own lock.
+    let output = process::run(
+        "/usr/bin/bash",
+        &[
+            "-c",
+            rolling_update::PACMAN_CHILD,
+            "pacman",
+            "/usr/bin/pacman",
+            "--config",
+            path,
+            "--noconfirm",
+            "-Sy",
+        ],
+        &[],
+        Duration::from_secs(600),
+        LIMIT,
+    )?;
+    require(
+        output.status.success(),
+        &process::refusal("Pacman sync refresh", &output),
+    )?;
+    let output = process::run(
+        rolling_update::TRANSACTION,
+        &["live-commit", path, DB, GPG, CACHE, REVIEW_PATH, expected],
+        &[],
+        Duration::from_secs(3600),
+        LIMIT,
+    )?;
+    require(
+        output.status.success(),
+        &process::refusal("reviewed live transaction", &output),
+    )?;
+    super::status()
+}
+
+/// Compare immutable review inputs after libalpm owns its live DB lock.
+///
+/// # Errors
+///
+/// Refuses stale inventory, trust, config or repository inputs.
+pub fn verify_review(review: &Value, expected: &str, configuration: &[u8]) -> Result<()> {
+    require(
+        &approved(expected)? == review && super::lock_present()?,
+        "live review or package lock changed",
+    )?;
+    let root = files::directory(Path::new("/"), Some(0))?;
+    let (conf, repos) = rolling_update::config()?;
+    require(
+        conf == configuration
+            && review["config_sha256"] == json::sha256(&conf)
+            && review["inventory_sha256"]
+                == json::sha256(generation_stage::inventory(&root)?.as_bytes())
+            && review["keyring_sha256"] == rolling_update::keyring(Path::new(GPG), None)?,
+        "installed inventory, Pacman configuration, or trust keyring changed after review",
+    )?;
+    let db = trust::databases(&repos)?;
+    require(
+        db == recorded_databases(review)?,
+        "effective sync databases changed after review",
+    )?;
+    let verified = trust::epoch(&State::open(false)?, &db)?;
+    require(
+        review["live_epoch"] == verified["manifest_sha256"]
+            && field(review, "source")? == "rolling",
+        "verified release epoch changed after review",
+    )
+}

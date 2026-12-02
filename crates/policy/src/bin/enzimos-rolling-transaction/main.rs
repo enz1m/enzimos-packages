@@ -51,10 +51,15 @@ fn c_string(s: &str) -> Result<CString> {
     CString::new(s).map_err(|_| Error("NUL in Pacman configuration".into()))
 }
 
-unsafe extern "C" fn answer(_: *mut c_void, question: *mut Question) {
+unsafe extern "C" fn answer(context: *mut c_void, question: *mut Question) {
     // SAFETY: All alpm question variants begin with a question kind and integer answer.
     let question = unsafe { &mut *question };
-    question.answer = i32::from(matches!(question.kind, REPLACE_PKG | CONFLICT_PKG));
+    let reviewed = matches!(question.kind, REPLACE_PKG | CONFLICT_PKG);
+    question.answer = i32::from(reviewed);
+    if !reviewed && !context.is_null() {
+        // SAFETY: Live transactions pass a unique bool valid for the synchronous ALPM calls.
+        unsafe { *context.cast::<bool>() = true };
+    }
 }
 
 unsafe extern "C" fn log(_: *mut c_void, level: c_uint, format: *const c_char, args: *mut c_void) {
@@ -80,7 +85,14 @@ struct Repo<'a> {
 }
 
 impl Session {
-    fn setup(configuration: &str, db: &str, gpg: &str, cache: &str, mode: &str) -> Result<Self> {
+    fn setup(
+        configuration: &str,
+        db: &str,
+        gpg: &str,
+        cache: &str,
+        mode: &str,
+        live: bool,
+    ) -> Result<Self> {
         let mut err = 0;
         // SAFETY: Initialize copies the paths; callbacks are static and use no context.
         unsafe {
@@ -97,7 +109,7 @@ impl Session {
                 s.check(alpm_option_set_logfile(handle, c"/dev/null".as_ptr()))?;
             }
             s.configure(configuration, mode == "commit")?;
-            if mode == "commit" {
+            if mode == "commit" && !live {
                 s.check(alpm_option_add_hookdir(
                     handle,
                     c"/run/rolling-inputs".as_ptr(),
@@ -319,7 +331,13 @@ fn same_transaction(plan: &Value, review: &Value) -> bool {
 
 fn run() -> Result<ExitCode> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    let (args, migration) = match args.as_slice() {
+    let (args, live_review) = match args.as_slice() {
+        [common @ .., digest] if common.len() == 6 && common[0] == "live-commit" => {
+            (common, Some(digest))
+        }
+        args => (args, None),
+    };
+    let (args, migration) = match args {
         [common @ .., flag] if flag == "migration" && common.len() == 6 => (common, true),
         common => (common, false),
     };
@@ -328,19 +346,46 @@ fn run() -> Result<ExitCode> {
             "Expected mode, configuration, DB, keyring, cache and review paths".into(),
         ));
     };
+    let mode = if live_review.is_some() {
+        "commit"
+    } else {
+        mode.as_str()
+    };
     require(
-        matches!(mode.as_str(), "resolve" | "download" | "commit"),
+        matches!(mode, "resolve" | "download" | "commit"),
         "Unknown rolling transaction mode",
     )?;
     // Private service umasks otherwise prevent Pacman's configured download user from traversing its output directory.
     unsafe { libc::umask(0o022) };
     let configuration = fs::read_to_string(conf)?;
-    let session = Session::setup(&configuration, db, gpg, cache, mode)?;
+    let session = Session::setup(&configuration, db, gpg, cache, mode, live_review.is_some())?;
     let handle = session.0.as_ptr();
     let flags = if mode == "download" { DOWNLOAD_ONLY } else { 0 };
     // SAFETY: The transaction is prepared, compared and committed on the same open handle.
     unsafe {
         session.check(alpm_trans_init(handle, flags))?;
+        let mut manual_intervention = false;
+        if let Some(digest) = live_review {
+            session.check(alpm_option_set_questioncb(
+                handle,
+                answer,
+                (&raw mut manual_intervention).cast(),
+            ))?;
+            let symbol = libc::dlsym(libc::RTLD_DEFAULT, c"alpm_enzimos_live_review".as_ptr());
+            require(
+                !symbol.is_null(),
+                "managed libalpm admission adapter unavailable",
+            )?;
+            let bind: unsafe extern "C" fn(*mut Handle, *const c_char) -> i32 =
+                std::mem::transmute(symbol);
+            let digest_c = c_string(digest)?;
+            require(
+                bind(handle, digest_c.as_ptr()) == 0,
+                "managed libalpm review not accepted",
+            )?;
+            let review = json::decode(&fs::read(expected)?, MAX)?;
+            enzimos_policy::live_update::verify_review(&review, digest, configuration.as_bytes())?;
+        }
         session.check(alpm_sync_sysupgrade(handle, 0))?;
         if migration {
             session.adopt_desktop()?;
@@ -350,6 +395,10 @@ fn run() -> Result<ExitCode> {
             eprintln!("Cannot prepare rolling transaction: {}", error.0);
             return Ok(ExitCode::from(3));
         }
+        require(
+            !manual_intervention,
+            "package resolution requires manual intervention",
+        )?;
         let plan = value!({
             "packages": package_rows(alpm_trans_get_add(handle), true)?,
             "removals": package_rows(alpm_trans_get_remove(handle), false)?,
@@ -372,6 +421,13 @@ fn run() -> Result<ExitCode> {
             if !same_transaction(&plan, &review) {
                 eprintln!("Rolling transaction differs from the reviewed additions or removals");
                 return Ok(ExitCode::from(4));
+            }
+            if let Some(digest) = live_review {
+                enzimos_policy::live_update::verify_review(
+                    &review,
+                    digest,
+                    configuration.as_bytes(),
+                )?;
             }
             require(
                 review["source"] == if migration { "migration" } else { "rolling" },
@@ -402,6 +458,10 @@ mod tests {
 
     #[test]
     fn binds_archive_repository_version_and_removal_lists() {
+        require(
+            !manual_intervention,
+            "package resolution requires manual intervention",
+        )?;
         let plan = value!({
             "packages": [{"name":"new","version":"2-1","repo":"extra","sha256":"reviewed"}],
             "removals": [{"name":"old","version":"1-1"}],

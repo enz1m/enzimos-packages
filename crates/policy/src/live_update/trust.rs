@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: MIT
+//! Byte admission for the effective sync databases and resolved archives.
+use super::{Add, LIMIT, State, clock, field};
+use enzimos_platform::{Error, Result, files, json, require, stream_copy};
+use serde_json::{Value, json as value};
+use std::path::Path;
+
+pub(super) const COVERED: [&str; 2] = ["enzimos", "enzimos-os"];
+
+pub(super) fn digest(path: &Path) -> Result<String> {
+    let parent = files::directory(
+        path.parent()
+            .ok_or_else(|| Error("missing live input parent".into()))?,
+        Some(0),
+    )?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| Error("missing live input member".into()))?;
+    let file = files::open_relative(&parent, Path::new(name))?;
+    stream_copy::hash_borrowed(&file, 8 * 1024 * 1024 * 1024, Some(0)).map(|(_, sha)| sha)
+}
+
+pub(super) fn databases(repos: &[String]) -> Result<Value> {
+    let mut census = serde_json::Map::new();
+    for repo in repos {
+        let path = Path::new("/var/lib/pacman/sync").join(format!("{repo}.db"));
+        let signature = path.with_extension("db.sig");
+        let signature = match std::fs::symlink_metadata(&signature) {
+            Ok(_) => value!(digest(&signature)?),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && !COVERED.contains(&repo.as_str()) =>
+            {
+                Value::Null
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let row = value!({"sha256":digest(&path)?,"sig_sha256":signature});
+        require(
+            census.insert(repo.clone(), row).is_none(),
+            "duplicate live repository",
+        )?;
+    }
+    Ok(Value::Object(census))
+}
+
+pub(super) fn epoch(state: &State, databases: &Value) -> Result<Value> {
+    let epoch = state
+        .read("epoch.json", LIMIT)?
+        .ok_or_else(|| Error("no admitted TUF release epoch".into()))?;
+    require(
+        epoch["status"] != "refreshing",
+        "TUF refresh did not admit a release epoch",
+    )?;
+    json::fields(
+        &epoch,
+        "schema verified_at valid_until manifest manifest_sha256",
+    )?;
+    let now = clock()?;
+    require(
+        epoch["schema"] == 1
+            && epoch["verified_at"].as_u64().is_some_and(|t| t <= now)
+            && epoch["valid_until"].as_u64().is_some_and(|t| t > now),
+        "expired TUF epoch or clock moved backwards",
+    )?;
+    let manifest = &epoch["manifest"];
+    json::fields(manifest, "schema sequence expires_at databases packages")?;
+    require(
+        manifest["schema"] == 1
+            && manifest["sequence"].as_u64().is_some_and(|n| n > 0)
+            && manifest["expires_at"].as_u64().is_some_and(|t| t > now)
+            && epoch["manifest_sha256"] == json::sha256(&json::canonical(manifest)?),
+        "invalid TUF release manifest",
+    )?;
+    let watermark = state
+        .read("epoch-watermark.json", 4096)?
+        .ok_or_else(|| Error("missing TUF sequence watermark".into()))?;
+    require(
+        watermark["sequence"] == manifest["sequence"]
+            && watermark["manifest_sha256"] == epoch["manifest_sha256"],
+        "TUF release epoch rollback",
+    )?;
+    json::fields(&manifest["databases"], "enzimos enzimos-os")?;
+    for repo in COVERED {
+        require(
+            databases[repo].is_object() && databases[repo] == manifest["databases"][repo],
+            "effective enzimOS database or signature differs from the admitted epoch",
+        )?;
+    }
+    let packages = manifest["packages"]
+        .as_object()
+        .ok_or_else(|| Error("missing TUF package catalog".into()))?;
+    require(packages.len() <= 16384, "TUF package catalog bound")?;
+    Ok(epoch)
+}
+
+pub(super) fn archive(add: &Add, manifest: &Value) -> Result<Value> {
+    let sha = digest(&add.pin)?;
+    let signature = digest(&add.pin.with_file_name("archive.sig"))?;
+    let row = &manifest["packages"][&add.name];
+    if COVERED.contains(&add.repo.as_str()) || !row.is_null() || add.name.starts_with("enzimos-") {
+        json::fields(row, "repo filename sha256 sig_sha256")?;
+        require(
+            COVERED.contains(&field(row, "repo")?)
+                && (add.repo == "-" || row["repo"] == add.repo)
+                && row["filename"] == add.filename
+                && row["sha256"] == sha
+                && row["sig_sha256"] == signature,
+            "resolved archive or signature differs from the admitted TUF artifact",
+        )?;
+    }
+    Ok(
+        value!({"name":add.name,"version":add.version,"repo":add.repo,
+        "sha256":sha,"sig_sha256":signature,"filename":add.filename,"affected":add.affected}),
+    )
+}

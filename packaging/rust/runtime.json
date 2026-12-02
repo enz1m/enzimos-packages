@@ -8,6 +8,7 @@
   "automatic_activation": false,
   "installed_qualification": false,
   "binaries": {
+    "enzimos-live-gate": "usr/lib/enzimos-native/enzimos-live-gate",
     "enzimos-rolling-transaction": "usr/lib/enzimos-native/enzimos-rolling-transaction",
     "enzimos-policy": "usr/lib/enzimos-native/enzimos-policy",
     "enzimos-media-auth": "usr/lib/enzimos-native/enzimos-media-auth",
