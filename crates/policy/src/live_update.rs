@@ -592,7 +592,7 @@ fn transition(t: &Transaction, state: &State, action: &str, lock: files::Lock) -
     drop(lock);
     publisher_namespace()?;
     package_owner(t)?;
-    let lock = operation::lock_for_live_update()?;
+    let lock = operation::lock_for_live_publication()?;
     let state = State::open(false)?;
     require(
         state.read(CURRENT, LIMIT)?.as_ref() == Some(&r),
@@ -671,7 +671,11 @@ pub fn reconcile() -> Result<Value> {
     let mut r = state
         .read(CURRENT, LIMIT)?
         .ok_or_else(|| Error("no live transaction to reconcile".into()))?;
-    if r["phase"] == "live-boot-ready" {
+    let unchanged_boot = r["phase"] == "packages-observed"
+        && r["affected"]
+            .as_u64()
+            .is_some_and(|affected| affected & 4 == 0);
+    if r["phase"] == "live-boot-ready" || unchanged_boot {
         require(
             guard.backup_root_binding()?["root"] == r["root"]
                 && inventory_digest(guard.root_descriptor()?)? == r["actual_sha256"]
@@ -680,6 +684,10 @@ pub fn reconcile() -> Result<Value> {
         )?;
         guard.recheck()?;
         pacman_lock.recheck()?;
+        if unchanged_boot {
+            r["phase"] = value!("live-boot-ready");
+            state.write(CURRENT, &r)?;
+        }
         finish_ready(&state, r, &operation_lock, true)?;
         pacman_lock.close()?;
         return status();

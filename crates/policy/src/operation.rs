@@ -61,6 +61,19 @@ pub(crate) fn lock_for_live_update() -> Result<files::Lock> {
     raw_lock()?.ok_or_else(|| enzimos_platform::Error(BUSY.into()))
 }
 
+/// Reacquire after the writer's namespace handoff while it still owns Pacman's lock.
+/// Independent contenders may briefly acquire and release the policy lock on refusal.
+pub(crate) fn lock_for_live_publication() -> Result<files::Lock> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Some(lock) = raw_lock()? {
+            return Ok(lock);
+        }
+        require(std::time::Instant::now() < deadline, BUSY)?;
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
 fn raw_lock() -> Result<Option<files::Lock>> {
     root_only()?;
     let directory = Path::new("/run/enzimos");
