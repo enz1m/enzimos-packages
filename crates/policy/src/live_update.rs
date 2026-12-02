@@ -643,11 +643,11 @@ pub fn gate(action: &str, input: impl Read) -> Result<()> {
         }
         package_owner(&t)?;
     }
-    let lock = if matches!(action, "complete" | "uncertain") {
-        operation::lock_for_live_publication()?
-    } else {
-        operation::lock_for_live_update()?
-    };
+    let lock = gate_lock(
+        action,
+        operation::lock_for_live_update,
+        operation::lock_for_live_publication,
+    )?;
     let state = State::open(action == "begin")?;
     lock.recheck()?;
     if action == "begin" {
@@ -655,6 +655,16 @@ pub fn gate(action: &str, input: impl Read) -> Result<()> {
     } else {
         transition(&t, &state, action, lock)
     }
+}
+
+/// Only admission refuses a busy policy lock. Later steps follow the safe boot
+/// selection, so a brief independent contender must not strand the transaction.
+fn gate_lock<T>(
+    action: &str,
+    admit: impl FnOnce() -> Result<T>,
+    wait: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if action == "begin" { admit() } else { wait() }
 }
 
 /// Close a provably pre-commit interruption after package lock ownership was resolved.
@@ -868,4 +878,18 @@ pub fn status() -> Result<Value> {
         "result":r["result"],"pacman_lock":active_lock,"interrupted":interrupted,"bootable":r["bootable"],
         "pending_activation":r["pending_activation"],"job":job}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_admission_refuses_a_busy_policy_lock() {
+        let busy = || Err::<&str, _>(Error(operation::BUSY.into()));
+        assert!(gate_lock("begin", busy, || Ok("waited")).is_err());
+        for action in ["enter", "complete", "uncertain"] {
+            assert_eq!(gate_lock(action, busy, || Ok("waited")).unwrap(), "waited");
+        }
+    }
 }
