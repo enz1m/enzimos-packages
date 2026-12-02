@@ -66,3 +66,27 @@ fn packaged_resources_keep_the_measured_native_directory_executable_only() {
         }
     }
 }
+
+#[test]
+fn every_packaged_root_file_is_registered() {
+    // The runtime package carries only registered resources, so an unlisted
+    // file under the packaged root never reaches an installed system.
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let spec: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(base.join("packaging/rust/runtime.json")).unwrap(),
+    )
+    .unwrap();
+    let resources = spec["resources"].as_object().unwrap();
+    let mut pending = vec![base.join("packaging/rust/root")];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            let source = path.strip_prefix(&base).unwrap().to_str().unwrap();
+            assert!(resources.contains_key(source), "{source}");
+        }
+    }
+}

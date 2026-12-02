@@ -125,6 +125,10 @@
       "target": "usr/lib/enzimos-native/restic-rotation-prepare.conf",
       "mode": 420
     },
+    "packaging/rust/root/usr/share/libalpm/hooks/00-enzimos-live-admission.hook": {
+      "target": "usr/share/libalpm/hooks/00-enzimos-live-admission.hook",
+      "mode": 420
+    },
     "packaging/rust/root/usr/share/libalpm/hooks/05-enzimos-owner-boot.hook": {
       "target": "usr/share/libalpm/hooks/05-enzimos-owner-boot.hook",
       "mode": 420
