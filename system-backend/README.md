@@ -82,3 +82,7 @@ Build the activation package with `build_system_backend.py` from the image
 builder. Pass the native-policy build report with `--native-policy` and the
 Rust runtime summary with `--rust-runtime`. The builder checks the artifacts
 and writes their exact versions into the recipe. See [LICENSE](../LICENSE).
+
+The [live-update contract](live-update-contract.md) specifies the proposed
+durable ledger, update status and restore point ownership. See also the
+[legacy update inventory](legacy-update-inventory.md).
