@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -25,6 +26,9 @@
 #define REAL_DB "/var/lib/pacman/"
 #define REAL_KEYRING "/etc/pacman.d/gnupg/"
 #define GATE "/usr/lib/enzimos-native/enzimos-live-gate"
+#ifndef FICLONE
+#define FICLONE _IOW(0x94, 9, int)
+#endif
 
 struct pin {
 	alpm_pkg_t *sync_pkg;
@@ -88,7 +92,18 @@ static int copy_private(const char *source, const char *dest, off_t limit, int o
 		goto done;
 	}
 
-	for(remaining = st.st_size; remaining > 0;) {
+	/* The restore point snapshot captures this copy, so share the cached
+	 * original's extents instead of retaining a second full archive. */
+	remaining = st.st_size;
+	if(ioctl(output, FICLONE, input) == 0) {
+		remaining = 0;
+		if(fstat(output, &after) || after.st_size != st.st_size) {
+			goto done;
+		}
+	} else if(ftruncate(output, 0)) {
+		goto done;
+	}
+	for(; remaining > 0;) {
 		size_t length = remaining < (off_t)sizeof(buffer) ? (size_t)remaining : sizeof(buffer);
 		ssize_t n = TEMP_FAILURE_RETRY(read(input, buffer, length));
 		if(n <= 0) {
