@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Existing setup control/input JSON. No client plan, pathname or command.
+//! Backup setup accepts only fixed control fields and sealed inputs.
 use enzimos_platform::{Result, require};
 use serde_json::Value;
 pub(crate) struct Request {

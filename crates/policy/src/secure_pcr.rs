@@ -159,13 +159,8 @@ fn rotated(directory: &File) -> Result<Option<PolicyKey>> {
     Ok(Some(key))
 }
 
-/// Options for a new boot generation whose PCR policy key every TPM can load.
-///
-/// A key other than RSA 2048, such as RSA 3072, can be refused by the TPM.
-/// The new generation binds a retained RSA 2048 key instead. The original key and every
-/// existing entry stay unchanged, so the running generation still boots if the new one fails.
-/// A root already enrolled with the original key keeps it: rotating would leave that TPM
-/// slot unable to unlock.
+/// Bind new boot generations to RSA 2048 when no enrolled TPM token depends on the existing key.
+/// Existing entries keep their original binding for fallback boot.
 pub(crate) fn rotated_options(
     options: &str,
     tpm_enrolled: impl FnOnce() -> Result<bool>,

@@ -81,7 +81,7 @@ pub(crate) fn replicated(source: &Value, id: &str, destination: &Value) -> Resul
     Ok(enzimos_platform::json::string(&matches[0]["id"])?.into())
 }
 /// All original rotation points map bijectively to an exact new inventory.
-/// Index lineage once so the closed10,000-point bound remains linear-logarithmic.
+/// Index lineage once to keep comparisons bounded for 10,000 points.
 pub(crate) fn rotation_copies(
     old: &Value,
     new: &Value,

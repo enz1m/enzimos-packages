@@ -46,7 +46,7 @@ fn inventory(root: Option<&Path>) -> Result<String> {
         catalog::MAX_CATALOG,
         &[0],
     )?;
-    // Existing bounded_query strips surrounding whitespace before hashing.
+    // Canonical query digests exclude surrounding whitespace.
     let body = utf8(&bytes)?.trim();
     require(
         !body.is_empty() && body.lines().count() <= 16384,

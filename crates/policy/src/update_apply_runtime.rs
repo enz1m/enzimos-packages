@@ -198,8 +198,7 @@ fn apply_original(
     let mut store =
         Store::create_authorized(plan.document(), plan.image(), lock, request_id, authorize)?;
     progress("capturing")?;
-    // Until the fallback snapshot exists nothing on the system has changed: a
-    // failure here ends the record instead of blocking every later operation.
+    // A failure before fallback creation leaves the running system untouched.
     let fail_unchanged = |store: &mut Store, error: Error| -> Error {
         let reason = error.0.chars().take(160).collect::<String>();
         let _ = store.checkpoint(

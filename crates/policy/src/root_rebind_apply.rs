@@ -46,7 +46,7 @@ pub trait Adapter {
     ///
     /// Fails when the record cannot be written.
     fn finish(&mut self, journal: &Value) -> Result<()>;
-    /// Check point called before each write.
+    /// Recheck the retained context before the write.
     ///
     /// # Errors
     ///

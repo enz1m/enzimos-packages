@@ -220,8 +220,7 @@ impl History {
         self.store.set_rules(owner.uid, &rules).map_err(failed)
     }
 
-    /// Exclude one of the caller's folders or files from backups and history
-    /// (from now on), or include it again.
+    /// Exclude a caller's path from future backups and history, or include it again.
     async fn set_excluded(
         &self,
         #[zbus(header)] header: Header<'_>,

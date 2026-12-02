@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Candidate worker entrypoint; production recipe activation requires guest qualification.
+//! Runs one authenticated backup request under the system manager.
 #[cfg(feature = "update-worker")]
 #[allow(
     unsafe_code,

@@ -194,8 +194,7 @@ pub fn new(parent: BorrowedFd<'_>, name: &str) -> Result<()> {
     create(parent, None, name, false)
 }
 
-// Reviewed against Linux include/uapi/linux/btrfs.h and fs/btrfs/ioctl.c.
-// Destroy-v2 SPEC_BY_ID selects the exact retained subvolume, never an equal name.
+// Linux Btrfs UAPI SPEC_BY_ID selects a subvolume independently of its path.
 fn destruction_arguments(id: u64) -> Result<[u64; 512]> {
     require(
         id > 256 && id < (1u64 << 63),

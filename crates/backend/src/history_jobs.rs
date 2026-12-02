@@ -79,10 +79,7 @@ pub(crate) fn run<P: Provider>(
     // No error path creates another snapshot or reacquires mutation admission.
     let snapshot = match provider.history(commit) {
         Ok(snapshot) if snapshot > 0 && snapshot < (1u64 << 63) => snapshot,
-        // Match the legacy durable Job contract: the first failed provider call,
-        // including an invalid result, publishes uncertainty before replying with
-        // the same no-replay refusal as every later submit. Provider diagnostics
-        // are private; an effect may already have happened.
+        // A provider failure publishes uncertainty before replying with the no-replay refusal.
         _ => {
             lock(ledger)?.phase(id, uid, "uncertain", None)?;
             attempt.settled = true;

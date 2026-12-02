@@ -277,11 +277,7 @@ impl<'a> Area<'a> {
             "parent_mount":original.parent_row.id,"parent_unique":original.mount,
             "parent_inode":files::identity(&original.parent.metadata()?),"stub_inode":original.inode,
             "mount_scope":"owned-shared-bind","mount_options":OPTIONS,"mount_closed":false,"mount_binding":null}))?;
-        // Before attachment the stub must be uncovered. After attachment it is
-        // covered by exactly the clone being admitted, so the post-attach
-        // checkpoint verifies the parent, namespace and empty stub instead.
-        // (Reusing the "uncovered" checkpoint after attachment always failed,
-        // leaving a shared, unadmitted bind on /backup-repository.)
+        // After attachment, verify the retained parent and stub beneath the single admitted clone.
         let checkpoint = || {
             store.recheck()?;
             original.restored()
@@ -334,8 +330,7 @@ impl<'a> Area<'a> {
         let core = match admitted {
             Ok(core) => Arc::new(core),
             Err(error) => {
-                // The clone's descriptor is already closed; detach, then settle
-                // the durable intent so it does not block every later setup.
+                // Settle the durable intent only after the closed clone is detached.
                 if rollback.release().is_ok()
                     && original.restored().is_ok()
                     && let Err(settle) = store.rolled_back(id)

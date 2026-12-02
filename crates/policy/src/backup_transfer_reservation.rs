@@ -58,7 +58,6 @@ impl<'r, 'a, 'b, 'c, 's, 'cfg, 'g> Reserved<'r, 'a, 'b, 'c, 's, 'cfg, 'g> {
         scope: Scope,
         authorize: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Self> {
-        // evidence() performs the complete fresh context check itself.
         let original = context.evidence(authorize)?;
         let worker = scope.binding()?.clone();
         require(

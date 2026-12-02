@@ -439,7 +439,7 @@ impl Authority {
         };
         let until = deadline.min(Instant::now() + Duration::from_secs(120));
         let args = (subject, action, details, flags, id);
-        // Nothing has changed yet, so an unanswered prompt has its own public code.
+        // Prompt expiry precedes mutation, so the caller can distinguish it from a later grant failure.
         let (authorized, challenge, _details): (bool, bool, HashMap<String, String>) =
             tokio::time::timeout_at(until.into(), proxy.call("CheckAuthorization", &args))
                 .await

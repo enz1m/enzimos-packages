@@ -19,8 +19,7 @@ pub(crate) const PROGRESS: [&str; 7] = [
 fn invalid() -> Error {
     Error("job-record-invalid".into())
 }
-// System1 job_store's historical canonical bytes include a terminal newline.
-// This differs from native policy receipts and must preserve their own digests.
+// The System1 canonical encoding includes a trailing newline in the digest.
 pub(crate) fn canonical(body: &Value) -> Result<Vec<u8>> {
     let mut bytes = json::canonical(body)?;
     bytes.push(b'\n');

@@ -19,15 +19,8 @@ use enzimos_policy::{
 };
 use serde_json::{Value, json as value};
 
-/// All inputs are retained original actors; callers cannot supply a source path,
-/// credentials, backup arguments, worker identity or a reconstructed receipt.
-/// The review is freshly measured under the owned lock before the first durable
-/// attempt/capture; it cannot invoke an adapter that reacquires that same lock.
-/// Settings "Back up now": the destination is borrowed when mounted, otherwise
-/// this job owns one reviewed temporary mount (see `attached`). Without a
-/// backup drive the backup goes straight into the ready NAS share (see
-/// `shared`). The outcome is recorded as the backup run status, like a
-/// scheduled run.
+// The coordinator measures under the retained operation lock before capture.
+// Borrow a mounted drive, own a temporary mount or use the configured share.
 pub(crate) fn run(
     guard: &Guard,
     id: &str,
@@ -80,9 +73,7 @@ pub(crate) fn run(
     );
     Ok(value!({"snapshot_id":summary["snapshot_id"]}))
 }
-/// After a failed capture, under the still held lock: its snapshots and
-/// staging go now unless a transfer worker may still use them (the next
-/// backup then abandons the attempt and cleans up). Best effort.
+// A live transfer worker can still own the failed attempt's source snapshots.
 pub(crate) fn failed_cleanup(guard: &Guard, lock: &files::Lock) {
     match enzimos_policy::backup_history::retire_failed_locked(guard, lock) {
         Ok(outcome) => eprintln!("enzimos-backup: failed backup cleanup {outcome}"),
@@ -92,7 +83,6 @@ pub(crate) fn failed_cleanup(guard: &Guard, lock: &files::Lock) {
         ),
     }
 }
-/// Report each capture phase as the running backup's phase too.
 pub(crate) fn tracked<'a>(
     running: &'a mut Run,
     target: &'a str,
@@ -318,8 +308,6 @@ fn execute_locked(
     let closed = observation.close(&request, &descriptors)?;
     closed.recheck()?;
     progress("finishing")?;
-    // Timings of each finishing step go to the journal (stderr), so a slow
-    // step is visible without a debugger.
     let mut step = std::time::Instant::now();
     let mut timed = |name: &str| {
         eprintln!(

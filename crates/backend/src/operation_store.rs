@@ -105,8 +105,7 @@ impl<G: Fn() -> Result<()>> Store<G> {
                 continue;
             }
             if name.starts_with(".enzimos-write-") {
-                // A write interrupted by a crash left its private temporary inode;
-                // it was never published, so removing it loses nothing.
+                // A private temporary inode is unpublished and can be removed after interruption.
                 store.remove_interrupted_write(name)?;
                 continue;
             }

@@ -1,18 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Online deletion of an unstaged (no coordinator) Root receipt.
 //!
-//! A fallback Root is never mounted in normal use, so its deletion needs no
-//! offline boot: every run re-observes the complete online protection family
-//! (original reference registries and recovery journals with the idle
-//! transition snapshot, generation catalog, pins, backend rows, loader texts,
-//! mounts in every namespace and the complete kernel Root Tree) and then makes
-//! exactly one durable change: one receipt publication along the offline
-//! journal's progression (prepared, executing, in-flight n, next n + 1, ...,
-//! deleted), or the exact-ID deletion of the one target the durable in-flight
-//! step names. A crash anywhere leaves a receipt that the next run completes:
-//! an in-flight target whose recorded ID, UUID and path are all gone counts as
-//! deleted; one still present with its identical identity is deleted again;
-//! anything else stops for review (and `root-retire abandon` ends the receipt).
+//! Recheck live references and inventory before each durable step. Resume only
+//! when the in-flight target is exactly present or absent by path, ID and UUID.
 use crate::{
     birth_runtime::Records,
     root_retirement_objects::Targets,

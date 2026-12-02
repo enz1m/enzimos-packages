@@ -162,9 +162,7 @@ pub struct Destination<'a> {
     config_body: Vec<u8>,
 }
 impl<'a> Destination<'a> {
-    /// Label and free-space lookup use the actual original description.
-    /// Free space comes from the actual original description. No directory
-    /// traversal, mount, credential read or repository-size scan is performed.
+    // Read free space through the retained destination descriptor.
     #[allow(unsafe_code, reason = "Linux syscall ABI (fstatvfs).")]
     pub(crate) fn status(&self) -> Result<Value> {
         self.recheck()?;

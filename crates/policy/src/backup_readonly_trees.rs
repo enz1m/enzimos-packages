@@ -411,8 +411,6 @@ impl Reserved<'_, '_, '_, '_, '_, '_> {
         let mut prepared = self.prepared;
         let before = prepared.value.clone();
         let closed_binding = closed.binding()?.clone();
-        // These are the exact private kernel descriptors made by our factory.
-        // This makes no claim about unrelated Root-owned duplicate references.
         drop(std::mem::take(&mut prepared.trees));
         closed.recheck()?;
         prepared.inputs.require_original_lock(prepared.lock)?;

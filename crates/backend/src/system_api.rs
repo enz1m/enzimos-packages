@@ -41,15 +41,7 @@ pub(crate) fn query_failure(query: &str, error: Error, worker_active: bool) -> E
         error
     }
 }
-/// Jobs that, once started, keep running without the approving session.
-/// `backup-create` only reads sources and adds a snapshot (and copies it to a
-/// configured NAS share), and its retention steps remove snapshots only by the
-/// policy that was approved separately. `update-apply` builds and publishes a
-/// new generation beside the running one, and `update-recovery` removes what
-/// an interrupted update left behind; stopping either at a screen lock leaves
-/// a half-published generation that blocks every later update. Planning,
-/// approval and the start boundary still bind the live caller; every other job
-/// keeps the per-boundary session check.
+// These jobs can continue across screen lock after their session-checked entry boundaries.
 pub(crate) fn continues_without_session(operation: &str) -> bool {
     matches!(
         operation,
@@ -251,13 +243,8 @@ impl<P: Provider> Api<P> {
             // This task owns its permit independently of the transport reply.
             // Its durable ticket settles failure and cannot retry the provider.
             tokio::task::spawn_blocking(move || {
-                // Admitted jobs (backups, copies, updates) outlive the 150 s
-                // request window. Each boundary re-binds the same live caller and
-                // a fresh non-interactive authorization, without that deadline, so
-                // a lock or session change still stops the job at its next step.
-                // A started backup-create is the exception (see StartBound).
-                // block_in_place: commit may run inside a coordinator's private
-                // runtime, where a bare Handle::block_on panics.
+                // Use a fresh authorization independent of the original request deadline.
+                // block_in_place also allows calls from the coordinator's private runtime.
                 let wait = |f| tokio::task::block_in_place(|| runtime.block_on(f));
                 let session = || {
                     wait(authority.still_bound(&grant))?;
@@ -278,7 +265,6 @@ impl<P: Provider> Api<P> {
                 let mut commit = || {
                     let detached = boundary.check()?;
                     if detached {
-                        // Audit: who approved the job that now runs unattended.
                         eprintln!(
                             "enzimos-system-backend: {operation} {request_id} started; approved by uid {} pid {} session {}; continues across screen lock and logout",
                             peer.uid, peer.pid, peer.id
@@ -419,7 +405,6 @@ impl<P: Provider> Handler for Api<P> {
             "BackupRemoteShare" | "BackupRemoteShareSetup" => self.remote_share(call).await,
             "DiskUnlock" => self.disk_unlock(call).await,
             "LoginAppearance" => self.appearance(call).await,
-            // Remaining providers cannot fall back to Python or arbitrary argv.
             _ => Err(Error("operation-unavailable".into())),
         }
     }

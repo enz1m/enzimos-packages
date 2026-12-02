@@ -82,8 +82,7 @@ pub fn decode(bytes: &[u8], limit: usize) -> Result<Value> {
     Ok(value)
 }
 
-/// Wire dispatchers need refusal classes without receiving parser diagnostics
-/// or the input/property text. General callers retain the existing decode API.
+/// Refusal class without diagnostic input text, for wire dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeFailure {
     /// Input exceeds the byte limit.
@@ -116,8 +115,7 @@ pub fn decode_classified(bytes: &[u8], limit: usize) -> std::result::Result<Valu
     Ok(value)
 }
 
-// Python's previous canonical encoder escapes non-ASCII. Keep existing plan and
-// receipt digests stable across the language transition, including surrogate pairs.
+// Escape non-ASCII, including surrogate pairs, to preserve stored plan and receipt digests.
 /// Compact JSON with sorted object keys and non-ASCII escaped as UTF-16 `\uXXXX`.
 ///
 /// # Errors

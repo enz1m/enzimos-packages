@@ -345,11 +345,7 @@ pub fn execute(command: Command) -> Result<Value> {
             Ok(result)
         }
         Command::SystemBackupCreate => {
-            // Test and maintenance use: what Settings "Back up now" runs, minus
-            // the bus caller. The native provider plans exactly as System1 does
-            // (server-measured, no selection), then its job entry verifies the
-            // stored plan again and runs the same coordinator, retention and
-            // destination lifetime. Nothing is recorded in the job ledger.
+            // Run the native backup sequence for maintenance without creating a System1 job row.
             use crate::system_provider::Provider;
             let native = crate::system_provider::Native::open()?;
             let id = files::random_hex(16)?;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Per-version selection registry preserves the existing System1 API.
+//! Stable per-version selection contracts for System1.
 use super::system_wire::{hex, id, text, uuid};
 use enzimos_platform::{Error, Result, json, require};
 use serde_json::Value;

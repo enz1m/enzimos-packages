@@ -1,11 +1,7 @@
 [Unit]
 Description=Stop VPN helpers NetworkManager leaves behind at shutdown
-# NetworkManager.service uses KillMode=process, so VPN plugin daemons outlive
-# it. strongSwan's charon-nm does not exit on SIGTERM while an IKE attempt is
-# pending (e.g. an unreachable server), which held shutdown for systemd's full
-# 90 s timeout. NetworkManager pulls this in (drop-in); being ordered after it,
-# this stops first at shutdown. Restarting NetworkManager leaves it alone, so
-# VPNs survive package upgrades as before.
+# VPN daemons can outlive NetworkManager, and pending IKE can ignore SIGTERM.
+# Stop leftover daemons at shutdown without stopping them on manager restart.
 After=NetworkManager.service
 
 [Service]

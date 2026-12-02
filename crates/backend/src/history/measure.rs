@@ -22,7 +22,6 @@ fn key(m: &std::fs::Metadata) -> Key {
     (m.ino(), m.ctime(), m.ctime_nsec(), m.size())
 }
 
-/// Shared walk state.
 struct Walk {
     deadline: Instant,
     complete: bool,
@@ -153,7 +152,6 @@ fn home_breakdown(walk: &mut Walk, home: &File, rules: &backup_rules::Rules) -> 
                 .entry(format!("{}/{}", parts[0], parts[1]))
                 .or_default() += bytes;
         }
-        // The skipped folder this entry is (or is inside), by ancestor prefix.
         let ancestor = std::iter::once(rel.len())
             .chain(rel.match_indices('/').map(|(i, _)| i))
             .filter_map(|end| rel.get(..end))

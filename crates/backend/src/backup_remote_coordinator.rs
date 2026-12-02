@@ -206,8 +206,7 @@ fn copy_locked(
         );
         permission()?;
     }
-    // The helper receipt exposes additional safety facts; System1 keeps its
-    // historical closed result fields for existing consumers and durable jobs.
+    // System1 retains the closed response shape used by clients and durable jobs.
     Ok(if direction == Direction::Replicate {
         value!({"status":result["status"],"source_snapshot":result["source_snapshot"],
             "remote_snapshot":result["remote_snapshot"],"repository_id":result["repository_id"]})

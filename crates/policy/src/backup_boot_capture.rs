@@ -243,11 +243,7 @@ impl Tree {
             .map(|(i, n)| (n.relative.clone(), i))
             .collect::<std::collections::BTreeMap<_, _>>();
         let mut removed = Vec::new();
-        // The full barrier (approval, and for an owned destination its device
-        // checks) costs far more than retiring one member, which hashes the
-        // file and syncs its directory twice. Run per member and per hashed
-        // chunk it made retiring a normal ESP take 7-12 minutes. It runs at the
-        // start and end of the tree and at least once a second in between.
+        // Run the full barrier once per second and at tree boundaries to bound retirement cost.
         checkpoint()?;
         let mut checked = Instant::now();
         let mut barriers = 1u64;
@@ -452,11 +448,7 @@ fn copy_file(
     let mut hash = Sha256::new();
     let mut offset = 0;
     let mut buffer = vec![0; 256 * 1024];
-    // The full barrier (approval, attempt, package/Flatpak barriers, ESP and,
-    // for an owned destination, its device inventory) costs far more than one
-    // 256 KiB chunk; run per chunk it made copying a normal ESP exceed the
-    // capture bound. Each chunk keeps the cheap source identity check; the full
-    // barrier runs at file start and end and at least every CHECK_INTERVAL.
+    // Check source identity per chunk. Run the full barrier once per interval and at file boundaries.
     let mut checked = Instant::now();
     loop {
         if checked.elapsed() >= CHECK_INTERVAL {

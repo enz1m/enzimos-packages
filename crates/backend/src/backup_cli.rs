@@ -30,8 +30,7 @@ pub fn create(automatic: bool) -> Result<Value> {
         enzimos_policy::backup_run_status::record_outcome(Some(error));
     })
 }
-/// The run status a finished run still owes: a published backup is already
-/// recorded as `ok`, so a later cleanup, copy or recheck error leaves it.
+// Cleanup and copy failures leave a published backup's result as ok.
 fn settle(
     result: Result<Value>,
     created: bool,

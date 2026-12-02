@@ -304,8 +304,7 @@ pub fn prepare_locked(
         "rotation stage appeared before preparation",
     )?;
     registry.publish(&json::canonical(&record)?, &mut source)?;
-    // Prepared is durable BEFORE creating the one replacement repository or
-    // invoking any mutation. Failure leaves this exact uncertain attempt intact.
+    // Persist the prepared record before creating the replacement repository.
     let stage = files::create_directory_relative(
         mount.descriptor()?,
         Path::new("restic-rotation"),

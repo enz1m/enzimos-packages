@@ -3,22 +3,9 @@
 //! lock (`root-retire auto`, run by `enzimos-generation-retention.service`
 //! after boot generation retention).
 //!
-//! Each update keeps the previous Root as a fallback birth. Without retirement
-//! the 64-row birth registry fills and disk use grows with every update. A run:
-//! 1. resolves the (at most one) unfinished receipt: a `deleted` one is
-//!    finished, an online `executing` one is resumed, an unstaged `prepared`
-//!    one from a previous boot is abandoned (it never started deleting); a
-//!    staged coordinator receipt or a prepared one of this boot is left alone
-//!    and stops the run, since every receipt refuses other transitions;
-//! 2. offers ready births, oldest Root subvolume first, except the newest
-//!    [`KEEP_NEWEST`] (a rollback margin), the running Root, Roots a boot
-//!    generation still names and Roots that already have a receipt, to the
-//!    reviewed plan, prepare, online delete and finish, at most
-//!    [`MAX_RETIREMENTS`] per run; the plan's protections decide, never this
-//!    module;
-//! 3. removes the read-only Snapper snapshot of the live Root each retired
-//!    birth was born from (exact number and Btrfs identity only);
-//! 4. lets control retention free the finished receipt and birth rows.
+//! Finish or abandon eligible interrupted receipts before offering older fallbacks
+//! to the reviewed retirement plan. Preserve the running root, recent fallbacks
+//! and anything still referenced by a boot generation.
 use crate::{
     birth, birth_runtime, catalog, control_registry, root_retirement_online_delete as online,
     root_retirement_online_finish_origin as finish, root_retirement_online_intent as intent,

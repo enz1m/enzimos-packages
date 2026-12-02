@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! FAT-aware owned publication. Mount permissions are retained rather than
-//! pretending FAT implements arbitrary Unix644 modes on a private0077 mount.
+//! Owned publication preserves the permission modes synthesized by a FAT mount.
 use enzimos_platform::{Result, files, mount_identity, require};
 use std::{
     ffi::CString,

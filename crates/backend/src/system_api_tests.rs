@@ -501,7 +501,6 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
     assert_eq!(cancelled, repeated);
     assert!(!provider.entered.load(Ordering::SeqCst));
     state.hold_setup.store(false, Ordering::SeqCst);
-    // Wait until the actual original ticket releases its shared permit.
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             match proxy
@@ -838,8 +837,7 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
     );
     state.locked.store(true, Ordering::SeqCst);
     provider.hold.store(false, Ordering::SeqCst);
-    // Keep revocation in force until the actual fixture ledger records the
-    // failed boundary. A sleep cannot prove that the worker observed the lock.
+    // Keep revocation in force until the ledger proves the worker observed it.
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let bytes =

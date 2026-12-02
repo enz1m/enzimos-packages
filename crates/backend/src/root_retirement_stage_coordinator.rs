@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 //! Original Root stage context and actual server-held job references.
-//! Native provider enablement and fresh installed qualification remain separate.
 use super::system_jobs::ReferenceView;
 use enzimos_platform::{Error, Result, json, require};
 use enzimos_policy::{

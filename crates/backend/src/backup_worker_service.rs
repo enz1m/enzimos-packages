@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Candidate PID1 worker. The caller owns temporary input and terminal cleanup.
+//! PID 1 backup worker whose caller owns temporary input and terminal cleanup.
 use crate::{native_worker_contract::Definition, native_worker_manager, system_manager::Manager};
 use enzimos_platform::{Error, Result, packet_socket, require};
 use enzimos_policy::{

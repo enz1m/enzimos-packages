@@ -46,8 +46,6 @@ pub struct Observed {
     key: String,
 }
 impl Observed {
-    // Only the fixed actual runtime constructs this after five successful
-    // commands. Decoded data cannot construct this actor or close its worker.
     pub(crate) fn seal(request: &Value, enrollment: &Value, outputs: [&[u8]; 4]) -> Result<Self> {
         crate::operation::root_only()?;
         crate::namespaces::initial()?;

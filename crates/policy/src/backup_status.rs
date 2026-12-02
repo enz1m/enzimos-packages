@@ -356,8 +356,6 @@ impl<'a> Status<'a> {
                     result[key] = value.clone();
                 }
             }
-            // How the last run ended (waiting for the drive, failed, ok), the
-            // space measured at the last cleanup and queued removals.
             result["run"] = crate::backup_run_status::read();
             result["pending_removals"] = value!(crate::backup_removals::pending().len());
             let last = result["retention"]["last_cleanup"]["local"].clone();

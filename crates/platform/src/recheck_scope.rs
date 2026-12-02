@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! One composite check observes each retained actor once.
 //!
-//! The backup pipeline's composite checks recheck the same retained actors
-//! (storage guard, sources, capture) from many nested callers. Within one
-//! [`evaluation`] each actor's fresh observation is made once and then reused;
-//! the next evaluation observes everything again, so no result outlives the
-//! check that produced it. Only actors whose expected state cannot change
-//! while they are borrowed may use [`once`]; authorization is never cached.
+//! Reuse successful observations only within one evaluation of an unchanged actor.
+//! Authorization is checked independently.
 use crate::Result;
 use std::{
     cell::{Cell, RefCell},

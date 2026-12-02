@@ -1,17 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Bounded history of finished backups across the per-backup control registries.
 //!
-//! Every backup job `J` leaves one receipt in each of several bounded
-//! registries (source capture, its snapshots, boot capture, inventory stage,
-//! SQLite exports, read-only trees, source receiver, transfer launch and worker)
-//! plus one completion keyed by its attempt. Without retirement, backups stop
-//! once the smallest registry fills. A job is finished history only when its
-//! source capture reached `retired`: that phase is published after the closed
-//! transfer, the retired inventory stage, the removed boot tree and every
-//! retired snapshot, so none of its records still describes a live object.
-//! Unfinished jobs (failed or interrupted) are never touched; they stay for
-//! review. Retirement runs under the backup operation lock before a new
-//! attempt observes any of these registries.
+//! Retire finished receipts under the operation lock to keep bounded registries usable.
+//! A retired source capture proves its transfer, staged inventory, boot copy and snapshots closed.
 use crate::{control_registry::Folder, storage_runtime::Guard};
 use enzimos_platform::{Result, files, json, require};
 use serde_json::Value;

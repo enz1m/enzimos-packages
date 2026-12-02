@@ -1065,23 +1065,13 @@ pub(crate) use execution::progress_line;
 
 /// Total bound for a plain `restic check` (metadata only).
 pub(crate) const CHECK_TIMEOUT: Duration = Duration::from_secs(12 * 3600);
-/// No-output limit for a plain `restic check`. Restic 0.19.1 prints progress
-/// only while checking snapshots/trees; loading indexes and listing packs are
-/// silent (measured: no line for 6 min on a throttled read). The silence limit
-/// therefore stays at the old total bound (20 min), so no check that used to
-/// pass can trip it, while a long check that keeps printing may now finish.
+// Restic index loads and pack listings are silent, so allow a longer inactivity window.
 pub(crate) const CHECK_STALL: Duration = Duration::from_secs(1200);
-/// Total bound for one `restic backup`: a first whole-system backup to a USB
-/// disk takes hours. Liveness is enforced by `BACKUP_STALL` instead.
+// The separate inactivity watchdog bounds stalled whole-system backups.
 pub(crate) const BACKUP_TIMEOUT: Duration = Duration::from_secs(12 * 3600);
 /// Abort a backup only after this long without any output. With
 /// `PROGRESS_FPS` a live backup prints a status line every 30 s.
 pub(crate) const BACKUP_STALL: Duration = Duration::from_secs(15 * 60);
-/// Progress rate for the long roles (`backup --json`, `copy`). For copy the
-/// variable is what turns progress on at all. With stdout not a terminal
-/// Restic 0.19 still
-/// emits ~10 JSON status lines per second (measured: ~2.4 KiB/s), so a whole-
-/// system backup passed its 2 MiB / 8192-line output bound after about 15
-/// minutes. One line per 30 s keeps a 24 h run near 700 KiB. Short roles never
-/// get it: for non-JSON commands any rate would *enable* progress text.
+// Throttle JSON progress to stay inside the capture budget on long runs.
+// Leave short commands unset to avoid enabling progress output.
 pub(crate) const PROGRESS_FPS: &str = "0.0333";

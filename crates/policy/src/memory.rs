@@ -35,12 +35,8 @@ pub(crate) const PROTECTED: &[&str] = &[
     "polkitd",
     "udisksd",
 ];
-/// Local AI processes earlyoom kills first (`--prefer`). Names are the
-/// kernel `comm`, which is the executable name cut to 15 bytes. The AI
-/// broker and the inference supervisor are not listed: they hold no model
-/// memory, so killing them frees nothing (an OOM test killed the 10 MiB
-/// supervisor before the process exhausting memory). AI workers also run
-/// with `oom_score_adj` 1000.
+// Match the kernel's 15-byte comm. Prefer workers that hold model memory
+// so the session broker and inference supervisor remain available.
 pub(crate) const AI_PREFERRED: &[&str] = &[
     "enzimos-ai-onnx",
     "enzimos-ai-tts",
@@ -495,7 +491,7 @@ impl<F: FnMut() -> Result<()>> Effects for Live<'_, F> {
         service_state_with(&self.command)
     }
     fn begin(&mut self) {
-        // The launcher validates the ELF before execveat; allow a slow VM.
+        // Give the launcher time to validate the ELF before waiting for its exec.
         self.deadline = Instant::now() + Duration::from_secs(5);
     }
     fn wait(&mut self) -> bool {
@@ -722,7 +718,6 @@ mod tests {
         for name in PROTECTED {
             assert!(!AI_PREFERRED.contains(name), "{name}");
         }
-        // The command line still identifies its preset exactly.
         let argv = args.join("\0") + "\0";
         assert_eq!(
             effective_mode(argv.as_bytes(), 8_038_400, 0, 0),

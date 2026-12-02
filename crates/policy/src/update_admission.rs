@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! The unchanged cohort publication journal has only preparation and completion.
+//! Durable cohort publication records preparation and completion.
 use enzimos_platform::{Error, Result, json, require};
 use serde_json::Value;
 /// Validate an update admission journal record.

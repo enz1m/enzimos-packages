@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: MIT
-//! What backups and home history skip: build output, caches, game downloads,
-//! the Trash, and folders a person excluded.
-//!
-//! Build folders are recognised only next to the file that makes them
-//! rebuildable (Asimov-style sentinels), so a folder that merely happens to be
-//! called `build` or `target` is kept. The same rules drive the external
-//! backup (an exclusion list recorded with each backup) and home history
-//! (removed from each new snapshot).
+//! Backup and home history exclusions.
+//! Build output is excluded only when a nearby project file shows it can be rebuilt.
 use crate::{Result, fsview, require};
 use std::ffi::OsStr;
 use std::fs::File;

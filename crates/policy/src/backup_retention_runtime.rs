@@ -226,11 +226,7 @@ impl Registry {
                 "foreign retention requires review; no replay",
             )?;
             let original = if original.value()?["phase"] == "prepared" {
-                // An interrupted cleanup is never replayed with its old IDs: mark
-                // it abandoned. Every run plans from a fresh authenticated
-                // inventory and verifies the repository afterwards, so the next
-                // run completes whatever this one left (forget/prune are safe to
-                // repeat) instead of blocking cleanup forever.
+                // Abandon interrupted plans and read a fresh authenticated inventory before forgetting exact IDs.
                 let mut row = original.value()?.clone();
                 row["phase"] = value!("abandoned");
                 validate(&row, id)?;
@@ -255,8 +251,7 @@ impl Registry {
             };
             previous.insert(id.into(), original);
         }
-        // Every previous record is finished (complete or abandoned) here. Keep a bounded recent history
-        // instead of refusing all retention once 31 runs have ever happened.
+        // Bound finished history without pruning entries for a live operation.
         if previous.len() >= RETIRE_AT {
             let mut aged = Vec::new();
             for name in previous.keys() {
@@ -591,7 +586,6 @@ pub(crate) fn retain_policy_locked(
     let mut plan = Plan::observe(query.status.code(), &query.stdout, policy, protect)?;
     plan.add_oldest(oldest, protect);
     if plan.remove.is_empty() {
-        // Nothing to forget: no receipt, no repository write.
         registry.names(false)?;
         ongoing()?;
         return Ok(value!({"status":"nothing-to-remove","removed":0}));

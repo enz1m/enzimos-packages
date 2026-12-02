@@ -1,17 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Bounded history for the update, boot and root control registries.
 //!
-//! Every update adds receipts to registries that transition-idle admission
-//! reads with a fixed bound (32 to 128). Once one filled, nearly every system
-//! operation refused. Completed rows are history, but some are also read as
-//! references to generations or roots: boot retirement treats complete rows as
-//! historical, while root retirement still protects a completed rebind's
-//! source and snapshot and resolves a deleted Root through its birth. A row is
-//! therefore retired only when it is finished *and* nothing it names is still
-//! live: its generation is no longer in the boot catalog (and is not the last
-//! update source), or its roots/snapshots no longer exist as subvolumes. The
-//! newest rows are always kept. Runs under the operation lock before any
-//! transition-idle snapshot of the caller observes these registries.
+//! Under the operation lock, retire bounded history before transition admission.
+//! Retain rows that still reference bootable generations, roots or snapshots.
 use crate::{
     control_registry::{self, Folder},
     storage_runtime::Guard,
@@ -87,12 +78,7 @@ pub(crate) fn retirable(folder: &str, id: &str, row: &Value, live: &Live) -> boo
                     .strip_prefix("boot-")
                     .is_some_and(|generation| !live.generation(generation))
         }
-        // A rebind's source is always the configured live Root (protected as
-        // such) and its snapshot the update's fallback Root. Once both boot
-        // generations of that update are retired, the row names nothing
-        // bootable; requiring the snapshot to vanish kept every row forever
-        // (fallback Roots are only removed by an explicit root retirement),
-        // filling the 32-row registry after about 32 updates.
+        // Retired update generations no longer make their rebind rows boot references.
         "root-rebind-journal" => row["phase"] == "complete" && !live.update(id),
         // A deleted Root resolves its finish through its birth.
         "root-births" => {

@@ -13,7 +13,7 @@ post_upgrade() {
   if (( $(vercmp "$2" 0.1.0-136) < 0 )); then
     systemctl preset earlyoom.service
   fi
-  # Automatic generation retention is a product default from 0.1.0-141.
+  # Preserve administrator timer settings across upgrades.
   if (( $(vercmp "$2" 0.1.0-141) < 0 )); then
     systemctl preset enzimos-generation-retention.timer
   fi

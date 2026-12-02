@@ -522,7 +522,6 @@ pub fn publish_locked(lock: &files::Lock, stage_uuid: &str) -> Result<Value> {
             outputs.push((icons.try_clone()?, name, file));
         }
     }
-    // Native menu rendering replaces the captured Python boot-menu invocation.
     ongoing()?;
     let mut material = crate::boot_menu::material(Path::new(ESP), false)?;
     for name in ["recovery.conf", "power.conf", "refind.conf"] {

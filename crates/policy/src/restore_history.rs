@@ -1,14 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Bounded history for restore, export, delivery and remote-copy registries.
 //!
-//! Each of these registries has a small lifetime capacity (16 or 32 records)
-//! and refused forever once it filled. Records are retired here, oldest first
-//! and always keeping the newest few, only when they are provably finished:
-//! a worker whose kernel scope closed, a launch whose worker closed or whose
-//! boot ended (no worker unit survives a reboot), a delivered, cancelled or
-//! expired grant, a complete retrieval, and a private export copy that no live
-//! grant can still deliver. All callers hold the operation lock and have not
-//! yet observed the registry being retired.
+//! Retire finished records under the operation lock before observing a registry.
+//! Preserve exports and worker records that a live grant or launch still references.
 use crate::{
     control_registry::{self, Folder, Row},
     storage_runtime::Guard,

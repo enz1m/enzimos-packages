@@ -13,9 +13,7 @@ use std::{
 };
 const LIMIT: usize = 8192;
 const CAPACITY: usize = 128;
-/// Finished attempts kept as history once the journal reaches capacity.
-/// Older records are retired, so daily backups never exhaust it; a record
-/// still running in the current boot is never removed and still blocks.
+// A running attempt from this boot is exempt from journal retention.
 const RETAINED: usize = 32;
 /// Whether an attempt row still blocks a new attempt: only one recorded as
 /// running in this boot. A failed attempt publishes `uncertain` itself; a
@@ -592,8 +590,7 @@ impl<'g> Attempt<'g> {
         )?;
         // Best effort: the per-backup registries' own bounds still decide.
         let _ = crate::backup_history::retire_locked(guard, lock);
-        // Failed backups are never finished history; without this a machine
-        // whose backups keep failing fills the snapshot registry and stops.
+        // Retire provably failed attempts so they cannot exhaust the snapshot registry.
         let _ = crate::backup_history::retire_failed_locked(guard, lock);
         let mut store = Store::retained(
             &Path::new(crate::operation::CONTROL).join("backup-attempts"),

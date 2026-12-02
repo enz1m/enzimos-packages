@@ -171,7 +171,6 @@ impl Destination {
         Ok(())
     }
 }
-// Avoid local immutable observations shadowing the observation functions.
 fn shape_fn(f: &File) -> Result<(u64, u64, u32, u32, u32)> {
     shape(f)
 }

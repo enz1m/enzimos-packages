@@ -7,13 +7,8 @@ use enzimos_platform::{
 };
 use serde_json::{Value, json as value};
 use std::{fs::File, os::fd::AsFd, time::Duration};
-/// How long a worker waits for its original caller to acknowledge one
-/// checkpoint or report. The caller validates its whole authority chain
-/// (approval, journals, mount scope, device inventory) before it answers; the
-/// adoption provision pass also revalidates both credential witnesses. That
-/// can take longer than a packet deadline, so the worker waits while the
-/// caller process is alive (pidfd) and its handoff stays valid, exactly like a
-/// captured backup transfer. A dead caller still ends the wait immediately.
+// Revalidating the mount, caller, and credential witnesses can outlast a packet deadline.
+// The pidfd ends the wait on caller exit.
 pub(crate) const CALLER_WINDOW: Duration = Duration::from_secs(120);
 /// The worker side of the checkpoint exchange with its caller.
 pub struct Checkpoint {

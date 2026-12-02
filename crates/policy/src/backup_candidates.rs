@@ -468,13 +468,7 @@ fn source_runtime_hints(
     }
     Ok(rows)
 }
-/// The public (lsblk) inventory may differ from the original only by the owned
-/// destination mount on the selected device. The kernel records that mount's
-/// source as the retained descriptor path (`/proc/self/fd/N`, never a fresh
-/// pathname lookup), which lsblk cannot attribute to the device; the selected
-/// row therefore shows either the owned target or still no mountpoint. Kernel
-/// identity (unique mount ID, UUID, single member, owned stack) is checked by
-/// the caller; every other row and field must be unchanged.
+// lsblk may omit this process's descriptor-backed mount. The caller verifies its kernel identity.
 fn attached_inventory(original: &[Value], current: &[Value], selected: &str) -> Result<()> {
     let mut expected = original.to_vec();
     let matches = expected

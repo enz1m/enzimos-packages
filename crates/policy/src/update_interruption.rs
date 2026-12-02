@@ -1,13 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Review and discard what an interrupted system update left behind.
 //!
-//! A rolling update stages its new root and boot publications beside the
-//! running system. When it stops part way (an older backend stopped updates
-//! at the screen lock; a crash or power loss can still do it), an unfinished
-//! boot publication or fallback birth remains and every later transition
-//! refuses until it is reviewed. The running generation is never part of an
-//! update, so discarding the unfinished pieces returns the machine to the
-//! state before that attempt.
+//! Discard incomplete rolling-update publications alongside the retained running generation.
+//! A durable incomplete publication or fallback birth blocks further transitions.
 //!
 //! Only pieces named by a rolling update or a manual restore point are
 //! recognized. Each removal is checked against its own durable record: the
@@ -459,7 +454,6 @@ fn discard_publication(
     }
     remove_exact(&volume, "limine/limine.conf.new", bios_after.as_bytes())?;
     let texts = root_rebind_boot::texts(&volume)?;
-    // 1. The BIOS menu: the exact text this publication wrote, or untouched.
     let limine = text(&texts, "limine/limine.conf")?;
     if limine == bios_after {
         authorize()?;
@@ -471,12 +465,11 @@ fn discard_publication(
             "BIOS menu changed after the interrupted update",
         )?;
     }
-    // 2. Rolling publications never select themselves as the UEFI default.
+    // Rolling publications leave the UEFI default unchanged.
     require(
         !boot_retirement_plan::mentions(&value!(text(&texts, "loader/loader.conf")?), generation)?,
         "loader default names the interrupted generation",
     )?;
-    // 3. Its two loader entries, byte-exact against the journal.
     let mut images = Vec::new();
     for (name, body) in &entries {
         if let Some(image) = boot_entries::fields(body, false)?.get("uki") {
@@ -493,7 +486,7 @@ fn discard_publication(
             )?;
         }
     }
-    // 4. Signed images bound to those entries, unless another entry uses them.
+    // Keep any signed image still referenced by another loader entry.
     let remaining = root_rebind_boot::texts(&volume)?;
     for image in images {
         require(
@@ -514,7 +507,6 @@ fn discard_publication(
         remove_member(&volume, &parent, &format!("{leaf}.new"))?;
         parent.sync_all()?;
     }
-    // 5. Its artifact directory.
     let folder = format!("enzimos/generations/{generation}");
     if matches!(std::fs::symlink_metadata(volume.path(Path::new(&folder))?), Ok(m) if m.is_dir()) {
         let directory = volume.directory(Path::new(&folder))?;
@@ -531,7 +523,7 @@ fn discard_publication(
         unlink(&parent, generation, true)?;
         parent.sync_all()?;
     }
-    // 6. Its catalog row becomes a retired name, so it is never reused.
+    // Keep the generation name retired so it cannot be reused.
     authorize()?;
     lock.recheck()?;
     let mut registry = catalog::Transaction::begin()?;
@@ -547,7 +539,7 @@ fn discard_publication(
         registry.commit()?;
     }
     drop(registry);
-    // 7. Last, its journal: until then a repeated discard finds the same work.
+    // Retain the journal until cleanup finishes so an interrupted discard can resume.
     authorize()?;
     lock.recheck()?;
     retire_record(guard, PUBLICATIONS, generation, journal::validate)

@@ -266,8 +266,7 @@ impl Invocation {
     pub(crate) fn prints_progress(&self) -> bool {
         self.copies() || self.checks() || self.task == Task::Backup
     }
-    /// Copies and backups: 15 min of silence. Checks: their old total bound,
-    /// because index loading and pack listing print nothing (see CHECK_STALL).
+    // Index loading and pack listing can remain silent throughout a metadata check.
     pub(crate) fn stall_limit(&self) -> Option<Duration> {
         if self.copies() || self.task == Task::Backup {
             Some(crate::local_restic::BACKUP_STALL)
@@ -483,7 +482,6 @@ fn check_arguments(endpoint: &Endpoint) -> Result<Vec<String>> {
         args.pop().as_deref() == Some("init"),
         "closed remote-only argument prefix required",
     )?;
-    // A standalone check prints progress like the workflow check.
     args.retain(|arg| arg != "--quiet");
     args.push("check".into());
     Ok(args)

@@ -71,9 +71,7 @@ pub struct Stat {
 pub fn parse_stat(body: &str, expected: u32) -> Result<Stat> {
     parse_stat_inner(body, expected, false)
 }
-/// Kernel tasks created at boot can legitimately have zero start ticks. Only
-/// the kernel PF_KTHREAD bit permits that exception; ordinary callers keep the
-/// existing stricter admission. This parses an observation, not a task actor.
+/// Accept zero start ticks only for a kernel task marked PF_KTHREAD.
 ///
 /// # Errors
 ///

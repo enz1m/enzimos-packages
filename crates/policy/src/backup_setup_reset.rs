@@ -141,8 +141,7 @@ const INTENT_STORES: [(&str, bool); 2] =
 fn optional(parent: &File, name: &str) -> Result<Option<File>> {
     files::optional_relative(parent, Path::new(name))
 }
-/// Optional directory (the intent stores). The regular-file helper refuses
-/// directories, which made every reset on a system with intents fail.
+// Intent stores are directories.
 fn optional_directory(parent: &File, name: &str, owner: u32) -> Result<Option<File>> {
     files::optional_directory_relative(parent, Path::new(name), Some(owner))
 }
@@ -368,7 +367,6 @@ fn probe(uuid: &str, source_uuid: &str) -> Result<Repository> {
         filesystem::observe(mount.as_fd())?["filesystem_uuid"] == uuid,
         "probed filesystem differs from the setup destination",
     )?;
-    // `restic` is a directory; the optional *file* helper refused it.
     let found = match files::optional_directory_relative(&mount, Path::new("restic"), None)? {
         None => Repository::Absent,
         Some(directory) => {

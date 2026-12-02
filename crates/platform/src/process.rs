@@ -7,8 +7,7 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-/// Bounded vendor ELF admission. Arch Restic includes its Go runtime and
-/// currently exceeds 32 MiB; other fixed commands keep the smaller limit.
+/// Vendor ELF limit includes the Restic binary and its bundled Go runtime.
 pub fn executable_limit(program: &str) -> u64 {
     if program == "/usr/bin/restic" {
         64 * 1024 * 1024
@@ -190,8 +189,6 @@ fn drain(
             Ok(0) => return Ok(true),
             Ok(n) => {
                 if data.len().saturating_add(n) > limit {
-                    // Name the command and stream so the journal shows which
-                    // bound a real system exceeded.
                     return Err(Error(format!(
                         "command output bound exceeded: {program} {stream} over {limit} bytes"
                     )));

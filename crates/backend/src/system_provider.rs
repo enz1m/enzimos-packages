@@ -263,8 +263,7 @@ impl Native {
                 {
                     return enzimos_policy::rolling_apply::review_for_job(&lock);
                 }
-                // Retire old generations first so a reviewable plan is not
-                // refused merely because the daily retention has not run.
+                // Retention can free space needed to review the update before its scheduled run.
                 enzimos_policy::generation_retention::before_update_locked(&lock, &mut || {
                     lock.recheck()
                 });

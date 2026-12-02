@@ -216,7 +216,6 @@ pub(crate) struct Stamp {
     pub kind: char,
 }
 impl Stamp {
-    /// From metadata.
     #[must_use]
     pub(crate) fn of(m: &std::fs::Metadata) -> Self {
         let t = m.file_type();

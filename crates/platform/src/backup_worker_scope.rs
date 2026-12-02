@@ -51,8 +51,7 @@ fn initial() -> Result<()> {
     }
     Ok(())
 }
-/// Systemd unit name of the backup worker with the 32-digit hex uid=1000(userm) gid=1000(userm)
-/// groups=1000(userm),959(docker),986(uucp),998(wheel).
+/// Systemd unit name of the backup worker for a 32-digit lowercase hexadecimal ID.
 ///
 /// # Errors
 ///

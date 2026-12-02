@@ -256,7 +256,7 @@ pub fn set<F: FnMut() -> Result<()>>(
             command.recheck()
         };
         boundary()?;
-        // As for a drive: stop first, enable without --now.
+        // Starting a persistent timer can run the backup immediately.
         command.run(&["stop", TIMER], &[0], 65536)?;
         boundary()?;
         marker.publish(&approval["binding"])?;

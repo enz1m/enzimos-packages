@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Candidate native service; production activation is changed only after qualification.
+//! D-Bus-activated System1 backend for authenticated system operations.
 #[cfg(feature = "update-worker")]
 fn migration_mode(args: &[std::ffi::OsString]) -> enzimos_platform::Result<bool> {
     if args.len() == 1 {

@@ -2,15 +2,8 @@
 //! Settings' network-share setup for the NAS copy: set up, test and
 //! remove the SMB share under the operation lock.
 //!
-//! Setup stages the new configuration, share password and repository password
-//! as `backup-remote-setup.*` beside the live inputs and checks them against
-//! the NAS first: a folder holding an enzimOS repository that the password
-//! opens is adopted, an absent repository is created, anything else is
-//! refused and the staged files are removed. Only then are the old inputs,
-//! pin and SFTP leftovers retired and the staged files moved into place, so a
-//! failed setup leaves the previous configuration as it was. Secret bytes go
-//! from sealed inputs or the local password file to new files by kernel copy;
-//! nothing here prints or logs them.
+//! Verify staged credentials and the repository before replacing live inputs.
+//! Credentials move by kernel copy from sealed or root-private descriptors.
 use super::Runtime;
 use crate::{backup_remote_endpoint as endpoint, storage_runtime::Guard};
 use enzimos_platform::{

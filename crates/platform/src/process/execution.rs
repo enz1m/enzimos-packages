@@ -452,10 +452,7 @@ pub(super) fn run_observed_context(
                 exited_at = Some(std::time::Instant::now());
             }
         }
-        // A descendant that keeps stdout/stderr open after the leader exited
-        // would hold this loop until the command deadline and turn a finished
-        // command into "deadline exceeded". The group is killed at the end
-        // anyway: do it after a short grace so the pipes reach end of file.
+        // End the group after a grace period so descendants cannot hold pipes past leader exit.
         if exited
             && !(out_done && err_done)
             && !group_killed

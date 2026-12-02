@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Owner-signed recovery entries for systemd-boot.
 //!
-//! On an owner-signed installation shim refuses an unsigned kernel, and the
-//! refused load stays in PCR 7 until the next power cycle, so the following
-//! normal boot cannot unlock the disk from the TPM. The menu therefore lists
-//! recovery only as owner-signed UKIs. They carry no TPM policy binding:
-//! recovery asks for the disk passphrase or recovery key.
+//! Shim refusal can change PCR 7. Publish only owner-signed recovery UKIs,
+//! which require the disk passphrase or recovery key.
 use crate::{boot_entries, boot_volume::Volume, operation, secure_boot, signed_entry};
 use enzimos_platform::{Error, Result, files, require};
 use serde_json::{Value, json as value};

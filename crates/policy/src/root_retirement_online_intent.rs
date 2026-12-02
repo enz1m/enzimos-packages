@@ -63,7 +63,6 @@ fn planned(
         })
         .collect::<Vec<_>>();
     descendants.sort_by(|a, b| {
-        // Descendants were selected above by their string path.
         let a = a["path"].as_str().unwrap_or_default();
         let b = b["path"].as_str().unwrap_or_default();
         b.matches('/')
@@ -212,10 +211,7 @@ fn namespace_measurement(
         .map(|view| (view.identity, view.sha.as_str()))
         .collect()
 }
-/// Refuse unless every observed mount namespace and its complete mount table
-/// equal the protected sample. The refusal names what differed (bounded), so a
-/// refused positive control shows whether a namespace appeared or left, or
-/// which mounts changed, instead of only that something did.
+/// Require an unchanged namespace and mount sample, with bounded diagnostics on drift.
 pub(crate) fn unchanged_namespaces(
     current: &crate::namespaces::Observation,
     protected: &crate::namespaces::Observation,

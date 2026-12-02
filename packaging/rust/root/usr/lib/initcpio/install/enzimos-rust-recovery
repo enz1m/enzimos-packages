@@ -9,8 +9,7 @@ build() {
     for tool in cryptsetup dmsetup blkid findmnt mount umount lsblk modprobe kmod btrfs pacman sbsign sbverify objcopy bash cp ls mkdir sync; do
         add_binary "/usr/bin/$tool"
     done
-    # The distribution's UKI assembler remains an external Python dependency.
-    # This does not embed the previous Python OS recovery implementations.
+    # The distribution's UKI assembler is an external Python dependency.
     add_binary /usr/bin/python
     lib=$(/usr/bin/python -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')
     while IFS= read -r -d '' file; do

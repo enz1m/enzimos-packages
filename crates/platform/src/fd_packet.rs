@@ -9,8 +9,7 @@ use std::{
 };
 /// Largest packet body in bytes.
 pub const MAX_BYTES: usize = 65_536;
-// Remote copy carries eighteen original descriptions. Older consumers retain
-// their exact role-specific counts and cannot accept a remote packet.
+// Remote copy needs eighteen descriptors. Each consumer still enforces its own count.
 /// Most descriptors one packet may carry.
 pub const MAX_FILES: usize = 18;
 /// Sender identity stamped by the kernel (SCM_CREDENTIALS).

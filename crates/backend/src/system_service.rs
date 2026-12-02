@@ -221,7 +221,6 @@ pub async fn serve<H: Handler>(
                 let call = match validate(&message) {
                     Ok(call) if tasks.len() < 8 => call,
                     refused => {
-                        // A refused reply that cannot be delivered only concerns that caller.
                         let _ = reply(&connection, &message, Err(refused.err().unwrap_or_else(|| Error("service-busy".into())))).await;
                         last = tokio::time::Instant::now();
                         continue;

@@ -200,7 +200,6 @@ fn prepared(selection: &Selection<'_>, id: &str) -> Result<Value> {
     Ok(v)
 }
 /// `authorize` must revalidate the caller's original fresh grant and session.
-/// This primitive is not advertised as installed/qualified by the native frontend.
 ///
 /// # Errors
 ///
@@ -220,7 +219,6 @@ pub fn review(
         authorize()
     };
     recheck()?;
-    // Signature probing runs before creating any filesystem context/mount.
     let signature = crate::backup_signature::observe(selection)?;
     require(
         signature["filesystem_uuid"] == selection.uuid_hint(),

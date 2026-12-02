@@ -235,10 +235,7 @@ pub fn initialize_locked(
     header.recheck(&empty.repository)?;
     empty.barrier()?;
     registry.recheck()?;
-    // Legacy standalone init also binds the new repository to protected control
-    // storage. A public header receipt alone leaves subsequent manual backup
-    // unavailable. Publish only this original completed initialization's pin;
-    // existing pins cannot be adopted or replaced.
+    // Bind the newly initialized repository to control storage so manual backup can admit it.
     let destination = Destination::open(&empty.config, source)?;
     require(
         destination.unique == empty.unique

@@ -46,8 +46,7 @@ pub fn sealed(name: &str, body: &[u8]) -> Result<File> {
         unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) } == 0,
         "RAM file sealing failed",
     )?;
-    // This is intentionally the descriptor we just created, not an input path.
-    // kexec_file_load also requires a read-only open description after sealing.
+    // kexec_file_load requires a read-only open description even after sealing.
     let readonly = File::open(format!("/proc/self/fd/{fd}"))?;
     let a = writable.metadata()?;
     let b = readonly.metadata()?;

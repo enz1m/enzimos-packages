@@ -729,10 +729,7 @@ impl<'a, 'r, 'd> Active<'a, 'r, 'd> {
         let result = match selection.recheck().and(outcome) {
             Ok(result) => result,
             Err(error) => {
-                // The body failed but its mount closed normally and the stub is
-                // restored: settle the intent now so the failure never blocks
-                // the next attachment. A failed settlement is retried by
-                // `settle_runtime` at the next runtime attachment.
+                // Settle a failed body only after normal unmount restores the stub.
                 settle_rolled_back(&mut store, &id);
                 return Err(error);
             }

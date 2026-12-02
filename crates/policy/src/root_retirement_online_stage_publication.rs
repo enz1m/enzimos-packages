@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 //! One consuming default-mode Root staging body, using actual original actors.
-//! Source candidate provider wiring remains separate from installed qualification.
 use crate::{
     root_retirement_online_image::Image, root_retirement_online_journal::Published as Receipt,
     root_retirement_online_stage_targets::Protected, storage_runtime::Guard,

@@ -22,4 +22,3 @@ LimitNOFILE=16384
 MemoryMax=1536M
 TasksMax=64
 # No private mount namespace: Snapper must see the initial system namespace.
-# D-Bus starts the service on demand.

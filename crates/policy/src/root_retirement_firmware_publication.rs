@@ -17,7 +17,7 @@ use std::{
 pub mod finish;
 const EFI: &str = crate::recovery_activation_runtime::EFI;
 const GUID: &str = crate::recovery_activation_runtime::GUID;
-// Linux UAPI linux/magic.h EFIVARFS_MAGIC, observed in the installed header.
+// Linux UAPI linux/magic.h EFIVARFS_MAGIC.
 const EFIVARFS: i64 = 0xde5e81e4;
 fn flags(file: &File) -> Result<i32> {
     let flags = enzimos_platform::files::status_flags(&file);

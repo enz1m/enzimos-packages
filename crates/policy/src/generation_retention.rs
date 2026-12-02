@@ -291,7 +291,6 @@ pub fn retain_locked(
         value!({"skipped":"retirement-stopped"})
     };
     authorize()?;
-    // Rows for the generations retired above are now history too.
     let control_after = retain_control(guard, lock);
     guard.recheck()?;
     lock.recheck()?;

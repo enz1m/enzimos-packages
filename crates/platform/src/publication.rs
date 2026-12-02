@@ -220,7 +220,6 @@ impl Prepared {
             )?,
             _ => return Err(Error("publication destination appeared/disappeared".into())),
         }
-        // Reads must not leave a stale temporary description check behind.
         let named = files::open_relative(&self.parent, temporary)?;
         require(
             member(&named, self.owner, self.mount)? == self.written_epoch
@@ -229,12 +228,7 @@ impl Prepared {
         )?;
         self.parent()
     }
-    /// Bind replacement to the caller's already held original description,
-    /// rather than merely a file discovered while preparing this publication.
-    /// Bind an actual pending exclusive creation to the independently held
-    /// parent and exact leaf. Existing destinations cannot supply this proof.
-    /// Return only the temporary name of this live writer beneath its original
-    /// parent, after joining an independently held parent and destination.
+    /// Return the pending name after matching the caller's retained parent and destination.
     ///
     /// # Errors
     ///

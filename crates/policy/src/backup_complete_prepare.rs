@@ -217,8 +217,7 @@ fn copy_tree(
         m.uid() == 0 && m.gid() == 0 && m.mode() & 0o7022 == 0,
         "original complete source root owner/mode differs",
     )?;
-    // The readonly stage prevents source replacement during the archive copy.
-    // Only this actual producer may advance the destination root's mode to755.
+    // Keep the source stage read-only during the copy. Only its producer may change target mode.
     target.copying.set(Some(m.mode() & 0o7777));
     let result = command.run_fds_authorized(
         &[

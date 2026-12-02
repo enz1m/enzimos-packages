@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Candidate UserSwitch1 service: fixed local bus, pinned providers, one bounded request.
+//! One bounded user-switch request on the system bus, with pinned providers.
 use enzimos_platform::{Error, Result, require};
 use enzimos_policy::user_switch_policy::{self as policy, Choice, POOL, Session};
 use futures_util::StreamExt;

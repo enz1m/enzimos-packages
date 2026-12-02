@@ -1,14 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Failure settlement of one setup attempt: step-tagged errors, bounded journal
-//! lines, and rollback of this run's own publications only when provably safe.
-//!
-//! Configuration and credential are published before the provision worker
-//! because the worker must prove that the *stored* credential opens the
-//! repository it just created (init, config/header readback, key list, metadata
-//! check) before the destination pin is bound. If anything fails before that
-//! pin exists and before repository creation was entered on the device, the
-//! publications refer to a repository that provably does not exist; they are
-//! retracted so no configuration is left behind and a fresh review can start.
+//! Retract setup publications only when no repository or destination pin can exist.
 use enzimos_platform::{Error, Result};
 use std::path::Path;
 

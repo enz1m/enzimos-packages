@@ -49,8 +49,7 @@ impl Inputs {
             mount == guard.root_mount_id(),
             "remote input parent outside configured live root",
         )?;
-        // The public configuration first: an SFTP setup from before SMB is
-        // refused with its own status, not as a missing share password.
+        // Classify a legacy SFTP configuration before checking SMB credentials.
         let public = files::open_relative(&parent, Path::new(NAMES[0]))?;
         let configuration_bytes = files::read_file(&public, 32768, Some(0), true)?;
         let configuration = json::decode(&configuration_bytes, 32768)?;

@@ -8,8 +8,8 @@ The installer supplies the signed `steam-devices` package and loads `uinput` and
 `joydev`. Its maintained Valve device rules use `uaccess`/mode 0660. Logind grants
 access to the active local seat; users are not added to the broad `input` group.
 This supports Steam Input for native and Flatpak Steam without a root controller
-service or world-writable devices. `ntsync`, GameMode, multilib Mesa/Vulkan and
-32-bit audio libraries were already part of the baseline.
+service or world-writable devices. The image includes `ntsync`, GameMode,
+multilib Mesa/Vulkan and 32-bit audio libraries.
 
 `enzimos-gaming-check` (`enzimos-policy desktop gaming-check`) prints bounded, local JSON diagnostics. It does not read
 controller/keyboard events, device serials, install software, change Flatpak
@@ -66,7 +66,6 @@ does not authorize disabling TLS validation or entering credentials automaticall
   policy. No password enters this helper.
   It also supplies greetd's missing distribution password stack for the patched
   PAM expired-password conversation, preserving administrator-provided stacks.
-  Fresh installs use this same Rust policy instead of a separate implementation.
 - [Public login appearance](LOGIN_APPEARANCE.md) uses an explicit owner-approved
   System1 publication. Root-owned bounded presentation data and canonical images
   are separate from private home preferences. Qualification status is reported
@@ -95,17 +94,13 @@ does not authorize disabling TLS validation or entering credentials automaticall
   message body, process environment, command line or raw core is returned.
 
 Dependencies are declared by the reviewed `desktop-parity-seed.json` in manifests.
-Zen is the only default foreign GUI app. Transitive service/library packages
-contain some diagnostic GUI executables; their desktop launchers are masked,
-while the libraries and command-line tools remain available. These packages
-provide services, input engines and codec modules. The keyring can require unlock when
+Transitive service and library packages can include diagnostic GUIs. Their
+desktop launchers are masked while their libraries and CLI tools stay available.
+The keyring can require unlock when
 login uses no password or the keyring has a different password: never silently
 create an unencrypted keyring or pretend it is unlocked.
 
-The installer calls setup in the target after applying the desktop overlay. The
-producer must adopt the session contract before input methods are qualified.
-A source test alone does not prove installed CJK input, Secret Service login or
-crash UI behavior.
+The installer calls setup after applying the desktop overlay.
 
 ## Sources
 
