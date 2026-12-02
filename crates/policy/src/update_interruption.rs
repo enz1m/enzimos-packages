@@ -165,13 +165,15 @@ impl Observed {
             unrecognized,
         })
     }
+    fn has_version_remainders(&self) -> bool {
+        !self.publications.is_empty()
+            || !self.births.is_empty()
+            || !self.mounts.is_empty()
+            || !self.staging.is_empty()
+    }
+
     fn empty(&self) -> bool {
-        self.publications.is_empty()
-            && self.births.is_empty()
-            && self.mounts.is_empty()
-            && self.staging.is_empty()
-            && self.esp_copies.is_empty()
-            && self.unrecognized.is_empty()
+        !self.has_version_remainders() && self.esp_copies.is_empty() && self.unrecognized.is_empty()
     }
     fn review(&self) -> Result<Value> {
         let publications = self
@@ -215,25 +217,43 @@ fn read_catalog(guard: &Guard) -> Result<Value> {
     }
 }
 
-/// What Settings shows for interrupted updates: `None` when nothing is left,
-/// `recoverable` when the discard below can resolve all of it, and
-/// `review-required` otherwise. A running operation reports nothing.
+/// What an interrupted boot or update operation left behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// An incomplete version or its update staging can be discarded.
+    Recoverable,
+    /// Only temporary boot files remain and their originating operation is unknown.
+    BootFilesOnly,
+    /// A remainder requires an administrator’s review.
+    ReviewRequired,
+}
+
+impl Status {
+    fn from_remainders(unknown: bool, version: bool, boot_files: bool) -> Option<Self> {
+        match (unknown, version, boot_files) {
+            (true, _, _) => Some(Self::ReviewRequired),
+            (false, true, _) => Some(Self::Recoverable),
+            (false, false, true) => Some(Self::BootFilesOnly),
+            (false, false, false) => None,
+        }
+    }
+}
+
+/// Report recoverable remainders only while the operation lock is idle.
 ///
 /// # Errors
 ///
 /// Fails when the control records cannot be read.
-pub fn status() -> Result<Option<&'static str>> {
+pub fn status() -> Result<Option<Status>> {
     if operation::busy()? {
         return Ok(None);
     }
     let observed = Observed::read()?;
-    Ok(if observed.empty() {
-        None
-    } else if observed.unrecognized.is_empty() {
-        Some("recoverable")
-    } else {
-        Some("review-required")
-    })
+    Ok(Status::from_remainders(
+        !observed.unrecognized.is_empty(),
+        observed.has_version_remainders(),
+        !observed.esp_copies.is_empty(),
+    ))
 }
 
 /// The reviewed discard plan for the current interrupted update.
@@ -744,6 +764,23 @@ fn discard_birth(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_boot_files_alone_do_not_report_an_interrupted_version() {
+        assert_eq!(Status::from_remainders(false, false, false), None);
+        assert_eq!(
+            Status::from_remainders(false, false, true),
+            Some(Status::BootFilesOnly)
+        );
+        assert_eq!(
+            Status::from_remainders(false, true, true),
+            Some(Status::Recoverable)
+        );
+        assert_eq!(
+            Status::from_remainders(true, false, true),
+            Some(Status::ReviewRequired)
+        );
+    }
 
     #[test]
     fn published_root_drops_copied_staging_without_removing_cached_packages() {
