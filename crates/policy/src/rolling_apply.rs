@@ -121,6 +121,7 @@ pub fn confirm_trial(lock: &files::Lock) -> Result<Value> {
         let catalog = catalog::Transaction::begin()?;
         if confirmable_trial(&catalog.data, generation, &record, &boot) {
             catalog.recheck()?;
+            drop(catalog);
             confirmed = Some(crate::generation_confirmation::confirm_locked(lock)?);
         }
     }
