@@ -1,0 +1,18 @@
+#!/usr/bin/bash
+# SPDX-License-Identifier: MIT
+
+build() {
+    add_module overlay
+    add_binary /usr/bin/mount
+    add_binary /usr/bin/findmnt
+    add_binary /usr/bin/mkdir
+    add_binary /usr/bin/chown
+    add_binary /usr/bin/bash
+    add_file /usr/lib/enzimos-native/live-preview-initrd
+    add_file /usr/lib/enzimos-native/live-preview-initrd.service /usr/lib/systemd/system/enzimos-live-preview-initrd.service
+    add_symlink /usr/lib/systemd/system/initrd-root-fs.target.requires/enzimos-live-preview-initrd.service ../enzimos-live-preview-initrd.service
+}
+
+help() {
+    echo 'Start a dated restore point with an immutable lower root and temporary writes.'
+}

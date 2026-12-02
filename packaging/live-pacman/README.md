@@ -30,8 +30,10 @@ both database/signature digests and the per-package repository, exact
 filename, archive digest and signature digest.
 
 Qualification captures a read-only Btrfs predecessor and protects the ESP
-in the writer namespace. It fences boot-sensitive writes until the boot
-publisher supplies verified selector and payload evidence. The captured
-point is recorded with `bootable: false`. An interrupted write leaves
-repair evidence and prevents another package writer. A pre-commit
-interruption can be reconciled after verified Pacman-lock cleanup.
+in the writer namespace. Admission publishes and selects a dated predecessor
+before package writes. The privileged finalizer verifies actual package and boot
+material before returning the default to the live system. When boot inputs change,
+the writer keeps its original lookup paths while the running system uses the
+snapshot's modules and firmware until reboot. An interrupted write leaves the
+safe selection and a durable receipt requiring review.
+A pre-commit interruption can be reconciled after verified Pacman-lock cleanup.

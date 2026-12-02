@@ -92,7 +92,7 @@ fn mount(
     )
 }
 #[allow(unsafe_code, reason = "Linux syscall ABI (prctl, setrlimit).")]
-fn protect_credentials() -> Result<()> {
+pub(crate) fn protect_credentials() -> Result<()> {
     let core = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,

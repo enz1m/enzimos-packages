@@ -1,0 +1,14 @@
+[Unit]
+Description=Prepare temporary root for enzimOS restore point
+DefaultDependencies=no
+ConditionKernelCommandLine=enzimos.live-preview=1
+Requires=sysroot.mount
+After=sysroot.mount
+Before=initrd-root-fs.target initrd-parse-etc.service
+OnFailure=emergency.target
+OnFailureJobMode=replace-irreversibly
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/enzimos-native/live-preview-initrd
+RemainAfterExit=yes

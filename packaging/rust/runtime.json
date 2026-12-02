@@ -140,6 +140,18 @@
     "packaging/rust/root/usr/share/libalpm/scripts/enzimos-owner-boot-guard": {
       "target": "usr/share/libalpm/scripts/enzimos-owner-boot-guard",
       "mode": 493
+    },
+    "packaging/rust/root/usr/lib/initcpio/install/enzimos-live-preview": {
+      "target": "usr/lib/initcpio/install/enzimos-live-preview",
+      "mode": 420
+    },
+    "packaging/rust/root/usr/lib/enzimos-native/live-preview-initrd": {
+      "target": "usr/lib/enzimos-native/live-preview-initrd",
+      "mode": 493
+    },
+    "packaging/rust/root/usr/lib/enzimos-native/live-preview-initrd.service": {
+      "target": "usr/lib/enzimos-native/live-preview-initrd.service",
+      "mode": 420
     }
   }
 }

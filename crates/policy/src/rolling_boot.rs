@@ -16,7 +16,7 @@ const LOADER: &str = "loader/loader.conf";
 const BIOS: &str = "limine/limine.conf";
 pub(crate) const DEFAULT_MISMATCH: &str = "boot-default-mismatch";
 
-fn variable(name: &str) -> Result<String> {
+pub(crate) fn variable(name: &str) -> Result<String> {
     boot_entries::efi_string(&files::read_kernel(
         &Path::new(EFI).join(format!("{name}-{GUID}")),
         8192,
@@ -129,8 +129,12 @@ pub(crate) fn with_reboot_on_error(text: &str) -> Result<String> {
 }
 
 pub(crate) fn arm(generation: &str, volume: &Volume) -> Result<()> {
+    arm_flavor(generation, "linux", volume)
+}
+
+pub(crate) fn arm_flavor(generation: &str, flavor: &str, volume: &Volume) -> Result<()> {
     require(efi_guard()?, "UEFI boot trial authority changed")?;
-    let id = format!("enzimos-{generation}-linux.conf");
+    let id = format!("enzimos-{generation}-{flavor}.conf");
     crate::identity::safe_id(&id)?;
     let loader = volume.artifact(Path::new(LOADER), boot_entries::MAX_TEXT as u64)?;
     let entry = volume.artifact(

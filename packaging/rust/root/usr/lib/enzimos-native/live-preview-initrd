@@ -1,0 +1,21 @@
+#!/usr/bin/bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+
+options=$(findmnt --noheadings --mountpoint /sysroot --types btrfs --output VFS-OPTIONS)
+[[ ,$options, == *,ro,* ]]
+base=/run/enzimos-live-preview
+mkdir -m 0700 "$base"
+mkdir "$base/lower" "$base/upper" "$base/work"
+mount --bind /sysroot "$base/lower"
+mount -t overlay -o "lowerdir=$base/lower,upperdir=$base/upper,workdir=$base/work" overlay /sysroot
+
+# Local accounts need a usable home even with shared mounts disabled.
+[[ -d /sysroot/home && ! -L /sysroot/home ]]
+while IFS=: read -r account _ uid gid _ home _; do
+    if [[ $account =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ && $home == "/home/$account" &&
+          $uid =~ ^[1-9][0-9]{3,8}$ && $gid =~ ^[0-9]{1,9}$ && ! -e /sysroot$home ]]; then
+        mkdir -m 0700 -- "/sysroot$home"
+        chown -- "$uid:$gid" "/sysroot$home"
+    fi
+done < /sysroot/etc/passwd

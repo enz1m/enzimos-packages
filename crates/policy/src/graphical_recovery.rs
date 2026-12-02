@@ -195,7 +195,9 @@ impl Attached {
         )?;
         let entry = default_entry(&volume)?;
         require(
-            boot_options::subvolume_from_options(text(&entry, "options")?)? == name,
+            boot_options::subvolume_from_options(text(&entry, "options")?)
+                .is_ok_and(|value| value == name)
+                || crate::live_update::recovery_default(&identity, &entry)?,
             "installed recovery root differs from the default boot entry",
         )?;
 
@@ -214,7 +216,10 @@ impl Attached {
     }
 
     fn digest(&self, review: &media_plan::Review) -> Result<String> {
-        json::fingerprint(&value!({"binding":self.binding,"review":review.review_digest()?}))
+        json::fingerprint(
+            &value!({"binding":self.binding,"review":review.review_digest()?,
+            "dated_points":crate::live_update::recovery_points()?}),
+        )
     }
 
     fn review(&self) -> Result<media_plan::Review> {
@@ -252,6 +257,12 @@ fn selection_path(source: &Value, filesystem: &str) -> Result<(File, std::path::
     Ok((file, path))
 }
 
+fn dated_point(request: &Value) -> Result<Option<Value>> {
+    Ok(crate::live_update::recovery_points()?
+        .into_iter()
+        .find(|row| row["birth"] == request["birth"] && row["generation"] == request["generation"]))
+}
+
 /// List root-owned snapshot records or review the exact inventory of a selected point.
 ///
 /// # Errors
@@ -267,21 +278,27 @@ pub fn inspect(request: Option<&Value>) -> Result<Value> {
             request["digest"] == digest,
             "Recovery choices changed. Refresh the list.",
         )?;
-        let (source, generation, _) =
-            review.selection(text(request, "birth")?, text(request, "generation")?)?;
-        let (snapshot, path) = selection_path(source, filesystem)?;
-        recovery_context::contents(
-            &value!({"material":generation["material"],"generation":generation["generation"]}),
-            &path,
-            &attached.volume,
-        )?;
-        let before = crate::generation_stage::inventory(&snapshot)?;
-        require(
-            json::sha256(before.as_bytes()) == source["inventory_sha256"],
-            "Snapshot package inventory changed.",
-        )?;
-        value!({"before":before,"now":crate::generation_stage::inventory(&attached.root)?,
+        if let Some(point) = dated_point(request)? {
+            let before = crate::live_update::recovery_point_inventory(text(&point, "birth")?)?;
+            value!({"before":before,"now":crate::generation_stage::inventory(&attached.root)?,
+                "created_seconds":point["created_seconds"]})
+        } else {
+            let (source, generation, _) =
+                review.selection(text(request, "birth")?, text(request, "generation")?)?;
+            let (snapshot, path) = selection_path(source, filesystem)?;
+            recovery_context::contents(
+                &value!({"material":generation["material"],"generation":generation["generation"]}),
+                &path,
+                &attached.volume,
+            )?;
+            let before = crate::generation_stage::inventory(&snapshot)?;
+            require(
+                json::sha256(before.as_bytes()) == source["inventory_sha256"],
+                "Snapshot package inventory changed.",
+            )?;
+            value!({"before":before,"now":crate::generation_stage::inventory(&attached.root)?,
             "created_seconds":crate::subvolume::creation_time(snapshot.as_fd())?})
+        }
     } else {
         let mut choices = review.choices()?;
         for choice in &mut choices {
@@ -297,6 +314,7 @@ pub fn inspect(request: Option<&Value>) -> Result<Value> {
                 "This restore point requires a matching recovery runtime."
             });
         }
+        choices.extend(crate::live_update::recovery_points()?);
         let hostname = files::open_relative(&attached.root, Path::new("etc/hostname"))?;
         let hostname = files::read_file(&hostname, 4096, Some(0), true)?;
         let hostname = std::str::from_utf8(&hostname)
@@ -503,24 +521,31 @@ pub fn apply(request: &Value, authorize: &mut dyn FnMut() -> Result<()>) -> Resu
     )?;
     let id = text(request, "birth")?;
     let generation = text(request, "generation")?;
-    let (source, record, _) = review.selection(id, generation)?;
     let filesystem = text(&attached.config, "filesystem_uuid")?;
-    let (snapshot, path) = selection_path(source, filesystem)?;
-    recovery_context::contents(
-        &value!({"material":record["material"],"generation":generation}),
-        &path,
-        &attached.volume,
-    )?;
-    require(
-        matching_policy(&path)?,
-        "Snapshot requires a matching recovery runtime.",
-    )?;
-    drop(snapshot);
+    let dated = dated_point(request)?.is_some();
+    if dated {
+        crate::live_update::recovery_point_inventory(id)?;
+    } else {
+        let (source, record, _) = review.selection(id, generation)?;
+        let (snapshot, path) = selection_path(source, filesystem)?;
+        recovery_context::contents(
+            &value!({"material":record["material"],"generation":generation}),
+            &path,
+            &attached.volume,
+        )?;
+        require(
+            matching_policy(&path)?,
+            "Snapshot requires a matching recovery runtime.",
+        )?;
+        drop(snapshot);
+    }
     let expected = review.review_digest()?;
     authorize()?;
     lock.recheck()?;
     require(
-        Attached::observe()?.binding == attached.binding && attached.review()? == review,
+        Attached::observe()?.binding == attached.binding
+            && attached.review()? == review
+            && request["digest"] == attached.digest(&review)?,
         "Graphical recovery installation changed during authorization.",
     )?;
     let boot_origin = value!({"schema":2,"boot_id":operation::boot_id()?,
@@ -556,6 +581,9 @@ pub fn apply(request: &Value, authorize: &mut dyn FnMut() -> Result<()>) -> Resu
         views.open_writable()?;
         authorize()?;
         lock.recheck()?;
+        if dated {
+            return crate::live_update::restore_from_recovery(id, &views.config, &lock, authorize);
+        }
         let plan = media_plan::prepare_locked(&views.config, id, generation, &expected, &lock)?;
         let result = media_plan::execute_locked(&plan, &lock, |_, _| authorize())?;
         Ok::<_, Error>(value!({"run":plan["id"],"result":result}))
@@ -565,6 +593,12 @@ pub fn apply(request: &Value, authorize: &mut dyn FnMut() -> Result<()>) -> Resu
         eprintln!("Graphical recovery mount cleanup requires review: {error}");
     }
     let mut result = result?;
-    result["message"] = value!("Recovery is complete. Restart to use the restored system.");
+    result["message"] = if dated {
+        value!(
+            "The restored system is ready for a trial boot. Restart, then confirm it to make it permanent."
+        )
+    } else {
+        value!("Recovery is complete. Restart to use the restored system.")
+    };
     Ok(result)
 }

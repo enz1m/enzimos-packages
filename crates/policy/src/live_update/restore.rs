@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: MIT
+//! Restore a dated immutable predecessor through a separately confirmed boot.
+use super::{LIMIT, State, boot, field, inventory_digest};
+use crate::{operation, storage_runtime, subvolume};
+use enzimos_platform::{Error, Result, files, json, require};
+use serde_json::{Value, json as value};
+use std::{
+    fs::{self, File},
+    os::{fd::AsFd, unix::fs::MetadataExt},
+    path::Path,
+};
+
+const RECEIPT: &str = "restore-transition.json";
+
+pub(super) fn idle(state: &State) -> Result<()> {
+    require(
+        state
+            .read(RECEIPT, LIMIT)?
+            .is_none_or(|record| record["phase"] == "confirmed"),
+        "unconfirmed restore transition requires review",
+    )
+}
+
+pub(super) fn point(state: &State, id: &str) -> Result<(Value, File)> {
+    crate::identity::safe_id(id)?;
+    let record = state
+        .read(&format!("{id}.json"), LIMIT)?
+        .ok_or_else(|| Error("restore point not found".into()))?;
+    require(
+        record["id"] == id && record["bootable"] == true,
+        "verified bootable restore point required",
+    )?;
+    let saved = files::directory_relative(&state.dir, Path::new(id), Some(0))?;
+    let (observed, readonly) = subvolume::observe(saved.as_fd(), id)?;
+    require(
+        readonly
+            && observed == record["snapshot"]
+            && inventory_digest(&saved)? == record["old_sha256"],
+        "restore point snapshot or inventory changed",
+    )?;
+    Ok((record, saved))
+}
+
+pub(super) fn prepare(id: &str) -> Result<Value> {
+    operation::root_only()?;
+    require(super::enabled()?, "managed live update mode disabled")?;
+    crate::recovery_bootstrap::protect_credentials()?;
+    let lock = operation::lock()?;
+    let mut pacman_lock = crate::pacman_lock::PacmanLock::acquire()?;
+    let guard = storage_runtime::Guard::observe()?;
+    let mut top = storage_runtime::TopMount::open(&guard)?;
+    let result = prepare_clone(
+        id,
+        &guard.configuration,
+        top.path(),
+        boot::restore_intent()?,
+        &lock,
+        &mut || {
+            guard.recheck()?;
+            top.recheck()?;
+            pacman_lock.recheck()
+        },
+    );
+    top.close()?;
+    pacman_lock.close()?;
+    result
+}
+
+pub(super) fn prepare_clone(
+    id: &str,
+    configuration: &Value,
+    top_path: &Path,
+    intent: Value,
+    lock: &files::Lock,
+    authorize: &mut dyn FnMut() -> Result<()>,
+) -> Result<Value> {
+    authorize()?;
+    let state = State::open(false)?;
+    idle(&state)?;
+    let (point, source) = point(&state, id)?;
+    boot::verify(&point)?;
+    let top = files::directory(top_path, Some(0))?;
+    require(
+        crate::filesystem::observe(top.as_fd())?["filesystem_uuid"]
+            == configuration["filesystem_uuid"],
+        "restore destination belongs to a different filesystem",
+    )?;
+    let interrupted = state.read(super::CURRENT, LIMIT)?.filter(super::pending);
+    let clone = format!("restored-{}", files::random_hex(12)?);
+    let mut receipt = value!({"schema":1,"id":clone,"source":id,"created_boot":operation::boot_id()?,
+        "phase":"intent","boot":intent,"inventory":point["old_sha256"],"interrupted":interrupted.as_ref().map(json::fingerprint).transpose()?});
+    state.write(RECEIPT, &receipt)?;
+    lock.recheck()?;
+    authorize()?;
+    subvolume::snapshot(top.as_fd(), source.as_fd(), &clone, false)?;
+    let clone_path = top_path.join(&clone);
+    let directory = files::directory_relative(&top, Path::new(&clone), Some(0))?;
+    let (observed, readonly) = subvolume::observe(directory.as_fd(), &clone)?;
+    require(
+        !readonly
+            && inventory_digest(&directory)? == point["old_sha256"]
+            && subvolume::containing_identity(directory.as_fd())?["parent_uuid"]
+                == point["snapshot"]["uuid"],
+        "restore clone differs from the original point",
+    )?;
+    receipt["root"] = observed;
+    receipt["phase"] = value!("cloned");
+    state.write(RECEIPT, &receipt)?;
+    let storage = files::read(
+        &clone_path.join("etc/enzimos/storage.json"),
+        LIMIT,
+        Some(0),
+        true,
+    )?;
+    let config = json::decode(&storage, LIMIT)?;
+    require(
+        config["filesystem_uuid"] == configuration["filesystem_uuid"]
+            && config["control_subvol"] == configuration["control_subvol"],
+        "restore snapshot storage or control identity changed",
+    )?;
+    let saved_lock_path = "var/lib/pacman/db.lck";
+    let saved_lock = files::open_relative(&directory, Path::new(saved_lock_path))?.metadata()?;
+    require(
+        saved_lock.is_file()
+            && saved_lock.uid() == 0
+            && saved_lock.nlink() == 1
+            && saved_lock.len() == 0
+            && point["snapshot_lock_inode"] == saved_lock.ino(),
+        "restore clone did not retain the captured package lock",
+    )?;
+    authorize()?;
+    fs::remove_file(clone_path.join(saved_lock_path))?;
+    crate::fallback::normalize(&clone_path, &clone, &config, &directory)?;
+    subvolume::sync(directory.as_fd())?;
+    drop(directory);
+    lock.recheck()?;
+    authorize()?;
+    receipt["publication"] = boot::publish_clone(&receipt, &point, lock)?;
+    receipt["phase"] = value!("boot-ready");
+    state.write(RECEIPT, &receipt)?;
+    authorize()?;
+    let result = boot::try_once(&receipt, "linux", lock)?;
+    Ok(value!({"restore":clone,"source":id,"trial":result}))
+}
+
+pub(super) fn confirm(id: &str) -> Result<Value> {
+    operation::root_only()?;
+    require(super::enabled()?, "managed live update mode disabled")?;
+    crate::recovery_bootstrap::protect_credentials()?;
+    let lock = operation::lock_for_live_update()?;
+    let mut pacman_lock = crate::pacman_lock::PacmanLock::acquire()?;
+    let state = State::open(false)?;
+    let mut record = state
+        .read(RECEIPT, LIMIT)?
+        .ok_or_else(|| Error("no pending restore".into()))?;
+    require(
+        record["phase"] == "boot-ready"
+            && record["id"] == id
+            && record["created_boot"] != operation::boot_id()?,
+        "confirmation requires the requested restored root's first boot",
+    )?;
+    let guard = storage_runtime::Guard::observe()?;
+    let root = guard.root_descriptor()?;
+    let (observed, readonly) = subvolume::observe(root.as_fd(), id)?;
+    let command = files::read_kernel(Path::new("/proc/cmdline"), 65536)?;
+    let marker = format!("enzimos.live-restored={id}");
+    require(
+        !readonly
+            && observed == record["root"]
+            && guard.configuration["root_subvol"] == id
+            && inventory_digest(root)? == record["inventory"]
+            && command
+                .split(|byte| byte.is_ascii_whitespace())
+                .any(|word| word == marker.as_bytes()),
+        "running root is not the verified restore clone",
+    )?;
+    let kernel = crate::namespaces::kernel_release()?;
+    let flavor = ["linux", "linux-lts"]
+        .into_iter()
+        .find(|flavor| record["publication"]["kernels"][flavor] == kernel)
+        .ok_or_else(|| Error("restored kernel does not match the boot publication".into()))?;
+    guard.recheck()?;
+    lock.recheck()?;
+    pacman_lock.recheck()?;
+    let transaction = state.read(super::CURRENT, LIMIT)?;
+    let interrupted = transaction.as_ref().filter(|row| super::pending(row));
+    let interrupted_hash = interrupted
+        .map(json::fingerprint)
+        .transpose()?
+        .map_or(Value::Null, |v| value!(v));
+    let already_recorded = transaction.as_ref().is_some_and(|row| {
+        row["phase"] == "restored"
+            && row["restored_as"] == id
+            && row["interrupted_sha256"] == record["interrupted"]
+    });
+    require(
+        interrupted_hash == record["interrupted"] || already_recorded,
+        "interrupted package receipt changed after restore authorization",
+    )?;
+    boot::promote_clone(&record, flavor, &lock)?;
+    if let Some(mut transaction) = interrupted.cloned() {
+        transaction["phase"] = value!("restored");
+        transaction["result"] = value!("failed-restored");
+        transaction["restored_as"] = value!(id);
+        transaction["interrupted_sha256"] = interrupted_hash;
+        state.write(
+            &format!("{}.json", field(&transaction, "id")?),
+            &transaction,
+        )?;
+        state.write(super::CURRENT, &transaction)?;
+    }
+    record["phase"] = value!("confirmed");
+    state.write(&format!("{id}.json"), &record)?;
+    state.write(RECEIPT, &record)?;
+    pacman_lock.close()?;
+    Ok(value!({"status":"restore-confirmed","id":field(&record, "id")?,"kernel":flavor}))
+}

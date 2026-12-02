@@ -17,7 +17,18 @@ diff --git a/lib/libalpm/hook.c b/lib/libalpm/hook.c
 index 9386959c..426c81ef 100644
 --- a/lib/libalpm/hook.c
 +++ b/lib/libalpm/hook.c
-@@ -660,2 +660,7 @@ int _alpm_hook_run(alpm_handle_t *handle, alpm_hook_when_t when)
+@@ -637,0 +638,10 @@ int _alpm_hook_run(alpm_handle_t *handle, alpm_hook_when_t when)
++		/* The managed publisher builds or retains boot inputs. */
++		if(hook && handle->trans->live_entered &&
++				(!strcmp(hook->name, "10-linux-modules-pre.hook") ||
++				!strcmp(hook->name, "10-linux-modules-post.hook") ||
++				!strcmp(hook->name, "36-systemd-modules-load.hook") ||
++				!strcmp(hook->name, "60-mkinitcpio-remove.hook") ||
++				!strcmp(hook->name, "90-mkinitcpio-install.hook"))) {
++			continue;
++		}
++
+@@ -660,2 +670,7 @@ int _alpm_hook_run(alpm_handle_t *handle, alpm_hook_when_t when)
 -			if(_alpm_hook_run_hook(handle, hook) != 0 && hook->abort_on_fail) {
 -				ret = -1;
 +			if(_alpm_hook_run_hook(handle, hook) != 0) {

@@ -227,6 +227,19 @@ static int affected(alpm_pkg_t *pkg)
 		if(!strncmp(p, "usr/lib/modules/", 16) || !strncmp(p, "usr/lib/firmware/", 17)
 				|| !strncmp(p, "usr/src/", 8) || !strncmp(p, "usr/lib/initcpio/", 17)
 				|| !strncmp(p, "usr/lib/systemd/boot/", 21)
+				|| !strncmp(p, "usr/lib/modprobe.d/", 19)
+				|| !strncmp(p, "usr/lib/modules-load.d/", 23)
+				|| !strncmp(p, "etc/modules-load.d/", 19)
+				|| !strncmp(p, "etc/modprobe.d/", 15)
+				|| !strncmp(p, "etc/initcpio/", 13)
+				|| !strncmp(p, "etc/mkinitcpio", 14)
+				|| !strncmp(p, "etc/crypttab", 12)
+				|| !strcmp(p, "usr/lib/systemd/systemd-udevd")
+				|| !strcmp(p, "usr/bin/lvm") || !strcmp(p, "usr/bin/mdadm")
+				|| !strcmp(p, "usr/bin/pdata_tools")
+				|| !strncmp(p, "usr/lib/libcryptsetup.so", 24)
+				|| !strncmp(p, "usr/lib/libp11-kit.so", 21)
+				|| !strncmp(p, "usr/lib/libpcsclite.so", 22)
 				|| !strncmp(p, "usr/lib/kernel/", 15) || !strncmp(p, "boot/", 5)
 				|| !strcmp(p, "usr/lib/systemd/systemd") || !strcmp(p, "usr/bin/cryptsetup")
 				|| !strcmp(p, "usr/bin/mkinitcpio") || !strcmp(p, "usr/bin/bootctl")
@@ -379,13 +392,14 @@ int _alpm_live_begin(alpm_handle_t *handle)
 		_alpm_log(handle, ALPM_LOG_ERROR, "managed transaction needs a complete, signed upgrade or approved local input\n");
 		return -1;
 	}
-	if(gate(trans, "begin")) {
-		return -1;
-	}
-	/* Normal package hooks can never publish into the live ESP. */
+	/* Keep the writer's original module and firmware mounts. The publisher may
+	 * retain the running release in the initial namespace before commit. */
 	if(unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)
 			|| mount("/boot", "/boot", NULL, MS_BIND, NULL)
 			|| mount(NULL, "/boot", NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL)) {
+		return -1;
+	}
+	if(gate(trans, "begin")) {
 		return -1;
 	}
 	if(use_descriptors(handle) || gate(trans, "enter")) {

@@ -2,6 +2,11 @@
 # SPDX-License-Identifier: MIT
 set -eu
 
+mode=/var/lib/enzimos-control/live-update-mode
+if [[ -e $mode || -L $mode ]]; then
+    exec /usr/lib/enzimos-native/enzimos-live-gate protect
+fi
+
 policy=/var/lib/enzimos-control/secure-boot/config.json
 # The rolling worker gets its own boot directory and never mounts this control subvolume.
 if [[ -e $policy || -L $policy ]]; then

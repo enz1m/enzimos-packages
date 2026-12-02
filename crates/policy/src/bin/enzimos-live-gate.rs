@@ -13,6 +13,15 @@ fn run() -> Result<()> {
         [action] if action == "status" => enzimos_policy::live_update::status()?,
         [action] if action == "protect" => return enzimos_policy::live_update::protect_hook(),
         [action] if action == "check" => enzimos_policy::live_update::check()?,
+        [action, id, flavor] if action == "try-restore-point" => {
+            enzimos_policy::live_update::try_restore_point(id, flavor)?
+        }
+        [action, id] if action == "prepare-restore-point" => {
+            enzimos_policy::live_update::prepare_restore_point(id)?
+        }
+        [action, id] if action == "confirm-restore-point" => {
+            enzimos_policy::live_update::confirm_restore_point(id)?
+        }
         [action, review] if action == "apply" => enzimos_policy::live_update::enqueue(review)?,
         [action, review] if action == "apply-worker" => enzimos_policy::live_update::apply(review)?,
         [action] => return enzimos_policy::live_update::gate(action, io::stdin().lock()),
