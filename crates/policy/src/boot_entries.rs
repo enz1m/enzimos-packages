@@ -71,16 +71,31 @@ pub fn menu(text: &str) -> Result<Menu> {
     let mut entries: Vec<Entry> = Vec::new();
     let mut seen = BTreeSet::new();
     let mut defaults = Vec::new();
+    let mut parents: Vec<(&str, bool)> = Vec::new();
     for line in text.split_inclusive('\n') {
-        if let Some(title) = line.strip_prefix('/') {
-            let title = title.trim();
+        if line.starts_with('/') {
+            let depth = line.bytes().take_while(|byte| *byte == b'/').count();
+            let raw = line[depth..].trim();
+            let (name, expanded) = raw
+                .strip_prefix('+')
+                .map_or((raw, false), |name| (name, true));
             require(
-                !title.is_empty() && !title.starts_with('/') && seen.insert(title.to_owned()),
-                "nested or duplicate BIOS entry",
+                !name.is_empty()
+                    && depth <= parents.len() + 1
+                    && (depth == 1 || parents[depth - 2].1),
+                "invalid or collapsed BIOS group",
             )?;
+            parents.truncate(depth - 1);
+            parents.push((name, expanded));
+            let title = parents
+                .iter()
+                .map(|(name, _)| *name)
+                .collect::<Vec<_>>()
+                .join("/");
+            require(seen.insert(title.clone()), "duplicate BIOS entry")?;
             require(entries.len() < 256, "BIOS menu entry bound")?;
             entries.push(Entry {
-                title: title.into(),
+                title,
                 text: line.into(),
             });
         } else if let Some(entry) = entries.last_mut() {
@@ -91,23 +106,30 @@ pub fn menu(text: &str) -> Result<Menu> {
         if let Some(raw) = line.strip_prefix("default_entry:") {
             let raw = raw.trim();
             require(
-                !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()),
+                !raw.is_empty() && !raw.chars().any(char::is_control),
                 "ambiguous BIOS default",
             )?;
-            defaults.push(
-                raw.parse::<usize>()
-                    .map_err(|_| Error("BIOS default bound".into()))?,
-            );
+            defaults.push(raw);
         }
     }
-    require(
-        defaults.len() == 1 && defaults[0] > 0 && defaults[0] <= entries.len(),
-        "ambiguous BIOS default",
-    )?;
+    require(defaults.len() == 1, "ambiguous BIOS default")?;
+    let selector = defaults[0];
+    let selected = if selector.bytes().all(|byte| byte.is_ascii_digit()) {
+        selector
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0 && *n <= entries.len())
+    } else {
+        entries
+            .iter()
+            .position(|entry| entry.title == selector)
+            .map(|index| index + 1)
+    }
+    .ok_or_else(|| Error("ambiguous BIOS default".into()))?;
     Ok(Menu {
         header,
         entries,
-        selected: defaults[0],
+        selected,
     })
 }
 /// Index of the single BIOS entry titled `title`.

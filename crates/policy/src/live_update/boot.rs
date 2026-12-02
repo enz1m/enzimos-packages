@@ -117,6 +117,25 @@ fn observe_selector(volume: &Volume) -> Result<Value> {
     if uefi {
         boot_next_absent()?;
     }
+    if !uefi {
+        let version = operation::query(
+            "/usr/bin/pacman",
+            &["-Q", "limine"],
+            Duration::from_secs(10),
+            4096,
+            &[0],
+        )?;
+        let version =
+            std::str::from_utf8(&version).map_err(|_| Error("Limine version encoding".into()))?;
+        require(
+            version
+                .strip_prefix("limine ")
+                .and_then(|v| v.split('.').next())
+                .and_then(|v| v.parse::<u32>().ok())
+                .is_some_and(|major| major >= 12),
+            "grouped restore points require Limine 12 or newer",
+        )?;
+    }
     let selector = if uefi { LOADER } else { LIMINE };
     let bios = &texts[LIMINE];
     let recovery =
@@ -216,6 +235,44 @@ fn title(date: &str, id: &str, flavor: &str) -> String {
     format!("enzimOS restore point {date} UTC ({kernel}, {suffix})")
 }
 
+const BIOS_RESTORE_GROUP: &str = "Restore points";
+
+fn append_bios_date(original: &str, body: &str) -> Result<String> {
+    let menu = boot_entries::menu(original)?;
+    let count = menu.entries.len();
+    let member = format!("{BIOS_RESTORE_GROUP}/");
+    let group = menu
+        .entries
+        .iter()
+        .position(|entry| entry.title == BIOS_RESTORE_GROUP);
+    let at = group.map_or(count, |index| {
+        menu.entries
+            .iter()
+            .enumerate()
+            .skip(index + 1)
+            .find(|(_, entry)| !entry.title.starts_with(&member))
+            .map_or(count, |(position, _)| position)
+    });
+    let mut text = menu.header;
+    for (index, entry) in menu.entries.into_iter().enumerate() {
+        if index == at {
+            text.push_str(body);
+        }
+        text.push_str(&entry.text);
+    }
+    text = text.trim_end().to_owned();
+    text.push('\n');
+    if group.is_none() {
+        text.push_str(&format!("/+{BIOS_RESTORE_GROUP}\n"));
+        text.push_str(body);
+    } else if at == count {
+        text.push_str(body);
+    }
+    let inserted = 1 + FLAVORS.len();
+    let selected = menu.selected + usize::from(at < menu.selected) * inserted;
+    recovery_boot::replace_default(&text, "default_entry: ", &selected.to_string())
+}
+
 type BootInput = (String, fs::File, u64, String);
 
 pub(super) struct Stage {
@@ -281,7 +338,7 @@ impl Stage {
         let owner = crate::secure_owner_source::Owner::observe()?;
         if let Some(material) = owner.material() {
             let kernels = update_plan::installed_kernels()?;
-            crate::secure_modules::sign_installed(root, &kernels, material, &mut || {
+            crate::secure_modules::sign_live(root, &kernels, material, &mut || {
                 lock.recheck()?;
                 owner.recheck()
             })?;
@@ -389,8 +446,8 @@ pub(super) fn publish(record: &Value, snapshot: &fs::File, lock: &files::Lock) -
     let kernels = stage.kernels;
     let signed = crate::secure_boot::configured()?;
     let bios_before = super::field(intent, "bios_before")?;
-    let mut bios = bios_before.trim_end().to_owned();
-    bios.push('\n');
+    let bios_date = format!("{date} UTC ({})", id.rsplit('-').next().unwrap_or(id));
+    let mut bios_entries = format!("//+{bios_date}\n");
     let mut entries = value!({});
     let uefi = intent["uefi"] == true;
     for flavor in FLAVORS {
@@ -404,11 +461,17 @@ pub(super) fn publish(record: &Value, snapshot: &fs::File, lock: &files::Lock) -
             );
             entries[flavor] = write_signed(&volume, &name, None, &entry, &mut artifacts, lock)?;
         } else {
+            let name = if flavor == "linux" {
+                "Linux"
+            } else {
+                "Linux LTS"
+            };
             let body = format!(
-                "/{title}\n    protocol: linux\n    path: boot():{kernel}\n    module_path: boot():{initrd}\n    cmdline: {options}\n"
+                "///{name}\n    protocol: linux\n    path: boot():{kernel}\n    module_path: boot():{initrd}\n    cmdline: {options}\n"
             );
-            bios.push_str(&body);
-            entries[flavor] = value!({"name":title,"sha256":json::sha256(body.as_bytes())});
+            bios_entries.push_str(&body);
+            entries[flavor] = value!({"name":format!("{BIOS_RESTORE_GROUP}/{bios_date}/{name}"),
+                "sha256":json::sha256(body.as_bytes())});
         }
     }
     let selector = super::field(intent, "selector")?;
@@ -419,11 +482,11 @@ pub(super) fn publish(record: &Value, snapshot: &fs::File, lock: &files::Lock) -
             recovery_boot::replace_default(before, "default ", &efi_entry(id, "linux"))?,
         )
     } else {
-        boot_entries::menu(&bios)?;
+        let bios = append_bios_date(bios_before, &bios_entries)?;
+        let name = super::field(&entries["linux"], "name")?;
+        let selected = recovery_boot::replace_default(&bios, "default_entry: ", name)?;
+        boot_entries::menu(&selected)?;
         write(&volume, LIMINE, Some(bios_before), &bios, lock)?;
-        let number = boot_entries::number(&bios, &title(&date, id, "linux"))?;
-        let selected =
-            recovery_boot::replace_default(&bios, "default_entry: ", &number.to_string())?;
         (bios, selected)
     };
     require(
@@ -766,6 +829,26 @@ options {options}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adds_a_date_without_moving_the_existing_bios_default() {
+        let original = "default_entry: 4\n/normal\n/+Restore points\n//+older\n/previous\n";
+        let entries = "//+newer\n///Linux\n///Linux LTS\n";
+        let published = append_bios_date(original, entries).unwrap();
+        let menu = boot_entries::menu(&published).unwrap();
+        assert_eq!(menu.entries[menu.selected - 1].title, "previous");
+        let selected = recovery_boot::replace_default(
+            &published,
+            "default_entry: ",
+            "Restore points/newer/Linux LTS",
+        )
+        .unwrap();
+        let menu = boot_entries::menu(&selected).unwrap();
+        assert_eq!(
+            menu.entries[menu.selected - 1].title,
+            "Restore points/newer/Linux LTS"
+        );
+    }
 
     #[test]
     fn preview_binds_readonly_snapshot_and_disables_shared_mounts() {

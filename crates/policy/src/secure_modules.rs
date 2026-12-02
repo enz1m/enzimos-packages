@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
-//! Module signatures for the package-owned NVIDIA modules and the IPTS DKMS build.
+//! Owner signatures for external modules installed by the package transaction.
 use crate::{generation_stage, identity, operation, secure_boot::Material};
 use enzimos_platform::{Error, Result, files, json, mount_identity, require};
-use std::{fs::File, io::Read, os::fd::AsFd, path::Path};
+use std::{collections::BTreeSet, fs::File, io::Read, os::fd::AsFd, path::Path};
 
 const LIMIT: usize = 32 * 1024 * 1024;
 const MARKER: &[u8] = b"~Module signature appended~\n";
@@ -51,10 +51,10 @@ fn sign(body: &[u8], owner: &Material) -> Result<Vec<u8>> {
     Ok(signed)
 }
 
-fn sign_set(
+fn sign_set<'a>(
     root: &File,
     directory: &Path,
-    names: &[&str],
+    names: impl IntoIterator<Item = &'a str>,
     owner: &Material,
     authorize: &mut dyn FnMut() -> Result<()>,
 ) -> Result<()> {
@@ -113,6 +113,34 @@ fn sign_set(
     authorize()
 }
 
+fn dkms_modules(root: &File, directory: &Path) -> Result<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    let Some(parent) = files::optional_directory_relative(root, directory, Some(0))? else {
+        return Ok(names);
+    };
+    require(
+        mount_identity::id(parent.as_fd(), true)? == mount_identity::id(root.as_fd(), true)?,
+        "DKMS module directory crosses another mount",
+    )?;
+    for filename in files::directory_names(&parent, 1024)? {
+        let filename = filename
+            .into_string()
+            .map_err(|_| Error("DKMS module filename encoding".into()))?;
+        if let Some(name) = filename
+            .strip_suffix(".ko.zst")
+            .or_else(|| filename.strip_suffix(".ko"))
+        {
+            names.insert(identity::safe_id(name)?.to_owned());
+        } else {
+            require(
+                !filename.contains(".ko."),
+                "unsupported DKMS module compression",
+            )?;
+        }
+    }
+    Ok(names)
+}
+
 /// Sign the supported external modules for both kernels in a prepared root.
 ///
 /// # Errors
@@ -122,6 +150,25 @@ pub fn sign_installed(
     root: &File,
     kernels: &serde_json::Value,
     owner: &Material,
+    authorize: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    sign_external(root, kernels, owner, false, authorize)
+}
+
+pub(crate) fn sign_live(
+    root: &File,
+    kernels: &serde_json::Value,
+    owner: &Material,
+    authorize: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    sign_external(root, kernels, owner, true, authorize)
+}
+
+fn sign_external(
+    root: &File,
+    kernels: &serde_json::Value,
+    owner: &Material,
+    include_dkms: bool,
     authorize: &mut dyn FnMut() -> Result<()>,
 ) -> Result<()> {
     operation::root_only()?;
@@ -134,11 +181,20 @@ pub fn sign_installed(
     for (flavor, nvidia) in [("linux", "nvidia-open"), ("linux-lts", "nvidia-open-lts")] {
         let release = identity::safe_id(json::string(&kernels[flavor])?)?;
         let modules = Path::new("usr/lib/modules").join(release);
+        let directory = modules.join("updates/dkms");
+        let mut dkms = if include_dkms {
+            dkms_modules(root, &directory)?
+        } else {
+            BTreeSet::new()
+        };
         if installed("enzimos-ipts-dkms") {
+            dkms.insert("ipts".into());
+        }
+        if !dkms.is_empty() {
             sign_set(
                 root,
-                &modules.join("updates/dkms"),
-                &["ipts"],
+                &directory,
+                dkms.iter().map(String::as_str),
                 owner,
                 authorize,
             )?;
@@ -147,7 +203,7 @@ pub fn sign_installed(
             sign_set(
                 root,
                 &modules.join("extramodules"),
-                NVIDIA,
+                NVIDIA.iter().copied(),
                 owner,
                 authorize,
             )?;

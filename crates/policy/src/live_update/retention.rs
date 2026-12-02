@@ -143,12 +143,15 @@ impl Plan {
             let body = &texts[MENU];
             let parsed = boot_entries::menu(body)?;
             let selected = &parsed.entries[parsed.selected - 1].title;
+            let name = field(&entries["linux"], "name")?;
+            let group = name.rsplit_once('/').map(|(group, _)| group);
             let kept = parsed
                 .entries
                 .iter()
                 .filter(|entry| {
                     entries["linux"]["name"] != entry.title
                         && entries["linux-lts"]["name"] != entry.title
+                        && group != Some(entry.title.as_str())
                 })
                 .collect::<Vec<_>>();
             let Some(number) = kept.iter().position(|entry| &entry.title == selected) else {
