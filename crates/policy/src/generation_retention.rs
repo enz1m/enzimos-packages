@@ -9,6 +9,7 @@ use crate::{
     boot_retirement_plan::{self, RunningVersion},
     catalog, control_registry, filesystem, operation,
     recovery_journal::Records,
+    rolling_update::{self, Source},
     storage_runtime,
     storage_runtime::Guard,
     transition_idle, update_apply_record,
@@ -109,7 +110,22 @@ pub(crate) fn transient_blocker(
     }
     None
 }
+/// The generation named by the TUF worker's last receipt. Only a TUF update
+/// uses it as its boot source, so a receipt left behind by a move to rolling
+/// updates protects nothing.
 fn last_update_generation() -> Result<Option<String>> {
+    receipt_generation(rolling_update::source().ok(), tuf_receipt_generation)
+}
+fn receipt_generation(
+    source: Option<Source>,
+    read: impl FnOnce() -> Result<Option<String>>,
+) -> Result<Option<String>> {
+    if source == Some(Source::Rolling) {
+        return Ok(None);
+    }
+    read()
+}
+fn tuf_receipt_generation() -> Result<Option<String>> {
     let state = files::directory(Path::new(operation::STATE), Some(0))?;
     let Some(file) = files::optional_relative(&state, Path::new("last-update.json"))? else {
         return Ok(None);
@@ -549,6 +565,31 @@ fn empty(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tuf_receipt_protects_nothing_after_the_move_to_rolling_updates() {
+        let tuf = "api-11111111111111111111111111111111";
+        let generations = value!({
+            (tuf): {"ordinal":1,"state":"ready","first_confirmation":{"kernel":"linux"}},
+            (format!("old-{tuf}")): {"ordinal":2,"state":"ready","first_confirmation":null},
+            "old-api-22222222222222222222222222222222": {"ordinal":3,"state":"ready","first_confirmation":null},
+            "api-22222222222222222222222222222222": {"ordinal":4,"state":"ready","first_confirmation":{"kernel":"linux"}},
+        });
+        let offered = |source| {
+            let protected = receipt_generation(source, || Ok(Some(tuf.to_owned())))
+                .unwrap()
+                .into_iter()
+                .collect();
+            candidates(&generations, &protected, None).unwrap()
+        };
+        assert_eq!(
+            offered(Some(Source::Rolling)),
+            [tuf.to_owned(), format!("old-{tuf}")]
+        );
+        for source in [Some(Source::Tuf), Some(Source::Migration), None] {
+            assert_eq!(offered(source), [format!("old-{tuf}")]);
+        }
+    }
 
     #[test]
     fn a_new_install_can_reclaim_the_abandoned_pair() {
