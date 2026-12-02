@@ -102,6 +102,68 @@ pub fn confirm_trial(lock: &files::Lock) -> Result<Value> {
     Ok(no_trial)
 }
 
+/// Arm the next restart to try published `generation` and write its receipt,
+/// the steps its stopped job did not reach. `None` after a restart since
+/// `boot_id`, when the boot selection is no longer the job's to make.
+///
+/// # Errors
+///
+/// Fails when the publication is not a complete rolling trial or the boot
+/// trial cannot be armed.
+pub(crate) fn finish_published(
+    guard: &Guard,
+    generation: &str,
+    boot_id: &str,
+    source: &str,
+    lock: &files::Lock,
+) -> Result<Option<&'static str>> {
+    lock.recheck()?;
+    if operation::boot_id()? != boot_id {
+        return Ok(None);
+    }
+    require(
+        matches!(source, "rolling" | "migration"),
+        "rolling update source",
+    )?;
+    let publications =
+        files::directory_relative(guard.control(), Path::new("boot-publications"), Some(0))?;
+    let file = files::open_relative(&publications, Path::new(&format!("{generation}.json")))?;
+    let record = json::decode(&files::read_file(&file, 65536, Some(0), true)?, 65536)?;
+    crate::generation_publication::validate(&record, generation)?;
+    require(
+        record["phase"] == "complete" && record["rolling_trial"] == true,
+        "published rolling trial required",
+    )?;
+    let volume = Volume::observe()?;
+    volume.writable()?;
+    let uefi = crate::rolling_boot::predecessor(
+        text(&guard.configuration, "root_subvol")?,
+        &volume,
+        &root_rebind_boot::texts(&volume)?,
+    )?;
+    if uefi {
+        crate::rolling_boot::arm(generation, &volume)?;
+    }
+    let status = if uefi {
+        "prepared-not-rebooted"
+    } else {
+        "prepared-manual-boot"
+    };
+    lock.recheck()?;
+    let receipt = value!({"schema":1,"source":source,"generation":generation,"boot_id":boot_id,
+        "status":status});
+    files::atomic_relative_retained(
+        guard.control(),
+        Path::new(RESULT),
+        &json::canonical(&receipt)?,
+        0o600,
+        Some(0),
+        true,
+        8192,
+    )?;
+    Ok(Some(status))
+}
+
 /// Construct a review bound to the currently eligible rolling check.
 ///
 /// # Errors
@@ -661,6 +723,11 @@ fn retain_predecessor(
         "ownership":"not-established"});
     let mut top = TopMount::open(guard)?;
     let root = files::directory_relative(top.directory()?, Path::new(name), Some(0))?;
+    crate::update_interruption::drop_staging_copies(&root, &mut || {
+        authorize()?;
+        lock.recheck()?;
+        guard.recheck()
+    })?;
     let source = generation_stage::Stage::observe(
         &boot,
         &fallback_id,
@@ -768,6 +835,7 @@ fn prepare_generation(
             lock.recheck()?;
             guard.recheck()
         };
+        crate::update_interruption::drop_staging_copies(&root, &mut checkpoint)?;
         let mut command = vec![
             check.transaction_path(),
             "commit",
@@ -1015,6 +1083,11 @@ pub fn apply(
                 &Error(crate::update_interruption::REVIEW_REQUIRED.into()),
             );
         }
+    }
+    // Frees the two catalog slots this update takes; its own started row is exempt.
+    if let Some(request) = id.strip_prefix("api-") {
+        let _own = crate::boot_backend_references::OwnUpdate::enter(request)?;
+        crate::generation_retention::before_update_locked(lock, authorize);
     }
     // Nothing has changed yet: a refusal here is a known failure, not an
     // uncertain result that blocks the next attempt.

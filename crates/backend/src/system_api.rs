@@ -106,6 +106,9 @@ impl Api<Native> {
         if let Err(error) = store.reconcile_legacy_tuf() {
             eprintln!("enzimos-system-backend: legacy TUF reconciliation: {error}");
         }
+        if let Err(error) = store.settle_interrupted_updates() {
+            eprintln!("enzimos-system-backend: interrupted update reconciliation: {error}");
+        }
         let original = std::sync::Arc::clone(&provider);
         let history_guard: super::history_jobs::Guard = Box::new(move || original.recheck());
         let history = super::jobs::JobStore::open(
@@ -416,10 +419,10 @@ impl<P: Provider> Handler for Api<P> {
     }
 }
 
-#[path = "system_disk_unlock.rs"]
-mod disk_unlock;
 #[path = "system_appearance.rs"]
 mod appearance;
+#[path = "system_disk_unlock.rs"]
+mod disk_unlock;
 #[path = "system_recovery.rs"]
 mod recovery;
 #[path = "system_remote_share.rs"]

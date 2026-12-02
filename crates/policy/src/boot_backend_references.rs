@@ -11,6 +11,40 @@ use std::{
     path::Path,
 };
 const FOLDER: &str = "backend-operations";
+static OWN_UPDATE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// While alive, the started row of update job `request_id` does not refuse
+/// boot retirement: that update is the caller running this retention.
+pub struct OwnUpdate(());
+impl OwnUpdate {
+    /// Exempt the started row of update job `request_id` until dropped.
+    ///
+    /// # Errors
+    ///
+    /// Fails for an invalid identifier or when another exemption is active.
+    pub fn enter(request_id: &str) -> Result<Self> {
+        require(hex(request_id, 32), "update request identifier")?;
+        let mut own = OWN_UPDATE
+            .lock()
+            .map_err(|_| Error("own update exemption state".into()))?;
+        require(own.is_none(), "own update exemption already active")?;
+        *own = Some(request_id.to_owned());
+        Ok(Self(()))
+    }
+}
+impl Drop for OwnUpdate {
+    fn drop(&mut self) {
+        if let Ok(mut own) = OWN_UPDATE.lock() {
+            *own = None;
+        }
+    }
+}
+fn own_update(row: &Value) -> bool {
+    row["operation"] == "update-apply"
+        && matches!(row["state"].as_str(), Some("queued" | "running"))
+        && OWN_UPDATE
+            .lock()
+            .is_ok_and(|own| own.as_deref().is_some_and(|id| row["request_id"] == id))
+}
 const MAX: usize = 8192;
 fn hex(s: &str, n: usize) -> bool {
     s.len() == n
@@ -214,7 +248,7 @@ impl<'g> Observation<'g> {
                 matches!(
                     row["state"].as_str(),
                     Some("planned" | "completed" | "cancelled")
-                ),
+                ) || own_update(row),
                 "unfinished backend operation prevents boot retirement",
             )?;
             if row["state"] != "cancelled" {
@@ -238,5 +272,32 @@ impl<'g> Observation<'g> {
         Ok(
             value!({"directory":self.epoch,"lock":self.lock_epoch,"records":records,"retirement_authorized":false}),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_entered_update_row_is_exempt_while_it_runs() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let row = |operation: &str, state: &str, request: &str| value!({"operation":operation,"state":state,"request_id":request});
+        assert!(!own_update(&row("update-apply", "running", id)));
+        {
+            let _own = OwnUpdate::enter(id).unwrap();
+            assert!(OwnUpdate::enter(id).is_err());
+            assert!(own_update(&row("update-apply", "running", id)));
+            assert!(own_update(&row("update-apply", "queued", id)));
+            assert!(!own_update(&row("update-apply", "uncertain", id)));
+            assert!(!own_update(&row("backup-create", "running", id)));
+            assert!(!own_update(&row(
+                "update-apply",
+                "running",
+                "fedcba9876543210fedcba9876543210"
+            )));
+        }
+        assert!(!own_update(&row("update-apply", "running", id)));
+        assert!(OwnUpdate::enter("not-a-request").is_err());
     }
 }

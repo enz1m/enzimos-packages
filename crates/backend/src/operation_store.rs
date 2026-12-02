@@ -474,6 +474,8 @@ impl<G: Fn() -> Result<()>> Store<G> {
 }
 
 #[cfg(feature = "update-worker")]
+mod interrupted_update;
+#[cfg(feature = "update-worker")]
 mod legacy_tuf;
 #[cfg(test)]
 mod tests;
@@ -705,6 +707,55 @@ impl<G: Fn() -> Result<()>> Store<G> {
             }
         }
         Ok(())
+    }
+
+    /// Complete uncertain rolling update jobs whose outcome is now known, since
+    /// an uncertain row refuses every boot and Root retirement. Rows stay while
+    /// another operation holds the lock.
+    pub(crate) fn settle_interrupted_updates(&mut self) -> Result<()> {
+        use enzimos_policy::{operation, update_interruption};
+        let candidates = self
+            .epochs
+            .iter()
+            .filter(|(_, entry)| interrupted_update::candidate(&entry.body))
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let Some(lock) = operation::try_lock()? else {
+            return Ok(());
+        };
+        for id in candidates {
+            let observation = &self.epochs[&id].body["plan"]["observation"];
+            let Some(settled) = update_interruption::settle_locked(
+                &lock,
+                &format!("api-{id}"),
+                json::string(&observation["boot_id"])?,
+                json::string(&observation["source"])?,
+            )?
+            else {
+                continue;
+            };
+            lock.recheck()?;
+            self.settle_interrupted_update(&id, settled)?;
+            eprintln!("enzimos-system-backend: interrupted update job {id} ended as {settled:?}");
+        }
+        Ok(())
+    }
+
+    fn settle_interrupted_update(
+        &mut self,
+        id: &str,
+        settled: enzimos_policy::update_interruption::Settled,
+    ) -> Result<()> {
+        let before = self.epochs[id].body.clone();
+        let Some(next) = interrupted_update::resolved(&before, settled)? else {
+            return Ok(());
+        };
+        self.publish_with_transition(id, next, |original, _| {
+            require(original == &before, "interrupted update job changed")
+        })
     }
 
     fn reconcile_legacy_tuf_receipt(

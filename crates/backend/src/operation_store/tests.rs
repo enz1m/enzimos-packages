@@ -180,3 +180,84 @@ fn reconciles_only_the_matching_legacy_tuf_refusal_once() {
             .is_err()
     );
 }
+
+#[test]
+fn settles_an_interrupted_rolling_update_once_with_its_known_outcome() {
+    use enzimos_policy::update_interruption::Settled;
+    let _fork_guard = crate::LOCK_FIXTURE_GUARD.lock().unwrap();
+    let temp = protected_temp();
+    let owner = enzimos_platform::process_identity::effective_uid();
+    let mut store = Store::open_owned(temp.path(), owner, || Ok(())).unwrap();
+    let observation = value!({
+        "schema":1,"source":"rolling","boot_id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        "rolling_review":{"status":"available","sha256":"c".repeat(64)},
+        "storage":{"root_subvol":"enzimos-root"}
+    });
+    let plan = |observation: Value| {
+        move || {
+            Ok(
+                value!({"schema":1,"operation":"update-apply","selection":null,
+            "request_id":ID,"observation":observation}),
+            )
+        }
+    };
+    let planned = store
+        .plan(ID, owner, "update-apply", plan(observation))
+        .unwrap();
+    let digest = planned["plan_sha256"].as_str().unwrap().to_owned();
+    // A planned or running job is not settled: only one that stopped is.
+    store
+        .settle_interrupted_update(ID, Settled::Stopped)
+        .unwrap();
+    assert_eq!(store.status(ID, owner).unwrap(), planned);
+    for (state, progress) in [
+        ("queued", "queued"),
+        ("running", "finishing"),
+        ("uncertain", "finishing"),
+    ] {
+        store
+            .advance(ID, owner, &digest, state, progress, Value::Null)
+            .unwrap();
+    }
+    let uncertain = store.status(ID, owner).unwrap();
+    assert!(interrupted_update::candidate(&uncertain));
+    // The ordinary transition never leaves uncertainty.
+    let stopped = interrupted_update::resolved(&uncertain, Settled::Stopped)
+        .unwrap()
+        .unwrap();
+    assert!(store.publish(ID, stopped.clone()).is_err());
+
+    store
+        .settle_interrupted_update(ID, Settled::Stopped)
+        .unwrap();
+    let settled = store.status(ID, owner).unwrap();
+    assert_eq!(settled, stopped);
+    assert_eq!(settled["state"], "completed");
+    assert_eq!(settled["result"]["status"], "failed-no-change");
+    assert_eq!(settled["result"]["generation"], format!("api-{ID}"));
+    // A completed row is history: settling again changes nothing.
+    let identity = store.epochs[ID].identity;
+    store
+        .settle_interrupted_update(ID, Settled::Prepared("prepared-not-rebooted"))
+        .unwrap();
+    assert_eq!(store.epochs[ID].identity, identity);
+    drop(store);
+    let store = Store::open_owned(temp.path(), owner, || Ok(())).unwrap();
+    assert_eq!(store.status(ID, owner).unwrap(), stopped);
+
+    for status in ["prepared-not-rebooted", "prepared-manual-boot"] {
+        let prepared = interrupted_update::resolved(&uncertain, Settled::Prepared(status))
+            .unwrap()
+            .unwrap();
+        assert_eq!(prepared["result"]["status"], status);
+        assert_eq!(prepared["result"]["reboot_requested"], false);
+    }
+    // Other operations and the TUF source keep their own reconciliation.
+    let mut tuf = uncertain.clone();
+    tuf["plan"]["observation"]["source"] = value!("tuf-cohort");
+    let mut backup = uncertain;
+    backup["operation"] = value!("backup-create");
+    for other in [tuf, backup] {
+        assert!(!interrupted_update::candidate(&other));
+    }
+}

@@ -170,6 +170,12 @@ impl<P: Provider> Jobs<P> {
             Err(e) if e.0 == "job-not-found" => (),
             Err(e) => return Err(e),
         }
+        // An uncertain update row refuses the retention this plan runs.
+        if matches!(request.operation, "update-apply" | "update-recovery")
+            && let Err(error) = lock(&self.ledger)?.settle_interrupted_updates()
+        {
+            eprintln!("enzimos-system-backend: interrupted update reconciliation: {error}");
+        }
         // A provider can wait for a bounded vendor query without holding the
         // ledger mutex. A racing same-id plan is compared again below.
         let references = if super::operation_store::retirement_operation(request.operation) {

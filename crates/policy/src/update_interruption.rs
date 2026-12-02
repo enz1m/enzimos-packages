@@ -30,6 +30,8 @@ use std::{
 pub const REVIEW_REQUIRED: &str = "interrupted-change-needs-review";
 const PUBLICATIONS: &str = "boot-publications";
 const BIRTHS: &str = "root-births";
+// The receipt a rolling update writes last, after arming its next restart.
+const RECEIPT: &str = "rolling-apply.json";
 const TOP: &str = "/run/enzimos/root-birth-top";
 const STAGED_ROOT: &str = "/run/enzimos/rolling-root-";
 /// Private staging an update removes when it ends normally: `(parent, prefix)`.
@@ -261,6 +263,97 @@ pub fn review_locked(lock: &files::Lock) -> Result<Option<Value>> {
     require(observed.unrecognized.is_empty(), REVIEW_REQUIRED)?;
     observed.guard.recheck()?;
     Ok(Some(observed.review()?))
+}
+
+/// Remove copies of update staging from `root`, a snapshot taken while an
+/// update ran; in a new version they would look like an interrupted update.
+///
+/// # Errors
+///
+/// Fails when a copy is not a root-owned staging tree on the snapshot or its
+/// removal fails.
+pub(crate) fn drop_staging_copies(
+    root: &File,
+    authorize: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    for (parent, prefix) in STAGING {
+        let relative = Path::new(parent.trim_start_matches('/'));
+        let Some(directory) = files::optional_directory_relative(root, relative, Some(0))? else {
+            continue;
+        };
+        for name in files::directory_names(&directory, 4096)? {
+            if let Some(name) = name.to_str().filter(|n| n.starts_with(prefix)) {
+                crate::generation_retention::remove_staging_tree(&directory, name, authorize)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// How a rolling update attempt ended after its backend job stopped without
+/// recording a result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settled {
+    /// Its new generation was published and can be started: the status is
+    /// `prepared-not-rebooted` when the next restart tries it, otherwise
+    /// `prepared-manual-boot` (it is started from the boot menu).
+    Prepared(&'static str),
+    /// It stopped before publishing its new generation. Whatever it left is
+    /// discarded by Clean up or the next install, never resumed.
+    Stopped,
+}
+
+/// How the rolling update that would publish `generation` ended, or `None`
+/// while an unrecognized remainder needs review.
+///
+/// It published exactly when `generation` is a ready catalog row with a
+/// complete boot publication. In the boot `boot_id` that ran it, a published
+/// update whose job stopped before its receipt is finished here.
+///
+/// # Errors
+///
+/// Fails when the control records cannot be read or the update cannot be
+/// finished.
+pub fn settle_locked(
+    lock: &files::Lock,
+    generation: &str,
+    boot_id: &str,
+    source: &str,
+) -> Result<Option<Settled>> {
+    lock.recheck()?;
+    require(
+        generation.starts_with("api-") && recognized(generation),
+        "rolling update generation name",
+    )?;
+    let observed = Observed::read()?;
+    if !observed.unrecognized.is_empty() {
+        return Ok(None);
+    }
+    let publication =
+        control_registry::read(&observed.guard, PUBLICATIONS, 128, journal::validate)?
+            .remove(generation);
+    let published = observed.catalog["generations"][generation]["state"] == "ready"
+        && publication.is_some_and(|row| row["phase"] == "complete");
+    if !published {
+        return Ok(Some(Settled::Stopped));
+    }
+    let receipt = match files::optional_relative(observed.guard.control(), Path::new(RECEIPT))? {
+        Some(file) => json::decode(&files::read_file(&file, 8192, Some(0), true)?, 8192)?,
+        None => Value::Null,
+    };
+    let status = if receipt["generation"] == generation {
+        if receipt["status"] == "prepared-not-rebooted" {
+            "prepared-not-rebooted"
+        } else {
+            "prepared-manual-boot"
+        }
+    } else {
+        crate::rolling_apply::finish_published(&observed.guard, generation, boot_id, source, lock)?
+            .unwrap_or("prepared-manual-boot")
+    };
+    observed.guard.recheck()?;
+    lock.recheck()?;
+    Ok(Some(Settled::Prepared(status)))
 }
 
 /// Discard the reviewed interrupted update.
