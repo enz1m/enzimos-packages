@@ -14,6 +14,7 @@ use std::{collections::BTreeMap, path::Path, time::Duration};
 
 const LOADER: &str = "loader/loader.conf";
 const BIOS: &str = "limine/limine.conf";
+pub(crate) const DEFAULT_MISMATCH: &str = "boot-default-mismatch";
 
 fn variable(name: &str) -> Result<String> {
     boot_entries::efi_string(&files::read_kernel(
@@ -43,7 +44,7 @@ fn require_root(options: &str, root: &str) -> Result<()> {
                 .iter()
                 .any(|prefix| word.starts_with(prefix))
             }),
-        "the boot default must name the running system before staging a rolling trial",
+        DEFAULT_MISMATCH,
     )
 }
 
@@ -316,7 +317,12 @@ mod tests {
     #[test]
     fn rejects_a_foreign_or_recovery_predecessor() {
         assert!(require_root("rootflags=subvol=enzimos-root", "enzimos-root").is_ok());
-        assert!(require_root("rootflags=subvol=other", "enzimos-root").is_err());
+        assert_eq!(
+            require_root("rootflags=subvol=other", "enzimos-root")
+                .unwrap_err()
+                .0,
+            DEFAULT_MISMATCH,
+        );
         assert!(
             require_root(
                 "rootflags=subvol=enzimos-root enzimos.recovery=yes",

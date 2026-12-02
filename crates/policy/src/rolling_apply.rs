@@ -1071,6 +1071,7 @@ fn stage_failed(id: &str, error: Error) -> Result<Value> {
 
 fn failed_before_publication(id: &str, error: &Error) -> Result<Value> {
     let message = enzimos_platform::diagnostic::bounded(&error.0);
+    eprintln!("rolling update {id} stopped before publication: {message}");
     let source = rolling_update::source()?;
     rolling_update::write_status(
         &value!({"schema":1,"source":source.name(),"status":"failed",
@@ -1154,11 +1155,13 @@ pub fn apply(
     // rebinding the original root, so the original entry stays available.
     let volume = Volume::observe()?;
     volume.writable()?;
-    crate::rolling_boot::predecessor(
+    if let Err(error) = crate::rolling_boot::predecessor(
         text(&guard.configuration, "root_subvol")?,
         &volume,
         &root_rebind_boot::texts(&volume)?,
-    )?;
+    ) {
+        return failed_before_publication(id, &error);
+    }
     let catalog = catalog::Transaction::begin()?;
     if json::object(&catalog.data["generations"])?.len() + 2
         > crate::update_resources::BOOT_GENERATIONS
