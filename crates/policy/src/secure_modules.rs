@@ -51,6 +51,11 @@ fn sign(body: &[u8], owner: &Material) -> Result<Vec<u8>> {
     Ok(signed)
 }
 
+fn compress_for_kmod(module: &[u8]) -> Result<Vec<u8>> {
+    // libkmod uses the frame's recorded size to allocate the output buffer.
+    Ok(zstd::bulk::compress(module, 3)?)
+}
+
 fn sign_set<'a>(
     root: &File,
     directory: &Path,
@@ -95,7 +100,7 @@ fn sign_set<'a>(
             continue;
         }
         let output = if zstd {
-            zstd::stream::encode_all(&signed[..], 3)?
+            compress_for_kmod(&signed)?
         } else {
             signed
         };
@@ -226,5 +231,19 @@ mod tests {
         assert_ne!(replacement, original);
         assert_eq!(unsigned(&replacement).unwrap(), module);
         assert_eq!(sign(&replacement, &owner).unwrap(), replacement);
+    }
+
+    #[test]
+    fn records_the_expanded_size_of_compressed_modules() {
+        let module = b"module with an appended owner signature";
+        let compressed = compress_for_kmod(module).unwrap();
+        assert_eq!(
+            zstd::zstd_safe::get_frame_content_size(&compressed).unwrap(),
+            Some(module.len() as u64)
+        );
+        assert_eq!(
+            zstd::bulk::decompress(&compressed, module.len()).unwrap(),
+            module
+        );
     }
 }
