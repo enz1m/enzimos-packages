@@ -124,6 +124,7 @@ fn malformed_wire_and_restore_or_risk_boundary_inputs_never_become_operations() 
     );
     for code in [
         "service-busy",
+        "authorization-expired",
         "backup-destination-busy",
         "backup-destination-not-configured",
     ] {

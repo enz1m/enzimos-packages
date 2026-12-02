@@ -439,10 +439,11 @@ impl Authority {
         };
         let until = deadline.min(Instant::now() + Duration::from_secs(120));
         let args = (subject, action, details, flags, id);
+        // Nothing has changed yet, so an unanswered prompt has its own public code.
         let (authorized, challenge, _details): (bool, bool, HashMap<String, String>) =
             tokio::time::timeout_at(until.into(), proxy.call("CheckAuthorization", &args))
                 .await
-                .map_err(|_| Error("request-expired".into()))?
+                .map_err(|_| Error("authorization-expired".into()))?
                 .map_err(|_| refused())?;
         pending.finished = true;
         require(authorized && !challenge, "not-authorized")?;

@@ -369,6 +369,7 @@ pub fn public_failure(e: &Error) -> &'static str {
         "unique-system-bus-sender-required",
         "sender-disconnected",
         "not-authorized",
+        "authorization-expired",
         "background-broker-unavailable",
         "service-busy",
         "disk-unlock-unavailable",
