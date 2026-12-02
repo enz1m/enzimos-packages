@@ -626,7 +626,7 @@ impl<'a> Observation<'a> {
                 matches!(
                     row["state"].as_str(),
                     Some("planned" | "completed" | "cancelled")
-                ),
+                ) || crate::boot_backend_references::own_update(row),
                 "unfinished other backend operation prevents online Root retirement",
             )?;
             if !crate::recovery_conclusions::historical(row, &historical_jobs, &concluded)

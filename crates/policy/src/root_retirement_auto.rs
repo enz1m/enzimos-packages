@@ -333,6 +333,99 @@ fn retire_snapshots(
     Ok(value!({"removed":removed,"kept":kept}))
 }
 
+#[derive(Default)]
+struct Settled {
+    finished: Vec<Value>,
+    abandoned: Vec<Value>,
+    waiting: Vec<Value>,
+    stopped: Value,
+}
+/// Finish, resume or abandon interrupted receipts by their disposition.
+fn settle(
+    guard: &Guard,
+    lock: &files::Lock,
+    authorize: &mut dyn FnMut() -> Result<()>,
+) -> Result<Settled> {
+    let boot = crate::operation::boot_id()?;
+    let mut settled = Settled::default();
+    for (id, row) in receipts(guard)? {
+        let Some(disposition) = disposition(&row, &boot) else {
+            continue;
+        };
+        authorize()?;
+        lock.recheck()?;
+        match disposition {
+            Disposition::Keep(reason) => {
+                settled
+                    .waiting
+                    .push(value!({"id":id,"phase":row["phase"],"reason":reason}));
+            }
+            Disposition::Abandon => match online::abandon_locked(guard, lock, &id, authorize) {
+                Ok(result) => settled.abandoned.push(result),
+                Err(error) => settled
+                    .waiting
+                    .push(value!({"id":id,"phase":row["phase"],"reason":error.0})),
+            },
+            Disposition::Finish => match finish::finish_locked(guard, lock, &id, authorize) {
+                Ok(result) => settled.finished.push(result),
+                Err(error) => {
+                    settled.stopped = value!({"id":id,"phase":row["phase"],"reason":error.0});
+                }
+            },
+            Disposition::Resume => match resume_and_finish(guard, lock, &id, authorize) {
+                Ok(result) => settled.finished.push(result),
+                Err(error) => match after_failure(guard, lock, &id, error, authorize)? {
+                    Ok(Some(result)) => settled.abandoned.push(result),
+                    Ok(None) => (),
+                    Err(review) => settled.stopped = review,
+                },
+            },
+        }
+        if !settled.stopped.is_null() {
+            break;
+        }
+    }
+    Ok(settled)
+}
+/// Whether an interrupted receipt can be finished or resumed without review.
+fn settles(rows: &Records, boot: &str) -> bool {
+    rows.values().any(|row| {
+        matches!(
+            disposition(row, boot),
+            Some(Disposition::Finish | Disposition::Resume)
+        )
+    })
+}
+/// Before an update under the caller's held lock: complete a fallback Root
+/// retirement that a namespace change or a stop interrupted, which would
+/// otherwise refuse the update until the next scheduled retention.
+///
+/// # Errors
+///
+/// Fails when the receipts cannot be read; a receipt that still needs review
+/// stays for the update's own admission to refuse.
+pub(crate) fn settle_before_update(
+    guard: &Guard,
+    lock: &files::Lock,
+    authorize: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    if !settles(&receipts(guard)?, &crate::operation::boot_id()?) {
+        return Ok(());
+    }
+    crate::operation::root_only()?;
+    crate::namespaces::initial()?;
+    authorize()?;
+    lock.recheck()?;
+    let settled = settle(guard, lock, authorize)?;
+    if !settled.stopped.is_null() {
+        eprintln!(
+            "enzimos-policy: interrupted fallback Root retirement still needs review: {}",
+            settled.stopped
+        );
+    }
+    Ok(())
+}
+
 /// One automatic run (see the module documentation). A receipt that started
 /// deleting and then failed stops the run with `stopped` set; it stays for
 /// review (`root-retire status`, `delete`, `finish` or `abandon`).
@@ -356,44 +449,12 @@ pub fn retain_locked(
     let pruned_before = crate::control_retention::retire_unstarted_abandoned_locked(guard, lock)
         .unwrap_or_else(|error| value!({"error":error.0}));
     authorize()?;
-    let boot = crate::operation::boot_id()?;
-    let mut finished = Vec::new();
-    let mut abandoned = Vec::new();
-    let mut waiting = Vec::new();
-    let mut stopped = Value::Null;
-    for (id, row) in receipts(guard)? {
-        let Some(disposition) = disposition(&row, &boot) else {
-            continue;
-        };
-        authorize()?;
-        lock.recheck()?;
-        match disposition {
-            Disposition::Keep(reason) => {
-                waiting.push(value!({"id":id,"phase":row["phase"],"reason":reason}));
-            }
-            Disposition::Abandon => match online::abandon_locked(guard, lock, &id, authorize) {
-                Ok(result) => abandoned.push(result),
-                Err(error) => waiting.push(value!({"id":id,"phase":row["phase"],"reason":error.0})),
-            },
-            Disposition::Finish => match finish::finish_locked(guard, lock, &id, authorize) {
-                Ok(result) => finished.push(result),
-                Err(error) => {
-                    stopped = value!({"id":id,"phase":row["phase"],"reason":error.0});
-                }
-            },
-            Disposition::Resume => match resume_and_finish(guard, lock, &id, authorize) {
-                Ok(result) => finished.push(result),
-                Err(error) => match after_failure(guard, lock, &id, error, authorize)? {
-                    Ok(Some(result)) => abandoned.push(result),
-                    Ok(None) => (),
-                    Err(review) => stopped = review,
-                },
-            },
-        }
-        if !stopped.is_null() {
-            break;
-        }
-    }
+    let Settled {
+        finished,
+        mut abandoned,
+        waiting,
+        mut stopped,
+    } = settle(guard, lock, authorize)?;
     let mut retired = Vec::new();
     let mut skipped = Vec::new();
     let mut kept = Vec::new();
@@ -487,6 +548,24 @@ mod tests {
     fn offered(list: &[(String, String)]) -> Vec<&str> {
         list.iter().map(|(id, _)| id.as_str()).collect()
     }
+    #[test]
+    fn an_update_settles_only_receipts_that_need_no_review() {
+        let boot = "11111111-1111-4111-8111-111111111111";
+        let receipt = |phase: &str, staged: bool| {
+            let mut row = value!({"phase":phase,"created_boot":boot});
+            if staged {
+                row["coordinator"] = value!({});
+            }
+            Records::from([("root-1".to_owned(), row)])
+        };
+        assert!(settles(&receipt("executing", false), boot));
+        assert!(settles(&receipt("deleted", false), boot));
+        assert!(!settles(&receipt("executing", true), boot));
+        assert!(!settles(&receipt("prepared", false), boot));
+        assert!(!settles(&receipt("complete", false), boot));
+        assert!(!settles(&Records::new(), boot));
+    }
+
     #[test]
     fn candidates_skip_running_root_catalog_references_and_existing_receipts() {
         let rows = births(&[

@@ -177,6 +177,16 @@ pub fn before_update_locked(lock: &files::Lock, authorize: &mut dyn FnMut() -> R
     let Ok(guard) = Guard::observe() else {
         return;
     };
+    // An interrupted fallback Root retirement would refuse the update itself.
+    if let Err(error) = crate::root_retirement_auto::settle_before_update(&guard, lock, &mut || {
+        guard.recheck()?;
+        authorize()
+    }) {
+        eprintln!(
+            "enzimos-policy: interrupted fallback Root retirement not settled: {}",
+            error.0
+        );
+    }
     // Control registries first: a full one refuses the retention below too.
     if crate::control_retention::needed(&guard).unwrap_or(false) && authorize().is_ok() {
         let _ = retain_control(&guard, lock);

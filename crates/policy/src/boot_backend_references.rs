@@ -13,7 +13,8 @@ use std::{
 const FOLDER: &str = "backend-operations";
 static OWN_UPDATE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 /// While alive, the started row of update job `request_id` does not refuse
-/// boot retirement: that update is the caller running this retention.
+/// boot or fallback Root retirement: that update is the caller running this
+/// retention.
 pub struct OwnUpdate(());
 impl OwnUpdate {
     /// Exempt the started row of update job `request_id` until dropped.
@@ -38,7 +39,7 @@ impl Drop for OwnUpdate {
         }
     }
 }
-fn own_update(row: &Value) -> bool {
+pub(crate) fn own_update(row: &Value) -> bool {
     row["operation"] == "update-apply"
         && matches!(row["state"].as_str(), Some("queued" | "running"))
         && OWN_UPDATE
