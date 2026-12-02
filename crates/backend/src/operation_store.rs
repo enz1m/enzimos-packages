@@ -410,6 +410,13 @@ impl<G: Fn() -> Result<()>> Store<G> {
         );
         self.recheck_all()
     }
+    pub(crate) fn update_in_progress(&self) -> Result<bool> {
+        self.recheck_all()?;
+        Ok(self.epochs.values().any(|entry| {
+            entry.body["operation"] == "update-apply"
+                && matches!(entry.body["state"].as_str(), Some("queued" | "running"))
+        }))
+    }
     pub fn status(&self, id: &str, uid: u32) -> Result<Value> {
         require(hex(id, 32) && uid < u32::MAX, "job-request-invalid")?;
         self.recheck_all()?;

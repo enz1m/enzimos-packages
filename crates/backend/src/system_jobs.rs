@@ -135,6 +135,9 @@ impl<P: Provider> Jobs<P> {
     pub(crate) fn active(&self) -> bool {
         self.worker.available_permits() == 0
     }
+    pub(crate) fn update_in_progress(&self) -> Result<bool> {
+        Ok(self.active() && lock(&self.ledger)?.update_in_progress()?)
+    }
     pub(crate) fn worker_permit(&self) -> Result<OwnedSemaphorePermit> {
         std::sync::Arc::clone(&self.worker)
             .try_acquire_owned()

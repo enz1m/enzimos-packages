@@ -307,7 +307,8 @@ impl<P: Provider> Api<P> {
         let provider = std::sync::Arc::clone(&self.provider);
         let query = enzimos_platform::json::string(&request["query"])?.to_owned();
         let name = query.clone();
-        let result = tokio::task::spawn_blocking(move || {
+        let updating_at_start = name == "system" && self.jobs.update_in_progress()?;
+        let mut result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             runtime.block_on(authority.recheck(&grant))?;
             let result = provider.query(&query)?;
@@ -328,6 +329,10 @@ impl<P: Provider> Api<P> {
             )
             .await?;
         require(fresh.peer == peer, "not-authorized")?;
+        if name == "system" {
+            result["update_in_progress"] =
+                json!(updating_at_start || self.jobs.update_in_progress()?);
+        }
         Ok(json!({"schema":1,"query":request["query"],"result":result}).into())
     }
     async fn history(&self, call: Call, execute: bool) -> Result<Reply> {
