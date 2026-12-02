@@ -330,6 +330,14 @@ fn run(args: &[String]) -> Result<Value> {
     if scope == "secure-boot" && matches!(action, "sign" | "build-uki") {
         secure_options(action, &options)?;
     }
+    if (scope, action) == ("secure-boot", "build-uki") {
+        return enzimos_policy::secure_artifacts::build_uki(
+            std::path::Path::new(&options["kernel"]),
+            std::path::Path::new(&options["initrd"]),
+            &options["options"],
+            std::path::Path::new(&options["destination"]),
+        );
+    }
     if (scope, action) == ("root-rebind", "status") {
         return enzimos_policy::root_rebind_runtime::status();
     }
@@ -726,13 +734,6 @@ fn run(args: &[String]) -> Result<Value> {
         ("secure-boot", "sign") => enzimos_policy::secure_artifacts::sign_locked(
             std::path::Path::new(&options["source"]),
             None,
-            &lock,
-        ),
-        ("secure-boot", "build-uki") => enzimos_policy::secure_artifacts::build_uki_locked(
-            std::path::Path::new(&options["kernel"]),
-            std::path::Path::new(&options["initrd"]),
-            &options["options"],
-            std::path::Path::new(&options["destination"]),
             &lock,
         ),
         ("authority", "check") => enzimos_policy::authority_check::check_locked(&lock),

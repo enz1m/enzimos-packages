@@ -157,11 +157,29 @@ impl Owner {
     pub(crate) fn recheck(&self) -> Result<()> {
         self.recheck_credentials()?;
         if self.directory.is_some() {
-            require(
-                database(self.shim)? == self.database
-                    && (!self.shim || secure_boot::enforcing_shim()?),
-                "original owner boot trust changed",
-            )?;
+            if self.shim && !self.enabled {
+                // Initial signing already rechecked the firmware flags above.
+                let mok = files::read_optional(
+                    &Path::new(secure_boot::EFI).join(secure_boot::MOK),
+                    1024 * 1024,
+                    Some(0),
+                    false,
+                )?
+                .map(|body| json::sha256(&body));
+                require(
+                    self.firmware["enabled"] == true
+                        && mok.is_some()
+                        && mok == self.database
+                        && !secure_boot::shim_validation_disabled()?,
+                    "original owner boot trust changed",
+                )?;
+            } else {
+                require(
+                    database(self.shim)? == self.database
+                        && (!self.shim || secure_boot::enforcing_shim()?),
+                    "original owner boot trust changed",
+                )?;
+            }
         }
         Ok(())
     }

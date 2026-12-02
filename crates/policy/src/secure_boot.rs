@@ -98,9 +98,13 @@ pub fn enforcing_shim() -> Result<bool> {
     if firmware()?["enabled"] != true {
         return Ok(false);
     }
-    let efi = Path::new(EFI);
-    let validation_disabled = files::read_optional(
-        &efi.join(format!("MokSBStateRT-{SHIM_GUID}")),
+    Ok(!shim_validation_disabled()?
+        && files::read_optional(&Path::new(EFI).join(MOK), 1024 * 1024, Some(0), false)?.is_some())
+}
+
+pub(crate) fn shim_validation_disabled() -> Result<bool> {
+    Ok(files::read_optional(
+        &Path::new(EFI).join(format!("MokSBStateRT-{SHIM_GUID}")),
         5,
         Some(0),
         false,
@@ -108,9 +112,7 @@ pub fn enforcing_shim() -> Result<bool> {
     .as_deref()
     .map(flag)
     .transpose()?
-    .unwrap_or(false);
-    Ok(!validation_disabled
-        && files::read_optional(&efi.join(MOK), 1024 * 1024, Some(0), false)?.is_some())
+    .unwrap_or(false))
 }
 
 pub(crate) fn require_mok(certificate: &[u8]) -> Result<()> {

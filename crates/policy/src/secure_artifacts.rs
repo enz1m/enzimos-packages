@@ -423,7 +423,7 @@ impl Stage {
     }
     fn publish_retained(
         mut self,
-        output: &str,
+        output: &Source,
         replace: bool,
         before: &mut dyn FnMut() -> Result<()>,
         after: &mut dyn FnMut(&Copy) -> Result<()>,
@@ -435,10 +435,23 @@ impl Stage {
                 == json::canonical(&self.record)?,
             "original prepared signing receipt changed",
         )?;
-        let mut file = stream_copy::open(&self.directory, output)?;
-        let (bytes, sha) = stream_copy::hash(&mut file, MAX, Some(0))?;
+        output.check()?;
+        let staged = stream_copy::open(&self.directory, name(&output.path)?)?;
+        require(
+            files::identity(&staged.metadata()?) == output.epoch
+                && mount_identity::id(staged.as_fd(), true)? == output.mount,
+            "verified signature output differs from the original staging directory",
+        )?;
         let temporary = format!("{}.signed-new", name(&self.destination)?);
-        let copy = Copy::create(&mut file, &self.parent, &temporary, bytes, &sha, 0, before)?;
+        let copy = Copy::create(
+            &mut output.file.try_clone()?,
+            &self.parent,
+            &temporary,
+            output.bytes,
+            &output.sha,
+            0,
+            before,
+        )?;
         before()?;
         let named_directory = files::directory(
             self.destination
@@ -484,7 +497,7 @@ impl Stage {
         let mut permission = || after(&copy);
         copy.recheck(&mut permission)?;
         self.record["phase"] = value!("complete");
-        self.record["output_sha256"] = value!(sha);
+        self.record["output_sha256"] = value!(output.sha);
         permission()?;
         let original = self.receipt_witness.file()?.try_clone()?;
         let prepared = publication::Prepared::write_authorized(
@@ -711,7 +724,7 @@ pub(crate) fn sign_retained_authorized(
         owner.recheck()
     };
     let result = stage.publish_retained(
-        "signed.efi",
+        &signed_source,
         true,
         &mut || {
             fresh()?;
@@ -733,8 +746,11 @@ pub(crate) fn sign_retained_authorized(
 ///
 /// Fails when an input is unsafe, the owner key is unavailable, or building or signing fails.
 pub fn build_uki(kernel: &Path, initrd: &Path, options: &str, destination: &Path) -> Result<Value> {
+    operation::root_only()?;
+    let inputs = (Source::open(kernel)?, Source::open(initrd)?);
     let lock = operation::lock()?;
-    build_uki_locked(kernel, initrd, options, destination, &lock)
+    build_uki_from_sources(inputs, options, None, destination, &lock, &mut || Ok(()))?
+        .evidence(&mut || lock.recheck())
 }
 /// [`build_uki`] while `_operation` is held.
 ///
@@ -834,9 +850,30 @@ pub(crate) fn build_uki_retained_authorized(
     authorize: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Uki> {
     operation::root_only()?;
+    _operation.recheck()?;
+    authorize()?;
+    let inputs = (Source::open(kernel)?, Source::open(initrd)?);
+    build_uki_from_sources(
+        inputs,
+        options,
+        os_release,
+        destination,
+        _operation,
+        authorize,
+    )
+}
+
+fn build_uki_from_sources(
+    (mut kernel, mut initrd): (Source, Source),
+    options: &str,
+    os_release: Option<&[u8]>,
+    destination: &Path,
+    operation: &files::Lock,
+    authorize: &mut dyn FnMut() -> Result<()>,
+) -> Result<Uki> {
     let authorization = std::cell::RefCell::new(authorize);
     let permission = || {
-        _operation.recheck()?;
+        operation.recheck()?;
         (authorization.borrow_mut())()
     };
     permission()?;
@@ -850,8 +887,8 @@ pub(crate) fn build_uki_retained_authorized(
     let material = owner
         .material()
         .ok_or_else(|| Error("explicit owner UKI material missing".into()))?;
-    let mut kernel = Source::open(kernel)?;
-    let mut initrd = Source::open(initrd)?;
+    kernel.check()?;
+    initrd.check()?;
     let options_sha = json::sha256(options.as_bytes());
     let stage = Stage::new_authorized(
         destination,
@@ -965,7 +1002,8 @@ pub(crate) fn build_uki_retained_authorized(
         signed_source.check()
     };
     eprintln!("Publishing the verified unified kernel image");
-    let signed = stage.publish_retained("signed.efi", false, &mut || fresh(), &mut |_| fresh())?;
+    let signed =
+        stage.publish_retained(&signed_source, false, &mut || fresh(), &mut |_| fresh())?;
     fresh()?;
     let result = Uki {
         signed,
