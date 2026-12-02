@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Exclusive measured copy keeps actual created/old/new descriptions through rename.
-use crate::stream_copy::STREAM_BOUND;
+use crate::stream_copy::{STREAM_BOUND, VERIFIED_CHUNK_BYTES};
 use crate::{Error, Result, files, mount_identity, require, stream_copy};
 use sha2::{Digest, Sha256};
 use std::{
@@ -161,7 +161,7 @@ impl Copy {
         let created = file(&written, owner, mount, bytes)?;
         let mut total = 0u64;
         let mut sum = Sha256::new();
-        let mut buffer = vec![0; 256 * 1024];
+        let mut buffer = vec![0; VERIFIED_CHUNK_BYTES];
         loop {
             authorize()?;
             let named = files::open_relative(parent, Path::new(&temporary))?;
@@ -561,6 +561,37 @@ mod tests {
             Path::new("source"),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn large_copy_rechecks_authorization_after_a_partial_write() {
+        let d = fixture();
+        let uid = crate::process_identity::effective_uid();
+        let parent = files::directory(d.path(), Some(uid)).unwrap();
+        let data = vec![0x5a; VERIFIED_CHUNK_BYTES + 1];
+        std::fs::write(d.path().join("source"), &data).unwrap();
+        let mut input = files::open_relative(&parent, Path::new("source")).unwrap();
+        let mut checkpoint = || {
+            for member in std::fs::read_dir(d.path())? {
+                let member = member?;
+                if member.file_name().to_string_lossy().starts_with(".copy-") {
+                    require(member.metadata()?.len() == 0, "authorization withdrawn")?;
+                }
+            }
+            Ok(())
+        };
+        let result = Copy::create(
+            &mut input,
+            &parent,
+            "destination",
+            data.len() as u64,
+            &json::sha256(&data),
+            uid,
+            &mut checkpoint,
+        );
+
+        assert!(matches!(result, Err(error) if error.0 == "authorization withdrawn"));
+        assert!(!d.path().join("destination").exists());
     }
 
     #[test]

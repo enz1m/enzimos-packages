@@ -17,6 +17,9 @@ use std::{
 /// environment and base AI models packages are over 512 MiB.
 pub const STREAM_BOUND: u64 = 2 * 1024 * 1024 * 1024;
 
+// Authority checks can involve firmware I/O much slower than reading a buffered boot image.
+pub(crate) const VERIFIED_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
 /// Hash an immutable descriptor without moving its shared open-file offset.
 /// Empty files are legitimate manifest members; positive-byte callers retain
 /// their separate size requirements.
@@ -62,7 +65,7 @@ fn hash_borrowed_with_links(
     )?;
     let mut sum = Sha256::new();
     let mut offset = 0u64;
-    let mut buffer = vec![0; 256 * 1024];
+    let mut buffer = vec![0; VERIFIED_CHUNK_BYTES];
     loop {
         authorize()?;
         let count = file.read_at(&mut buffer, offset)?;
