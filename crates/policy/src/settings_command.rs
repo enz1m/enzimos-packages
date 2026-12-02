@@ -250,7 +250,7 @@ impl Command {
         authorize: &mut dyn FnMut() -> Result<()>,
     ) -> Result<process::Output> {
         require(
-            !timeout.is_zero() && timeout <= Duration::from_secs(600),
+            !timeout.is_zero() && timeout <= Duration::from_secs(1200),
             "boot command deadline",
         )?;
         process::run_pinned_with_checkpoint(

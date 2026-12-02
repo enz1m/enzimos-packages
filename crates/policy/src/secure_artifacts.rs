@@ -600,11 +600,12 @@ fn sign_in(
     let output = stage.path(output)?;
     let sign =
         crate::settings_command::Command::open_boot(crate::settings_command::BootTool::Sign)?;
+    eprintln!("Signing the boot artifact");
     let result = sign.run_fds_authorized(
         &[
             "--key", "@fd:0", "--cert", "@fd:1", "--output", &output, "@fd:2",
         ],
-        Duration::from_secs(600),
+        Duration::from_secs(1200),
         16384,
         &[key.as_fd(), cert.as_fd(), source.file.as_fd()],
         &mut || {
@@ -620,9 +621,10 @@ fn sign_in(
     let signed = Source::open(Path::new(&output))?;
     let verify =
         crate::settings_command::Command::open_boot(crate::settings_command::BootTool::Verify)?;
+    eprintln!("Verifying the boot artifact signature");
     let result = verify.run_fds_authorized(
         &["--cert", "@fd:0", "@fd:1"],
-        Duration::from_secs(600),
+        Duration::from_secs(1200),
         16384,
         &[cert.as_fd(), signed.file.as_fd()],
         &mut || {
@@ -857,10 +859,12 @@ pub(crate) fn build_uki_retained_authorized(
         false,
         &mut || permission(),
     )?;
+    eprintln!("Staging the kernel for signing");
     let kernel_copy = kernel.copy_authorized(&stage.directory, "kernel", &mut || {
         permission()?;
         owner.recheck()
     })?;
+    eprintln!("Staging the initramfs for signing");
     let initrd_copy = initrd.copy_authorized(&stage.directory, "initrd.img", &mut || {
         permission()?;
         owner.recheck()
@@ -922,11 +926,12 @@ pub(crate) fn build_uki_retained_authorized(
         ]);
     }
     permission()?;
+    eprintln!("Assembling the unified kernel image");
     let result = process::run(
         "/usr/lib/systemd/ukify",
         &arguments,
         &[],
-        Duration::from_secs(600),
+        Duration::from_secs(1200),
         16384,
     )?;
     kernel_copy.recheck(&mut || permission())?;
@@ -959,6 +964,7 @@ pub(crate) fn build_uki_retained_authorized(
         initrd_copy.checkpoint(&mut || Ok(()))?;
         signed_source.check()
     };
+    eprintln!("Publishing the verified unified kernel image");
     let signed = stage.publish_retained("signed.efi", false, &mut || fresh(), &mut |_| fresh())?;
     fresh()?;
     let result = Uki {

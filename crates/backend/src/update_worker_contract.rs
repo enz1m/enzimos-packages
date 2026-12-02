@@ -14,7 +14,7 @@ pub type Exec = (String, Vec<String>, bool, u64, u64, u64, u64, u32, i32, i32);
 pub const INSTALLER_EXECUTABLE: &str =
     "/usr/lib/enzimos-installer/enzimos-installer-package-worker";
 /// RuntimeMaxSec of the installer worker unit.
-pub const INSTALLER_RUNTIME_SECONDS: u64 = 1800;
+pub const INSTALLER_RUNTIME_SECONDS: u64 = 3 * 3600;
 /// TimeoutStopSec of the installer worker unit.
 pub const INSTALLER_STOP_SECONDS: u64 = 10;
 /// Installed path of the backup worker.

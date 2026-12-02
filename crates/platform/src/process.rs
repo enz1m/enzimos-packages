@@ -275,6 +275,39 @@ pub fn run_pinned(
         false,
         None,
         None,
+        None,
+    )
+}
+/// Run a pinned tool with separate lifetime and output-inactivity limits.
+///
+/// Stdout and stderr activity renews only the inactivity limit. Expiration of
+/// either limit terminates the owned process group.
+pub fn run_pinned_with_inactivity(
+    program: &str,
+    image: &std::fs::File,
+    args: &[&str],
+    timeout: Duration,
+    inactivity: Duration,
+    limit: usize,
+    descriptors: &[BorrowedFd<'_>],
+) -> Result<Output> {
+    require(
+        !inactivity.is_zero() && inactivity < timeout,
+        "invalid command inactivity limit",
+    )?;
+    run_pinned_observed(
+        program,
+        image,
+        args,
+        &[],
+        timeout,
+        limit,
+        descriptors,
+        None,
+        false,
+        None,
+        None,
+        Some(inactivity),
     )
 }
 /// Fixed target commands with a fresh, empty child-only network namespace.
@@ -302,6 +335,7 @@ pub fn run_pinned_offline(
         descriptors,
         None,
         true,
+        None,
         None,
         None,
     )
@@ -336,6 +370,7 @@ pub fn run_pinned_stream(
         descriptors,
         Some(observer),
         false,
+        None,
         None,
         None,
     )
@@ -374,6 +409,7 @@ pub fn run_pinned_with_checkpoint(
         false,
         None,
         Some(checkpoint),
+        None,
     )?;
     checkpoint()?;
     Ok(output)
@@ -488,6 +524,7 @@ fn run_pinned_observed(
     isolated_network: bool,
     local_restic: Option<crate::local_restic::Consumer>,
     boundary: Option<&mut dyn FnMut() -> Result<()>>,
+    inactivity: Option<Duration>,
 ) -> Result<Output> {
     use std::os::unix::fs::MetadataExt;
     let before = crate::files::identity(&image.metadata()?);
@@ -515,7 +552,8 @@ fn run_pinned_observed(
     )?;
     let stall_limit = local_restic
         .as_ref()
-        .and_then(crate::local_restic::Consumer::stall_limit);
+        .and_then(crate::local_restic::Consumer::stall_limit)
+        .or(inactivity);
     run_observed_context(
         program,
         args,
@@ -554,6 +592,7 @@ pub(crate) fn local_restic(
         true,
         Some(task),
         Some(boundary),
+        None,
     )
 }
 pub(crate) fn remote_restic(
@@ -585,6 +624,7 @@ pub(crate) fn remote_restic(
         true,
         Some(task),
         Some(boundary),
+        None,
     )
 }
 /// Independent recovery has no udev rules for encrypted storage. This fixed

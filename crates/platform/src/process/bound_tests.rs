@@ -25,3 +25,38 @@ fn exceeded_bounds_name_the_command_and_stream() {
     };
     assert!(error.0.contains("/usr/bin/sh stderr"), "{}", error.0);
 }
+
+#[test]
+fn command_progress_extends_inactivity_but_not_its_lifetime() {
+    let start = Instant::now();
+    let seconds = Duration::from_secs;
+    let mut watchdog = Watchdog::new(start, seconds(60), Some(seconds(20)));
+    for elapsed in [15, 30, 45, 59] {
+        let now = start + seconds(elapsed);
+        watchdog.check(now).unwrap();
+        watchdog.activity(now);
+    }
+    assert!(
+        watchdog
+            .check(start + seconds(60))
+            .unwrap_err()
+            .0
+            .contains("deadline")
+    );
+}
+
+#[test]
+fn command_without_progress_expires_at_the_inactivity_limit() {
+    let start = Instant::now();
+    let seconds = Duration::from_secs;
+    let mut watchdog = Watchdog::new(start, seconds(60), Some(seconds(20)));
+    watchdog.activity(start + seconds(10));
+    watchdog.check(start + seconds(29)).unwrap();
+    assert!(
+        watchdog
+            .check(start + seconds(30))
+            .unwrap_err()
+            .0
+            .contains("stalled")
+    );
+}
