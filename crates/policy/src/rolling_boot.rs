@@ -152,13 +152,11 @@ pub(crate) fn arm(generation: &str, volume: &Volume) -> Result<()> {
     volume.recheck()
 }
 
-pub(crate) fn promote(
-    volume: &Volume,
+pub(crate) fn promotion(
     texts: &BTreeMap<String, String>,
     trial: &Value,
     flavor: &str,
-    lock: &files::Lock,
-) -> Result<()> {
+) -> Result<(String, String)> {
     let generation = json::string(&trial["generation"])?;
     let uefi_initial = json::string(&trial["defaults_before"])?;
     let bios_initial = json::string(&trial["bios_before"])?;
@@ -179,8 +177,17 @@ pub(crate) fn promote(
     let next_loader = recovery_boot::replace_default(base, "default ", &id)?;
     let next_bios =
         recovery_boot::replace_default(&texts[BIOS], "default_entry: ", &new_bios.to_string())?;
-    replace(volume, LOADER, &texts[LOADER], &next_loader, lock)?;
-    replace(volume, BIOS, &texts[BIOS], &next_bios, lock)
+    Ok((next_loader, next_bios))
+}
+
+pub(crate) fn promote(
+    volume: &Volume,
+    texts: &BTreeMap<String, String>,
+    next: &(String, String),
+    lock: &files::Lock,
+) -> Result<()> {
+    replace(volume, LOADER, &texts[LOADER], &next.0, lock)?;
+    replace(volume, BIOS, &texts[BIOS], &next.1, lock)
 }
 
 // Titles are compared: retiring older entries since publication renumbers the

@@ -97,7 +97,12 @@ pub(crate) fn firmware() -> Result<Value> {
     let mut variables = value!({});
     if observable {
         let folder = Path::new(crate::recovery_activation_runtime::EFI);
-        for key in ["LoaderEntrySelected", "LoaderEntryLastBooted"] {
+        for key in [
+            "LoaderEntrySelected",
+            "LoaderEntryLastBooted",
+            "LoaderEntryOneShot",
+            "LoaderEntryDefault",
+        ] {
             let path = folder.join(format!(
                 "{key}-{}",
                 crate::recovery_activation_runtime::GUID

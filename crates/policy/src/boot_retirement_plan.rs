@@ -101,6 +101,36 @@ pub(crate) fn restore_points(guard: &crate::storage_runtime::Guard) -> Result<Re
     }
     Ok(sources)
 }
+pub(crate) fn newest_confirmed(rows: &serde_json::Map<String, Value>) -> Option<(&str, u64)> {
+    rows.iter()
+        .filter(|(_, row)| row["state"] == "ready" && !row["first_confirmation"].is_null())
+        .filter_map(|(name, row)| Some((name.as_str(), row["ordinal"].as_u64()?)))
+        .max_by_key(|(_, ordinal)| *ordinal)
+}
+
+pub(crate) fn protected_pair(generation: &str, confirmed: Option<(&str, u64)>) -> bool {
+    confirmed.is_some_and(|(name, _)| {
+        generation == name || generation.strip_prefix("old-") == Some(name)
+    })
+}
+
+pub(crate) fn replaceable_rolling_generation(
+    generation: &str,
+    row: &Value,
+    running_ordinal: Option<u64>,
+    confirmed: Option<(&str, u64)>,
+) -> bool {
+    let update = generation.strip_prefix("old-").unwrap_or(generation);
+    update.strip_prefix("api-").is_some_and(|request| {
+        request.len() == 32 && request.bytes().all(|byte| byte.is_ascii_hexdigit())
+    }) && row["state"] == "ready"
+        && row["first_confirmation"].is_null()
+        && !protected_pair(generation, confirmed)
+        && row["ordinal"]
+            .as_u64()
+            .is_some_and(|ordinal| running_ordinal.is_some_and(|running| ordinal > running))
+}
+
 pub(crate) fn retention(
     data: &Value,
     generation: &str,
@@ -149,12 +179,23 @@ pub(crate) fn retention(
             "generation pin protects retirement candidate",
         )?;
     }
-    let ordinal = enzimos_platform::json::unsigned(&candidate["ordinal"])?;
+    let confirmed = newest_confirmed(rows);
     require(
-        rows.values()
-            .filter(|r| r["state"] == "ready" && r["ordinal"].as_u64().is_some_and(|o| o > ordinal))
-            .count()
-            >= 2,
+        !protected_pair(generation, confirmed),
+        "newest confirmed generation and its restore point are protected",
+    )?;
+    let ordinal = json::unsigned(&candidate["ordinal"])?;
+    let running_ordinal = running.and_then(|name| rows.get(name)?.get("ordinal")?.as_u64());
+    require(
+        (rows.len() > crate::generation_retention::target()
+            && replaceable_rolling_generation(generation, candidate, running_ordinal, confirmed))
+            || rows
+                .values()
+                .filter(|r| {
+                    r["state"] == "ready" && r["ordinal"].as_u64().is_some_and(|o| o > ordinal)
+                })
+                .count()
+                >= 2,
         "two newer ready generations must remain",
     )?;
     confirmed_root_retained(rows, generation, restore_points)

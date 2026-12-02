@@ -240,6 +240,20 @@ pub fn confirm_locked(lock: &files::Lock) -> Result<Value> {
         selected.as_deref(),
     )?;
     let next = catalog::confirm_document(&transaction.data, &generation, &confirmation)?;
+    let trial = &snapshot.records["boot_publications"][&generation];
+    let promotion = if trial["rolling_trial"] == true {
+        let first_kernel = record["first_confirmation"]["kernel"]
+            .as_str()
+            .unwrap_or(&kernel);
+        let flavor = if record["material"]["kernels"]["linux"] == first_kernel {
+            "linux"
+        } else {
+            "linux-lts"
+        };
+        Some(crate::rolling_boot::promotion(&texts, trial, flavor)?)
+    } else {
+        None
+    };
     snapshot.recheck()?;
     transaction.recheck()?;
     owner.recheck()?;
@@ -281,17 +295,8 @@ pub fn confirm_locked(lock: &files::Lock) -> Result<Value> {
     snapshot.recheck()?;
     transaction.data = next;
     transaction.commit()?;
-    let trial = &snapshot.records["boot_publications"][&generation];
-    if trial["rolling_trial"] == true {
-        let first_kernel = record["first_confirmation"]["kernel"]
-            .as_str()
-            .unwrap_or(&kernel);
-        let flavor = if record["material"]["kernels"]["linux"] == first_kernel {
-            "linux"
-        } else {
-            "linux-lts"
-        };
-        crate::rolling_boot::promote(&volume, &texts, trial, flavor, lock)?;
+    if let Some(defaults) = promotion {
+        crate::rolling_boot::promote(&volume, &texts, &defaults, lock)?;
     }
     Ok(value!({"generation":generation,"confirmation":confirmation,"retirement_enabled":false}))
 }

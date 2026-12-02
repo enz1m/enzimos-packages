@@ -1,16 +1,12 @@
 // SPDX-License-Identifier: MIT
 //! Automatic boot generation retention under the one operation lock.
 //!
-//! The newest update pair is always kept. Every older generation is offered,
-//! oldest first, to the existing boot-retirement plan: its protections (current,
-//! this-boot or unfinished generation, loader default, pins, last bootable entry
-//! of a confirmed root, live recovery references) decide, never this module.
-//! Afterwards, transient update staging (`boot-stage/<id>`, `module-views/<id>`)
-//! is removed only for finished applies whose generations are both retired.
+//! Keep the newest update pair during routine maintenance. An update that
+//! needs the slots can replace a newer, unconfirmed rolling publication.
 use crate::{
-    boot_retirement_cli,
+    boot_options, boot_retirement_cli,
     boot_retirement_context::Context,
-    catalog, control_registry, filesystem, operation,
+    boot_retirement_plan, catalog, control_registry, filesystem, operation,
     recovery_journal::Records,
     storage_runtime,
     storage_runtime::Guard,
@@ -29,7 +25,7 @@ use std::{
     },
     path::Path,
 };
-/// The newest update pair (`old-<id>` fallback and `<id>`) is never offered.
+/// Keep this many recent generations during routine maintenance.
 pub(crate) const KEEP_NEWEST: usize = 2;
 /// A bounded number of destructive retirements per run.
 pub(crate) const MAX_RETIREMENTS: usize = 4;
@@ -40,32 +36,45 @@ const MAX_TREE_MEMBERS: u64 = 1_000_000;
 pub(crate) const fn target() -> usize {
     BOOT_GENERATIONS - 2
 }
-/// Retirement candidates in order: ready generations older than the newest
-/// `keep` by ordinal, oldest first, excluding explicitly protected names.
-pub(crate) fn candidates(
+fn candidates(
     generations: &Value,
-    keep: usize,
     protected: &BTreeSet<String>,
+    running: Option<&str>,
 ) -> Result<Vec<String>> {
-    let rows = generations
-        .as_object()
-        .ok_or_else(|| Error("generation catalog map required".into()))?;
+    let rows = json::object(generations)?;
     let mut ordered = rows
         .iter()
-        .map(|(name, row)| {
-            row["ordinal"]
-                .as_u64()
-                .map(|ordinal| (ordinal, name, row))
-                .ok_or_else(|| Error("generation ordinal required".into()))
-        })
+        .map(|(name, row)| Ok((json::unsigned(&row["ordinal"])?, name, row)))
         .collect::<Result<Vec<_>>>()?;
     ordered.sort_by_key(|(ordinal, _, _)| *ordinal);
-    let older = ordered.len().saturating_sub(keep);
-    Ok(ordered[..older]
-        .iter()
-        .filter(|(_, name, row)| row["state"] == "ready" && !protected.contains(*name))
-        .map(|(_, name, _)| (*name).clone())
-        .collect())
+    let older = ordered.len().saturating_sub(KEEP_NEWEST);
+    let confirmed = boot_retirement_plan::newest_confirmed(rows);
+    let running_ordinal = running.and_then(|name| rows.get(name)?.get("ordinal")?.as_u64());
+    let mut offered = Vec::new();
+    if running_ordinal.is_some() {
+        // Retire the unused trial before its fallback when one slot suffices.
+        offered.extend(ordered.iter().rev().filter_map(|(_, name, row)| {
+            (!protected.contains(*name)
+                && boot_retirement_plan::replaceable_rolling_generation(
+                    name,
+                    row,
+                    running_ordinal,
+                    confirmed,
+                ))
+            .then(|| (*name).clone())
+        }));
+    }
+    for (_, name, row) in &ordered[..older] {
+        if row["state"] == "ready"
+            && Some(name.as_str()) != running
+            && !protected.contains(*name)
+            && !boot_retirement_plan::protected_pair(name, confirmed)
+            && !offered.contains(name)
+        {
+            offered.push((*name).clone());
+        }
+    }
+    Ok(offered)
 }
 /// Why transient staging for apply `id` must stay, or None when it is provably
 /// unreferenced: the apply finished, its view and worker are complete or
@@ -158,7 +167,7 @@ pub fn before_update_locked(lock: &files::Lock, authorize: &mut dyn FnMut() -> R
     if !needed().unwrap_or(false) {
         return;
     }
-    let _ = retain_locked(&guard, lock, &mut || {
+    let _ = retain(&guard, lock, true, &mut || {
         guard.recheck()?;
         authorize()
     });
@@ -232,6 +241,15 @@ pub fn retain_locked(
     lock: &files::Lock,
     authorize: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Value> {
+    retain(guard, lock, false, authorize)
+}
+
+fn retain(
+    guard: &Guard,
+    lock: &files::Lock,
+    for_update: bool,
+    authorize: &mut dyn FnMut() -> Result<()>,
+) -> Result<Value> {
     operation::root_only()?;
     crate::namespaces::initial()?;
     authorize()?;
@@ -245,7 +263,13 @@ pub fn retain_locked(
         .collect::<BTreeSet<_>>();
     let generations = catalog_generations()?;
     let before = generations.as_object().map_or(0, serde_json::Map::len);
-    let offered = candidates(&generations, KEEP_NEWEST, &protected)?;
+    let running = if for_update && before > target() {
+        let options = crate::boot_retirement_context::command_line()?;
+        boot_options::marker(&options, "enzimos.generation").ok()
+    } else {
+        None
+    };
+    let offered = candidates(&generations, &protected, running.as_deref())?;
     let mut remaining = before;
     let mut retired = Vec::new();
     let mut skipped = Vec::new();
@@ -516,4 +540,44 @@ fn empty(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_install_can_reclaim_the_abandoned_pair() {
+        let current = "api-11111111111111111111111111111111";
+        let abandoned = "api-22222222222222222222222222222222";
+        let restore = format!("old-{current}");
+        let abandoned_restore = format!("old-{abandoned}");
+        let mut generations = value!({
+            (&restore): {"ordinal":1,"state":"ready","first_confirmation":null},
+            (current): {"ordinal":2,"state":"ready","first_confirmation":{"kernel":"linux"}},
+            (&abandoned_restore): {"ordinal":3,"state":"ready","first_confirmation":null},
+            (abandoned): {"ordinal":4,"state":"ready","first_confirmation":null},
+        });
+        let protected = BTreeSet::new();
+        assert!(
+            candidates(&generations, &protected, None)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            candidates(&generations, &protected, Some(current)).unwrap(),
+            [abandoned.to_owned(), abandoned_restore.clone()],
+        );
+        assert!(
+            candidates(&generations, &protected, Some(abandoned))
+                .unwrap()
+                .is_empty()
+        );
+
+        generations[abandoned]["first_confirmation"] = value!({"kernel":"linux"});
+        assert_eq!(
+            candidates(&generations, &protected, Some(abandoned)).unwrap(),
+            [restore, current.to_owned()],
+        );
+    }
 }

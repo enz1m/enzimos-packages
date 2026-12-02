@@ -67,8 +67,42 @@ pub fn status() -> Result<Value> {
     rolling_update::status()
 }
 
-/// Confirm the running replacement when it matches a pending rolling boot trial.
-///
+fn publication(guard: &Guard, generation: &str) -> Result<Option<Value>> {
+    crate::identity::safe_id(generation)?;
+    let Some(publications) = files::optional_directory_relative(
+        guard.control(),
+        Path::new("boot-publications"),
+        Some(0),
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(file) =
+        files::optional_relative(&publications, Path::new(&format!("{generation}.json")))?
+    else {
+        return Ok(None);
+    };
+    let record = json::decode(&files::read_file(&file, 65536, Some(0), true)?, 65536)?;
+    crate::generation_publication::validate(&record, generation)?;
+    Ok(Some(record))
+}
+
+fn confirmable_trial(catalog: &Value, generation: &str, publication: &Value, boot: &str) -> bool {
+    let Some(rows) = catalog["generations"].as_object() else {
+        return false;
+    };
+    let Some(row) = rows.get(generation) else {
+        return false;
+    };
+    row["state"] == "ready"
+        && publication["phase"] == "complete"
+        && publication["rolling_trial"] == true
+        && publication["created_boot"] != boot
+        && crate::boot_retirement_plan::newest_confirmed(rows)
+            .is_none_or(|(_, ordinal)| row["ordinal"].as_u64().is_some_and(|o| o >= ordinal))
+}
+
+/// Confirm a running rolling publication from a later boot, including a manual selection.
 /// # Errors
 /// Fails if the recorded trial cannot be observed or confirmed.
 pub fn confirm_trial(lock: &files::Lock) -> Result<Value> {
@@ -77,29 +111,34 @@ pub fn confirm_trial(lock: &files::Lock) -> Result<Value> {
         return Ok(no_trial);
     }
     let guard = Guard::observe()?;
-    let Some(receipt) = receipt(&guard)? else {
-        return Ok(no_trial);
-    };
-    if receipt["boot_id"] == operation::boot_id()? {
-        return Ok(no_trial);
-    }
-    let bytes = files::read_kernel(Path::new("/proc/cmdline"), 65536)?;
-    let options = std::str::from_utf8(&bytes).map_err(|_| Error("boot options encoding".into()))?;
-    let generation = text(&receipt, "generation")?;
-    if matches!(boot_options::marker(options, "enzimos.generation"), Ok(current) if current == generation)
+    let boot = operation::boot_id()?;
+    let options = crate::boot_retirement_context::command_line()?;
+    let current = boot_options::marker(&options, "enzimos.generation").ok();
+    let mut confirmed = None;
+    if let Some(generation) = &current
+        && let Some(record) = publication(&guard, generation)?
     {
-        return crate::generation_confirmation::confirm_locked(lock);
+        let catalog = catalog::Transaction::begin()?;
+        if confirmable_trial(&catalog.data, generation, &record, &boot) {
+            catalog.recheck()?;
+            confirmed = Some(crate::generation_confirmation::confirm_locked(lock)?);
+        }
     }
-    let snapshot = Snapshot::online()?;
-    let record = &snapshot.records["boot_publications"][generation];
-    if record["rolling_trial"] == true {
+
+    if let Some(receipt) = receipt(&guard)?
+        && receipt["boot_id"] != boot
+        && current.as_deref() != Some(text(&receipt, "generation")?)
+        && let Some(record) = publication(&guard, text(&receipt, "generation")?)?
+        && record["rolling_trial"] == true
+    {
+        Snapshot::online()?.recheck()?;
         crate::rolling_boot::restore_predecessor(
-            record,
-            text(&snapshot.guard.configuration, "root_subvol")?,
+            &record,
+            text(&guard.configuration, "root_subvol")?,
             lock,
         )?;
     }
-    Ok(no_trial)
+    Ok(confirmed.unwrap_or(no_trial))
 }
 
 /// Arm the next restart to try published `generation` and write its receipt,
@@ -125,11 +164,8 @@ pub(crate) fn finish_published(
         matches!(source, "rolling" | "migration"),
         "rolling update source",
     )?;
-    let publications =
-        files::directory_relative(guard.control(), Path::new("boot-publications"), Some(0))?;
-    let file = files::open_relative(&publications, Path::new(&format!("{generation}.json")))?;
-    let record = json::decode(&files::read_file(&file, 65536, Some(0), true)?, 65536)?;
-    crate::generation_publication::validate(&record, generation)?;
+    let record = publication(guard, generation)?
+        .ok_or_else(|| Error("published rolling trial required".into()))?;
     require(
         record["phase"] == "complete" && record["rolling_trial"] == true,
         "published rolling trial required",
@@ -1084,18 +1120,6 @@ pub fn apply(
             );
         }
     }
-    // Frees the two catalog slots this update takes; its own started row is exempt.
-    if let Some(request) = id.strip_prefix("api-") {
-        let _own = crate::boot_backend_references::OwnUpdate::enter(request)?;
-        crate::generation_retention::before_update_locked(lock, authorize);
-    }
-    // Nothing has changed yet: a refusal here is a known failure, not an
-    // uncertain result that blocks the next attempt.
-    let snapshot = match Snapshot::online() {
-        Ok(snapshot) => snapshot,
-        Err(error) => return failed_before_publication(id, &error),
-    };
-    let guard = &snapshot.guard;
     let check = match Check::observe() {
         Ok(check) => check,
         Err(error) => {
@@ -1116,6 +1140,15 @@ pub fn apply(
     if check.review["status"] == "up-to-date" {
         return Ok(unchanged(id, "up-to-date-no-new-generation"));
     }
+    if let Some(request) = id.strip_prefix("api-") {
+        let _own = crate::boot_backend_references::OwnUpdate::enter(request)?;
+        crate::generation_retention::before_update_locked(lock, authorize);
+    }
+    let snapshot = match Snapshot::online() {
+        Ok(snapshot) => snapshot,
+        Err(error) => return failed_before_publication(id, &error),
+    };
+    let guard = &snapshot.guard;
     // Only a completed stage can reach publication. It adds entries without
     // rebinding the original root, so the original entry stays available.
     let volume = Volume::observe()?;
@@ -1198,6 +1231,32 @@ pub fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_completed_later_trial_can_confirm_without_an_update_receipt() {
+        let catalog = value!({"generations":{
+            "old":{"state":"ready","ordinal":1,"first_confirmation":{"kernel":"old"}},
+            "new":{"state":"ready","ordinal":2,"first_confirmation":null}
+        }});
+        let publication = value!({"phase":"complete","rolling_trial":true,"created_boot":"before"});
+        assert!(confirmable_trial(&catalog, "new", &publication, "after"));
+        assert!(!confirmable_trial(&catalog, "new", &publication, "before"));
+        assert!(!confirmable_trial(
+            &catalog,
+            "absent",
+            &publication,
+            "after"
+        ));
+        for (field, invalid) in [("phase", value!("intent")), ("rolling_trial", value!(null))] {
+            let mut changed = publication.clone();
+            changed[field] = invalid;
+            assert!(!confirmable_trial(&catalog, "new", &changed, "after"));
+        }
+        let mut confirmed = catalog;
+        confirmed["generations"]["new"]["first_confirmation"] = value!({"kernel":"new"});
+        assert!(confirmable_trial(&confirmed, "new", &publication, "after"));
+        assert!(!confirmable_trial(&confirmed, "old", &publication, "after"));
+    }
 
     #[test]
     fn settings_review_binds_removals_across_refreshes() {
