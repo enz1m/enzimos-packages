@@ -379,6 +379,7 @@ pub fn public_failure(e: &Error) -> &'static str {
         "disk-tpm-enrollment-incomplete",
         "disk-tpm-key-unsupported",
         "disk-tpm-locked-out",
+        "disk-tpm-restart-required",
         "login-appearance-invalid",
         "login-appearance-public-consent-required",
         "login-image-invalid",

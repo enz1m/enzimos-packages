@@ -192,6 +192,23 @@ pub(crate) fn rotated_options(
     Ok(replace_binding(options, &key.boot_option()))
 }
 
+/// Whether an update since this boot rotated the policy key. A TPM token
+/// enrolled from this boot's UKI would bind the replaced key, so the new
+/// version and every later one would unlock only with the passphrase.
+pub(crate) fn rotated_after_boot(options: &str) -> Result<bool> {
+    let Some(hash) = policy_hash(options)? else {
+        return Ok(false);
+    };
+    Ok(binds_replaced_key(
+        hash,
+        rotated(&policy_directory()?)?.as_ref(),
+    ))
+}
+
+fn binds_replaced_key(hash: &str, rotated: Option<&PolicyKey>) -> bool {
+    rotated.is_some_and(|key| key.hash() != hash)
+}
+
 fn rotation_needed(
     current: &PolicyKey,
     tpm_enrolled: impl FnOnce() -> Result<bool>,
@@ -277,6 +294,15 @@ mod tests {
         let legacy = rsa(3072);
         assert!(rotation_needed(&legacy, || Ok(false)).unwrap());
         assert!(!rotation_needed(&legacy, || Ok(true)).unwrap());
+    }
+
+    #[test]
+    fn a_boot_before_the_rotation_binds_the_replaced_key() {
+        let original = rsa(3072);
+        let rotated = rsa(SIZE);
+        assert!(binds_replaced_key(&original.hash(), Some(&rotated)));
+        assert!(!binds_replaced_key(&rotated.hash(), Some(&rotated)));
+        assert!(!binds_replaced_key(&original.hash(), None));
     }
 
     #[test]

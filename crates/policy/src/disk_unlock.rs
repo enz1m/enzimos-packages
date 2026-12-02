@@ -126,6 +126,8 @@ fn require_recovery(header: &Value) -> Result<()> {
 fn tpm_fallback_message(line: &str) -> bool {
     // The LUKS2 token plugin reports a PCR mismatch without the fallback wording.
     line.starts_with("TPM policy does not match current system state.")
+        // A token bound to another PCR policy key has no signature for this boot.
+        || line.starts_with("No signature for current PCR policy in TPM2 signature JSON")
         || line.contains("falling back to traditional unlocking")
             && (line.starts_with("TPM2 ")
                 || line.starts_with("No TPM2 metadata matching the current system state "))
@@ -299,6 +301,15 @@ pub fn set_mode(
     let before = header(&block)?;
     require_recovery(&before)?;
     let initial = mode(&before)?;
+    if requested != "passphrase" {
+        let options = files::read_kernel(Path::new("/proc/cmdline"), 65536)?;
+        let options =
+            std::str::from_utf8(&options).map_err(|_| Error("boot options encoding".into()))?;
+        require(
+            !crate::secure_pcr::rotated_after_boot(options.trim())?,
+            "disk-tpm-restart-required",
+        )?;
+    }
     let password = memfile::sealed("enzimos-disk-passphrase", password)?;
     let devices = [block.file.as_fd(), password.as_fd()];
     run(
@@ -431,6 +442,9 @@ mod tests {
         ));
         assert!(tpm_fallback_message(
             "TPM policy does not match current system state. Either system has been tampered with or policy out-of-date: Operation not permitted"
+        ));
+        assert!(tpm_fallback_message(
+            "No signature for current PCR policy in TPM2 signature JSON, token does not apply to current boot state: Device not a stream"
         ));
     }
 }
