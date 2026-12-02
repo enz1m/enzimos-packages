@@ -219,7 +219,7 @@ impl<'g> Observation<'g> {
             )?;
             if row["state"] != "cancelled" {
                 require(
-                    !crate::boot_retirement_plan::mentions(row, generation)?
+                    !crate::boot_retirement_plan::backend_mentions(row, generation)?
                         || conclusions.historical_backend_record(row)?,
                     "original backend record protects generation",
                 )?;

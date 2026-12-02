@@ -372,6 +372,7 @@ impl Loaders {
                     .as_ref()
                     .ok_or_else(|| Error("actual original pin protection absent".into()))?
                     .pins()?,
+                &plan::restore_points(admission.guard)?,
             )?;
         } else {
             require(
@@ -444,6 +445,7 @@ impl Loaders {
                     .as_ref()
                     .ok_or_else(|| Error("original continuation pins absent".into()))?
                     .pins()?,
+                &plan::restore_points(admission.guard)?,
             )?;
         } else {
             require(

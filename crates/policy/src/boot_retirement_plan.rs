@@ -71,6 +71,36 @@ pub(crate) fn without_bios(text: &str, generation: &str) -> Result<String> {
     )?;
     Ok(rewritten)
 }
+pub(crate) type RestorePoints = std::collections::BTreeMap<String, (String, String)>;
+/// Ready restore points by the generation that boots them: their root UUID and
+/// the UUID of the root they were snapshotted from.
+///
+/// # Errors
+///
+/// Fails when the birth registry cannot be read.
+pub(crate) fn restore_points(guard: &crate::storage_runtime::Guard) -> Result<RestorePoints> {
+    let filesystem = json::string(&guard.configuration["filesystem_uuid"])?.to_owned();
+    let births = crate::control_registry::read(guard, "root-births", 80, |v, id| {
+        crate::birth::validate(v, id, &filesystem)
+    })?;
+    let mut sources = std::collections::BTreeMap::new();
+    for (id, birth) in births {
+        if birth["phase"] == "ready"
+            && birth["transaction"] == id.as_str()
+            && id.starts_with("old-")
+            && let (Some(root), Some(source)) = (
+                birth["root"]["uuid"].as_str(),
+                birth["source"]["uuid"].as_str(),
+            )
+            && birth["snapshot"]["object"]["parent_uuid"] == source
+            && birth["root"]["parent_uuid"] == birth["snapshot"]["object"]["uuid"]
+            && root != source
+        {
+            sources.insert(id, (root.to_owned(), source.to_owned()));
+        }
+    }
+    Ok(sources)
+}
 pub(crate) fn retention(
     data: &Value,
     generation: &str,
@@ -78,6 +108,7 @@ pub(crate) fn retention(
     running: Option<&str>,
     selected: &BTreeSet<String>,
     pins: &Value,
+    restore_points: &RestorePoints,
 ) -> Result<()> {
     identity::safe_id(generation)?;
     identity::uuid(boot)?;
@@ -126,13 +157,31 @@ pub(crate) fn retention(
             >= 2,
         "two newer ready generations must remain",
     )?;
+    confirmed_root_retained(rows, generation, restore_points)
+}
+// The last entry of a confirmed root may go only while two other confirmed
+// roots remain, or while that root or a restore point of it stays bootable.
+fn confirmed_root_retained(
+    rows: &serde_json::Map<String, Value>,
+    generation: &str,
+    restore_points: &RestorePoints,
+) -> Result<()> {
+    let candidate = &rows[generation];
     let retained = rows
         .iter()
         .filter(|(id, r)| id.as_str() != generation && r["state"] == "ready")
         .map(|(_, r)| r)
         .collect::<Vec<_>>();
     let root = &candidate["material"]["root_identity"]["uuid"];
+    let restored = rows.iter().any(|(id, r)| {
+        id.as_str() != generation
+            && r["state"] == "ready"
+            && restore_points.get(id).is_some_and(|(point, source)| {
+                r["material"]["root_identity"]["uuid"] == point.as_str() && *root == source.as_str()
+            })
+    });
     if !candidate["first_confirmation"].is_null()
+        && !restored
         && !retained
             .iter()
             .any(|r| &r["material"]["root_identity"]["uuid"] == root)
@@ -174,6 +223,26 @@ pub(crate) fn tombstone(data: &Value, generation: &str, boot: &str) -> Result<Va
         enzimos_platform::json::string(&data["filesystem_uuid"])?,
     )?;
     Ok(after)
+}
+/// Whether backend job `row` protects `generation` from boot retirement.
+///
+/// The generation a completed update job published, named in its result, is
+/// history; the generation's own state (running, default, newest, pinned)
+/// protects it instead. Any other mention protects it.
+///
+/// # Errors
+///
+/// Fails when `row` cannot be encoded.
+pub fn backend_mentions(row: &Value, generation: &str) -> Result<bool> {
+    if row["operation"] == "update-apply"
+        && row["state"] == "completed"
+        && row["result"]["generation"] == generation
+    {
+        let mut rest = row.clone();
+        rest["result"]["generation"] = Value::Null;
+        return mentions(&rest, generation);
+    }
+    mentions(row, generation)
 }
 /// Conservative token matching retains unknown or historical references for
 /// explicit review. It cannot turn an unrecognized record into deletion permission.
@@ -306,4 +375,70 @@ pub(crate) fn intent(
     intent["intent_sha256"] = value!(json::fingerprint(&intent)?);
     crate::retirement_journal::intent(&intent)?;
     Ok((intent, after))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_restore_point_keeps_the_previous_confirmed_root_bootable() {
+        let row = |root: &str, confirmed: bool| {
+            value!({"state":"ready","material":{"root_identity":{"uuid":root}},
+                "first_confirmation": if confirmed { value!({"boot":"b"}) } else { Value::Null }})
+        };
+        // After an update: the previous confirmed version, the restore point
+        // snapshotted from its root, and the new confirmed version.
+        let rows = value!({
+            "api-previous": row("root-previous", true),
+            "old-api-new": row("root-restore", false),
+            "api-new": row("root-new", true),
+        });
+        let rows = rows.as_object().unwrap();
+        let none = RestorePoints::new();
+        assert!(confirmed_root_retained(rows, "api-previous", &none).is_err());
+        let linked = RestorePoints::from([(
+            "old-api-new".to_owned(),
+            ("root-restore".to_owned(), "root-previous".to_owned()),
+        )]);
+        assert!(confirmed_root_retained(rows, "api-previous", &linked).is_ok());
+        // A link that names another root, or a restore point that is not
+        // ready, protects nothing.
+        let elsewhere = RestorePoints::from([(
+            "old-api-new".to_owned(),
+            ("root-restore".to_owned(), "root-other".to_owned()),
+        )]);
+        assert!(confirmed_root_retained(rows, "api-previous", &elsewhere).is_err());
+        let mut preparing = rows.clone();
+        preparing["old-api-new"]["state"] = value!("preparing");
+        assert!(confirmed_root_retained(&preparing, "api-previous", &linked).is_err());
+        // The new confirmed version stays protected while it is the only one.
+        assert!(confirmed_root_retained(rows, "api-new", &linked).is_err());
+    }
+
+    #[test]
+    fn a_completed_update_protects_its_generation_only_through_other_mentions() {
+        let generation = "api-0123456789abcdef0123456789abcdef";
+        let row = value!({"operation":"update-apply","state":"completed",
+            "request_id":"0123456789abcdef0123456789abcdef",
+            "plan":{"observation":{"source":"rolling"}},
+            "result":{"generation":generation,"status":"prepared-not-rebooted"}});
+        assert!(mentions(&row, generation).unwrap());
+        assert!(!backend_mentions(&row, generation).unwrap());
+        // The fallback published beside it is a different name.
+        assert!(!backend_mentions(&row, &format!("old-{generation}")).unwrap());
+
+        let mut elsewhere = row.clone();
+        elsewhere["plan"]["observation"]["generation"] = value!(generation);
+        assert!(backend_mentions(&elsewhere, generation).unwrap());
+        for (key, other) in [("state", "uncertain"), ("operation", "recovery-prepare")] {
+            let mut changed = row.clone();
+            changed[key] = value!(other);
+            assert!(backend_mentions(&changed, generation).unwrap(), "{key}");
+        }
+        let mut retire = row;
+        retire["operation"] = value!("boot-retire");
+        retire["plan"]["selection"] = value!({"generation":generation});
+        assert!(backend_mentions(&retire, generation).unwrap());
+    }
 }

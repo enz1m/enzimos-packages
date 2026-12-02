@@ -655,11 +655,13 @@ impl References {
             )?;
             if epoch.body["state"] != "cancelled" {
                 require(
-                    !enzimos_policy::boot_retirement_plan::mentions(&epoch.body, generation)?
-                        || conclusions
-                            .map(|c| c.historical_backend_record(&epoch.body))
-                            .transpose()?
-                            .unwrap_or(false),
+                    !enzimos_policy::boot_retirement_plan::backend_mentions(
+                        &epoch.body,
+                        generation,
+                    )? || conclusions
+                        .map(|c| c.historical_backend_record(&epoch.body))
+                        .transpose()?
+                        .unwrap_or(false),
                     "original backend record protects boot generation",
                 )?;
             }

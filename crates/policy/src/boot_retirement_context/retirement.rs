@@ -434,6 +434,7 @@ impl<'a, 'g: 'a> Context<'a, 'g> {
             markers.first().copied(),
             &selected,
             &self.pins.evidence()?["pins"],
+            &plan::restore_points(self.guard)?,
         )?;
         let (entries, _) = plan::entry_names(&self.generation)?;
         let mut ukis = BTreeMap::new();
