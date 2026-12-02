@@ -4,9 +4,10 @@
 //! Keep the newest update pair during routine maintenance. An update that
 //! needs the slots can replace a newer, unconfirmed rolling publication.
 use crate::{
-    boot_options, boot_retirement_cli,
+    boot_retirement_cli,
     boot_retirement_context::Context,
-    boot_retirement_plan, catalog, control_registry, filesystem, operation,
+    boot_retirement_plan::{self, RunningVersion},
+    catalog, control_registry, filesystem, operation,
     recovery_journal::Records,
     storage_runtime,
     storage_runtime::Guard,
@@ -39,7 +40,7 @@ pub(crate) const fn target() -> usize {
 fn candidates(
     generations: &Value,
     protected: &BTreeSet<String>,
-    running: Option<&str>,
+    running: Option<&RunningVersion<'_>>,
 ) -> Result<Vec<String>> {
     let rows = json::object(generations)?;
     let mut ordered = rows
@@ -49,7 +50,7 @@ fn candidates(
     ordered.sort_by_key(|(ordinal, _, _)| *ordinal);
     let older = ordered.len().saturating_sub(KEEP_NEWEST);
     let confirmed = boot_retirement_plan::newest_confirmed(rows);
-    let running_ordinal = running.and_then(|name| rows.get(name)?.get("ordinal")?.as_u64());
+    let running_ordinal = running.and_then(|version| version.ordinal(rows));
     let mut offered = Vec::new();
     if running_ordinal.is_some() {
         // Retire the unused trial before its fallback when one slot suffices.
@@ -66,7 +67,7 @@ fn candidates(
     }
     for (_, name, row) in &ordered[..older] {
         if row["state"] == "ready"
-            && Some(name.as_str()) != running
+            && running.is_none_or(|version| !version.matches(name, row))
             && !protected.contains(*name)
             && !boot_retirement_plan::protected_pair(name, confirmed)
             && !offered.contains(name)
@@ -263,13 +264,16 @@ fn retain(
         .collect::<BTreeSet<_>>();
     let generations = catalog_generations()?;
     let before = generations.as_object().map_or(0, serde_json::Map::len);
-    let running = if for_update && before > target() {
-        let options = crate::boot_retirement_context::command_line()?;
-        boot_options::marker(&options, "enzimos.generation").ok()
-    } else {
-        None
-    };
-    let offered = candidates(&generations, &protected, running.as_deref())?;
+    let options = (for_update && before > target())
+        .then(crate::boot_retirement_context::command_line)
+        .transpose()?;
+    let running = options
+        .as_deref()
+        .map(|options| {
+            RunningVersion::observe(options, json::string(&guard.configuration["root_subvol"])?)
+        })
+        .transpose()?;
+    let offered = candidates(&generations, &protected, running.as_ref())?;
     let mut remaining = before;
     let mut retired = Vec::new();
     let mut skipped = Vec::new();
@@ -559,25 +563,50 @@ mod tests {
             (abandoned): {"ordinal":4,"state":"ready","first_confirmation":null},
         });
         let protected = BTreeSet::new();
+        let current_options = format!("rootflags=subvol=running enzimos.generation={current}");
+        let abandoned_options = format!("rootflags=subvol=trial enzimos.generation={abandoned}");
+        let current_boot = RunningVersion::observe(&current_options, "running").unwrap();
+        let trial_boot = RunningVersion::observe(&abandoned_options, "trial").unwrap();
         assert!(
             candidates(&generations, &protected, None)
                 .unwrap()
                 .is_empty()
         );
         assert_eq!(
-            candidates(&generations, &protected, Some(current)).unwrap(),
+            candidates(&generations, &protected, Some(&current_boot)).unwrap(),
             [abandoned.to_owned(), abandoned_restore.clone()],
         );
         assert!(
-            candidates(&generations, &protected, Some(abandoned))
+            candidates(&generations, &protected, Some(&trial_boot))
                 .unwrap()
                 .is_empty()
         );
 
         generations[abandoned]["first_confirmation"] = value!({"kernel":"linux"});
         assert_eq!(
-            candidates(&generations, &protected, Some(abandoned)).unwrap(),
+            candidates(&generations, &protected, Some(&trial_boot)).unwrap(),
             [restore, current.to_owned()],
         );
+    }
+
+    #[test]
+    fn an_unregistered_install_can_reclaim_an_unconfirmed_update() {
+        let abandoned = "api-33333333333333333333333333333333";
+        let generations = value!({
+            "installed":{"ordinal":1,"state":"ready","material":{"root_identity":{"path":"installed"}}},
+            (abandoned):{"ordinal":2,"state":"ready","first_confirmation":null},
+        });
+        let installed = RunningVersion::observe("rootflags=subvol=installed", "installed").unwrap();
+        let protected = BTreeSet::new();
+        assert_eq!(
+            candidates(&generations, &protected, Some(&installed)).unwrap(),
+            [abandoned.to_owned()],
+        );
+        let unregistered = RunningVersion::observe("rootflags=subvol=base", "base").unwrap();
+        assert_eq!(
+            candidates(&generations, &protected, Some(&unregistered)).unwrap(),
+            [abandoned.to_owned()],
+        );
+        assert!(RunningVersion::observe("rootflags=subvol=foreign", "base").is_err());
     }
 }

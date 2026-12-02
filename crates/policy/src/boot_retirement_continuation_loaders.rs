@@ -352,20 +352,15 @@ impl Loaders {
             .get(&self.generation)
             .is_some()
         {
-            let markers: Vec<_> = self
-                .command_line
-                .split_whitespace()
-                .filter_map(|s| s.strip_prefix("enzimos.generation="))
-                .collect();
-            require(
-                markers.len() == 1,
-                "actual running-generation marker changed",
+            let running = plan::RunningVersion::observe(
+                &self.command_line,
+                enzimos_platform::json::string(&admission.guard.configuration["root_subvol"])?,
             )?;
             plan::retention(
                 &admission.catalog.data,
                 &self.generation,
                 &operation::boot_id()?,
-                Some(markers[0]),
+                &running,
                 &self.selected,
                 &admission
                     .references
@@ -425,20 +420,15 @@ impl Loaders {
             .get(&self.generation)
             .is_some()
         {
-            let markers: Vec<_> = self
-                .command_line
-                .split_whitespace()
-                .filter_map(|s| s.strip_prefix("enzimos.generation="))
-                .collect();
-            require(
-                markers.len() == 1,
-                "one actual running-generation marker required for continuation",
+            let running = plan::RunningVersion::observe(
+                &self.command_line,
+                enzimos_platform::json::string(&admission.guard.configuration["root_subvol"])?,
             )?;
             plan::retention(
                 &admission.catalog.data,
                 &self.generation,
                 &operation::boot_id()?,
-                Some(markers[0]),
+                &running,
                 &self.selected,
                 &admission
                     .references

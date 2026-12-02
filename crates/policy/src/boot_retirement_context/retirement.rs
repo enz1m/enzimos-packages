@@ -417,21 +417,16 @@ impl<'a, 'g: 'a> Context<'a, 'g> {
             "original live recovery references protect boot generation",
         )?;
         let boot = operation::boot_id()?;
-        let markers = self
-            .command_line
-            .split_whitespace()
-            .filter_map(|w| w.strip_prefix("enzimos.generation="))
-            .collect::<Vec<_>>();
-        require(markers.len() <= 1, "ambiguous actual running generation")?;
-        if let Some(marker) = markers.first() {
-            identity::safe_id(marker)?;
-        }
+        let running = plan::RunningVersion::observe(
+            &self.command_line,
+            enzimos_platform::json::string(&self.guard.configuration["root_subvol"])?,
+        )?;
         let selected = selected(&self.texts, &self.firmware)?;
         plan::retention(
             &self.transaction.data,
             &self.generation,
             &boot,
-            markers.first().copied(),
+            &running,
             &selected,
             &self.pins.evidence()?["pins"],
             &plan::restore_points(self.guard)?,

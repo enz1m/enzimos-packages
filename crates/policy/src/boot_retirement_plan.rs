@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Closed boot retirement calculations. Data alone confers no filesystem authority.
-use crate::{boot_entries, catalog, identity};
+use crate::{boot_entries, boot_options, catalog, identity};
 use enzimos_platform::{Error, Result, json, require};
 use serde_json::{Value, json as value};
 use std::collections::BTreeSet;
@@ -101,6 +101,60 @@ pub(crate) fn restore_points(guard: &crate::storage_runtime::Guard) -> Result<Re
     }
     Ok(sources)
 }
+pub(crate) struct RunningVersion<'a> {
+    name: Option<&'a str>,
+    root: &'a str,
+}
+
+impl<'a> RunningVersion<'a> {
+    pub(crate) fn observe(options: &'a str, root: &'a str) -> Result<Self> {
+        require(
+            boot_options::subvolume_from_options(options)? == root,
+            "actual boot options differ from the mounted root",
+        )?;
+        require(
+            !options.split_whitespace().any(|word| {
+                matches!(
+                    word.split_once('=').map(|(key, _)| key),
+                    Some(
+                        "init"
+                            | "rdinit"
+                            | "enzimos.staged"
+                            | "enzimos.run"
+                            | "enzimos.recovery"
+                            | "enzimos.handoff"
+                    )
+                )
+            }),
+            "a regular managed boot is required for retirement",
+        )?;
+        let mut names = options
+            .split_whitespace()
+            .filter_map(|word| word.strip_prefix("enzimos.generation="));
+        let name = names.next();
+        require(
+            names.next().is_none(),
+            "ambiguous actual running generation",
+        )?;
+        if let Some(name) = name {
+            identity::safe_id(name)?;
+        }
+        Ok(Self { name, root })
+    }
+
+    pub(crate) fn matches(&self, name: &str, row: &Value) -> bool {
+        self.name == Some(name) || row["material"]["root_identity"]["path"] == self.root
+    }
+
+    pub(crate) fn ordinal(&self, rows: &serde_json::Map<String, Value>) -> Option<u64> {
+        rows.iter()
+            .filter(|(name, row)| self.matches(name, row))
+            .filter_map(|(_, row)| row["ordinal"].as_u64())
+            .max()
+            .or_else(|| self.name.is_none().then_some(0))
+    }
+}
+
 pub(crate) fn newest_confirmed(rows: &serde_json::Map<String, Value>) -> Option<(&str, u64)> {
     rows.iter()
         .filter(|(_, row)| row["state"] == "ready" && !row["first_confirmation"].is_null())
@@ -135,7 +189,7 @@ pub(crate) fn retention(
     data: &Value,
     generation: &str,
     boot: &str,
-    running: Option<&str>,
+    running: &RunningVersion<'_>,
     selected: &BTreeSet<String>,
     pins: &Value,
     restore_points: &RestorePoints,
@@ -150,7 +204,7 @@ pub(crate) fn retention(
     require(
         candidate["state"] == "ready"
             && candidate["created_boot"] != boot
-            && running != Some(generation),
+            && !running.matches(generation, candidate),
         "unfinished/current/this-boot generation protected",
     )?;
     let (entries, titles) = entry_names(generation)?;
@@ -185,7 +239,7 @@ pub(crate) fn retention(
         "newest confirmed generation and its restore point are protected",
     )?;
     let ordinal = json::unsigned(&candidate["ordinal"])?;
-    let running_ordinal = running.and_then(|name| rows.get(name)?.get("ordinal")?.as_u64());
+    let running_ordinal = running.ordinal(rows);
     require(
         (rows.len() > crate::generation_retention::target()
             && replaceable_rolling_generation(generation, candidate, running_ordinal, confirmed))
