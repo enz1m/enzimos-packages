@@ -8,8 +8,8 @@ build() {
     add_binary /usr/bin/mkdir
     add_binary /usr/bin/chown
     add_binary /usr/bin/bash
-    add_file /usr/lib/enzimos-native/live-preview-initrd
-    add_file /usr/lib/enzimos-native/live-preview-initrd.service /usr/lib/systemd/system/enzimos-live-preview-initrd.service
+    add_file /usr/lib/enzimos-live-update/live-preview-initrd
+    add_file /usr/lib/enzimos-live-update/live-preview-initrd.service /usr/lib/systemd/system/enzimos-live-preview-initrd.service
     add_symlink /usr/lib/systemd/system/initrd-root-fs.target.requires/enzimos-live-preview-initrd.service ../enzimos-live-preview-initrd.service
 }
 

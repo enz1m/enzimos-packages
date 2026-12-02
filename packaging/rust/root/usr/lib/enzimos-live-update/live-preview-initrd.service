@@ -10,5 +10,5 @@ OnFailureJobMode=replace-irreversibly
 
 [Service]
 Type=oneshot
-ExecStart=/usr/lib/enzimos-native/live-preview-initrd
+ExecStart=/usr/lib/enzimos-live-update/live-preview-initrd
 RemainAfterExit=yes

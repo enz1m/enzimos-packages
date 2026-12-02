@@ -149,12 +149,12 @@
       "target": "usr/lib/initcpio/install/enzimos-live-preview",
       "mode": 420
     },
-    "packaging/rust/root/usr/lib/enzimos-native/live-preview-initrd": {
-      "target": "usr/lib/enzimos-native/live-preview-initrd",
+    "packaging/rust/root/usr/lib/enzimos-live-update/live-preview-initrd": {
+      "target": "usr/lib/enzimos-live-update/live-preview-initrd",
       "mode": 493
     },
-    "packaging/rust/root/usr/lib/enzimos-native/live-preview-initrd.service": {
-      "target": "usr/lib/enzimos-native/live-preview-initrd.service",
+    "packaging/rust/root/usr/lib/enzimos-live-update/live-preview-initrd.service": {
+      "target": "usr/lib/enzimos-live-update/live-preview-initrd.service",
       "mode": 420
     }
   }
