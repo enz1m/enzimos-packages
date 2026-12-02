@@ -45,15 +45,28 @@ pub(super) fn prepare(id: &str) -> Result<Value> {
     operation::root_only()?;
     require(super::enabled()?, "managed live update mode disabled")?;
     crate::recovery_bootstrap::protect_credentials()?;
-    let lock = operation::lock()?;
+    let lock = operation::lock_for_live_update()?;
+    crate::update_apply_pending::entry()?;
+    crate::signed_entry::enable::pending_entry()?;
     let mut pacman_lock = crate::pacman_lock::PacmanLock::acquire()?;
     let guard = storage_runtime::Guard::observe()?;
+    let state = State::open(false)?;
+    super::retention::idle(&state)?;
+    let intent = if let Some(record) = state.read(super::CURRENT, LIMIT)?.filter(super::pending) {
+        require(
+            record["bootable"] == true && guard.backup_root_binding()?["root"] == record["root"],
+            "interrupted update has no verified predecessor for the running root",
+        )?;
+        boot::restore_from_safe_default(&record)?
+    } else {
+        boot::restore_intent()?
+    };
     let mut top = storage_runtime::TopMount::open(&guard)?;
     let result = prepare_clone(
         id,
         &guard.configuration,
         top.path(),
-        boot::restore_intent()?,
+        intent,
         &lock,
         &mut || {
             guard.recheck()?;

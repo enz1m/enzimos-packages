@@ -643,7 +643,11 @@ pub fn gate(action: &str, input: impl Read) -> Result<()> {
         }
         package_owner(&t)?;
     }
-    let lock = operation::lock_for_live_update()?;
+    let lock = if matches!(action, "complete" | "uncertain") {
+        operation::lock_for_live_publication()?
+    } else {
+        operation::lock_for_live_update()?
+    };
     let state = State::open(action == "begin")?;
     lock.recheck()?;
     if action == "begin" {

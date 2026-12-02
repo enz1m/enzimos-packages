@@ -132,6 +132,21 @@ fn observe_selector(volume: &Volume) -> Result<Value> {
     Ok(value!({"uuid":volume.uuid,"uefi":uefi,"selector":selector,
         "before":texts[selector],"bios_before":bios,"options":options}))
 }
+pub(super) fn restore_from_safe_default(record: &Value) -> Result<Value> {
+    verify(record)?;
+    let observed = recovery_intent()?;
+    let ready = record
+        .get("live_publication")
+        .unwrap_or(&record["publication"]);
+    require(
+        observed["uuid"] == record["boot"]["uuid"]
+            && observed["uefi"] == record["boot"]["uefi"]
+            && observed["before"] == ready["safe"],
+        "safe boot selection changed since the interrupted transaction",
+    )?;
+    Ok(observed)
+}
+
 pub(super) fn recovery_intent() -> Result<Value> {
     let volume = Volume::observe()?;
     let uefi = recovery_activation_runtime::efi_guard()?;
