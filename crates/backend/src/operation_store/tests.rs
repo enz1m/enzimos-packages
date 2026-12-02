@@ -205,6 +205,7 @@ fn settles_an_interrupted_rolling_update_once_with_its_known_outcome() {
         .plan(ID, owner, "update-apply", plan(observation))
         .unwrap();
     let digest = planned["plan_sha256"].as_str().unwrap().to_owned();
+    assert!(!store.update_in_progress().unwrap());
     // A planned or running job is not settled: only one that stopped is.
     store
         .settle_interrupted_update(ID, Settled::Stopped)
@@ -218,6 +219,10 @@ fn settles_an_interrupted_rolling_update_once_with_its_known_outcome() {
         store
             .advance(ID, owner, &digest, state, progress, Value::Null)
             .unwrap();
+        assert_eq!(
+            store.update_in_progress().unwrap(),
+            matches!(state, "queued" | "running")
+        );
     }
     let uncertain = store.status(ID, owner).unwrap();
     assert!(interrupted_update::candidate(&uncertain));
