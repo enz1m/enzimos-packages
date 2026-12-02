@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Opt-in live ALPM preflight, Btrfs restore capture and durable status.
 mod boot;
+mod payloads;
 mod restore;
 mod retention;
 mod running;
@@ -530,7 +531,12 @@ fn finish_ready(
         "applied"
     });
     state.write(&format!("{}.json", field(&record, "id")?), &record)?;
-    state.write(CURRENT, &record)
+    state.write(CURRENT, &record)?;
+    // The update is complete. A retained payload is retried after the next one.
+    if let Err(error) = payloads::retire(state, &record, lock) {
+        eprintln!("managed live update: superseded boot files retained: {error}");
+    }
+    Ok(())
 }
 
 fn transition(t: &Transaction, state: &State, action: &str, lock: files::Lock) -> Result<()> {

@@ -18,7 +18,12 @@ pub(super) fn idle(state: &State) -> Result<()> {
     )
 }
 
-fn remove_artifact(volume: &Volume, name: &str, digest: &Value, lock: &files::Lock) -> Result<()> {
+pub(super) fn remove_artifact(
+    volume: &Volume,
+    name: &str,
+    digest: &Value,
+    lock: &files::Lock,
+) -> Result<()> {
     let path = Path::new(name);
     let artifact = volume.artifact(path, 256 * super::MIB)?;
     require(value!(artifact.sha) == *digest, "retired artifact changed")?;
