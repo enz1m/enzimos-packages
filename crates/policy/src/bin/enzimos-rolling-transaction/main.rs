@@ -458,10 +458,6 @@ mod tests {
 
     #[test]
     fn binds_archive_repository_version_and_removal_lists() {
-        require(
-            !manual_intervention,
-            "package resolution requires manual intervention",
-        )?;
         let plan = value!({
             "packages": [{"name":"new","version":"2-1","repo":"extra","sha256":"reviewed"}],
             "removals": [{"name":"old","version":"1-1"}],
