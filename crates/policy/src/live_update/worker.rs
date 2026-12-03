@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 //! Root-owned review and supervised live apply entry points.
-use super::{LIMIT, State, clock, enabled, field, trust};
+use super::{LIMIT, State, boot, clock, enabled, field, impact, trust};
 use crate::{generation_stage, operation, rolling_update};
 use enzimos_platform::{Error, Result, files, json, process, require};
 use serde_json::{Value, json as value};
-use std::path::Path;
 use std::time::Duration;
+use std::{io::Write, path::Path};
 
 const REVIEW: &str = "review.json";
 const REVIEW_PATH: &str = "/var/lib/enzimos-control/live-update-v1/review.json";
@@ -58,7 +58,13 @@ pub fn check() -> Result<Value> {
     let state = State::open(true)?;
     super::restore::idle(&state)?;
     let check = rolling_update::Check::observe()?;
+    let predicted = if check.review["status"] == "available" {
+        predict(&check, guard.root_descriptor()?)?
+    } else {
+        Value::Null
+    };
     let mut review = check.review;
+    review["predicted"] = predicted;
     let databases = recorded_databases(&review)?;
     let epoch = trust::epoch(&state, &databases)?;
     review["live_schema"] = value!(1);
@@ -73,6 +79,79 @@ pub fn check() -> Result<Value> {
         result["result"] = value!("nothing-to-do");
     }
     Ok(result)
+}
+
+fn predict(check: &rolling_update::Check, root: &std::fs::File) -> Result<Value> {
+    let packages = json::array(&check.review["packages"])?;
+    let names = packages
+        .iter()
+        .chain(json::array(&check.review["removals"])?)
+        .map(|row| field(row, "name"))
+        .collect::<Result<Vec<_>>>()?;
+    let mut archives = Vec::new();
+    if !packages.is_empty() {
+        let cache = files::directory(Path::new(CACHE), Some(0))?;
+        let mut binding = tempfile::NamedTempFile::new_in(&check.db)?;
+        binding.write_all(&json::canonical(&check.review)?)?;
+        let output = check.transaction("download", Path::new(CACHE), binding.path())?;
+        require(
+            output.status.success(),
+            &process::refusal(check.transaction_path(), &output),
+        )?;
+        let mut found = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(CACHE)? {
+            let entry = entry?;
+            let filename = entry.file_name();
+            let Some(filename) = filename.to_str() else {
+                continue;
+            };
+            let Some(row) = packages.iter().find(|row| {
+                row["name"]
+                    .as_str()
+                    .zip(row["version"].as_str())
+                    .is_some_and(|(name, version)| {
+                        crate::package_archive::filename_matches(filename, name, version)
+                    })
+            }) else {
+                continue;
+            };
+            let file = files::open_relative(&cache, Path::new(filename))?;
+            let hash = enzimos_platform::stream_copy::hash_borrowed(
+                &file,
+                8 * 1024 * 1024 * 1024,
+                Some(0),
+            )?
+            .1;
+            if row["sha256"] == hash && found.insert(hash) {
+                archives.push(file);
+            }
+        }
+        require(
+            archives.len() == packages.len(),
+            "reviewed package archive missing from cache",
+        )?;
+    }
+    crate::recovery_bootstrap::protect_credentials()?;
+    let boot = boot::intent()?;
+    let anchors = boot::live_intent(&boot)?;
+    let members = boot::initramfs_members(&boot, &anchors)?;
+    Ok(impact::projected(root, &names, &archives, &members)?.prediction())
+}
+
+pub(super) fn verify_prediction(state: &State, digest: &str, prediction: &Value) -> Result<()> {
+    let review = state
+        .read(REVIEW, LIMIT)?
+        .ok_or_else(|| Error("no live package review".into()))?;
+    require(
+        review_digest(&review)? == digest,
+        "live package review changed before admission",
+    )?;
+    require(
+        review
+            .get("predicted")
+            .is_none_or(|value| value == prediction),
+        "activation changed since the package check",
+    )
 }
 
 fn approved(expected: &str) -> Result<Value> {

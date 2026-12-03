@@ -26,34 +26,6 @@ fn restart_reason(name: &str) -> &'static str {
     }
 }
 
-/// Predicted activation for a reviewed but not yet applied package set.
-fn predicted(names: &[&str]) -> Value {
-    let restart = names.iter().find(|name| {
-        name.starts_with("linux")
-            && !name.starts_with("linux-api-headers")
-            && !name.starts_with("linux-firmware")
-            || name.ends_with("-ucode")
-            || matches!(**name, "systemd" | "mkinitcpio" | "cryptsetup")
-    });
-    if let Some(name) = restart {
-        return value!({"action":"restart","reason":restart_reason(name)});
-    }
-    if names.iter().any(|name| {
-        matches!(
-            *name,
-            "enzui-desktop"
-                | "enzimos-desktop-runtime"
-                | "enz-hyprland"
-                | "mesa"
-                | "enzimos-agent-harness"
-                | "enzimos-ai-broker"
-        ) || name.starts_with("xdg-desktop-portal")
-    }) {
-        return value!({"action":"sign-out","reason":"desktop"});
-    }
-    Value::Null
-}
-
 fn rows(list: &Value) -> Value {
     Value::Array(
         list.as_array()
@@ -83,17 +55,13 @@ fn review(state: &State, records: &[Value]) -> Result<Value> {
     }
     let packages = review["packages"].as_array().cloned().unwrap_or_default();
     let removals = review["removals"].as_array().cloned().unwrap_or_default();
-    let names = packages
-        .iter()
-        .filter_map(|row| row["name"].as_str())
-        .collect::<Vec<_>>();
     Ok(
         value!({"status":review["status"],"checked_seconds":review["checked_at"],
         "review_sha256":digest,
         "count":packages.len(),"removal_count":removals.len(),
         "download_bytes":review["download_bytes"],
         "packages":rows(&review["packages"]),"removals":rows(&review["removals"]),
-        "predicted":if review["status"] == "available" { predicted(&names) } else { Value::Null }}),
+        "predicted":if review["status"] == "available" { review["predicted"].clone() } else { Value::Null }}),
     )
 }
 
@@ -128,13 +96,18 @@ fn restored_as(args: &[String]) -> Option<String> {
 fn point(record: &Value, state: &str, interrupted: bool) -> Value {
     let packages = record["packages"].as_array().map_or(0, Vec::len);
     let removals = record["removals"].as_array().map_or(0, Vec::len);
-    let kernel_changed = record["packages"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .chain(record["removals"].as_array().into_iter().flatten())
-        .filter_map(|row| row["name"].as_str())
-        .any(|name| restart_reason(name) == "kernel");
+    let kernel_changed = record["restart_reasons"].as_array().map_or_else(
+        || {
+            record["packages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(record["removals"].as_array().into_iter().flatten())
+                .filter_map(|row| row["name"].as_str())
+                .any(|name| restart_reason(name) == "kernel")
+        },
+        |reasons| reasons.iter().any(|reason| reason == "kernel"),
+    );
     value!({"id":record["id"],"utc_seconds":record["utc_seconds"],"state":state,
         "changes":packages + removals,"kernel":record["publication"]["kernels"]["linux"],
         "kernel_changed":kernel_changed,"result":record["result"],"pinned":record["pinned"] == true,
@@ -149,16 +122,24 @@ fn activation(records: &[Value], boot: &Value) -> Value {
         .iter()
         .filter(|row| row["boot_id"] == *boot && row["phase"] == "applied")
     {
-        for row in record["packages"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .chain(record["removals"].as_array().into_iter().flatten())
-        {
-            let affected = row["affected"].as_u64().unwrap_or(0);
-            let name = row["name"].as_str().unwrap_or_default();
-            if affected & 4 != 0 && !restart.contains(&restart_reason(name)) {
-                restart.push(restart_reason(name));
+        if let Some(reasons) = record["restart_reasons"].as_array() {
+            for reason in reasons.iter().filter_map(Value::as_str) {
+                if !restart.contains(&reason) {
+                    restart.push(reason);
+                }
+            }
+        } else {
+            for row in record["packages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(record["removals"].as_array().into_iter().flatten())
+            {
+                let affected = row["affected"].as_u64().unwrap_or(0);
+                let name = row["name"].as_str().unwrap_or_default();
+                if affected & 4 != 0 && !restart.contains(&restart_reason(name)) {
+                    restart.push(restart_reason(name));
+                }
             }
         }
         if record["result"] == "applied-restart" && restart.is_empty() {
@@ -364,12 +345,5 @@ mod tests {
             stage(&value!({"phase":"applied","job":{"phase":"complete"}})),
             None
         );
-    }
-
-    #[test]
-    fn predicted_activation_follows_the_reviewed_names() {
-        assert_eq!(predicted(&["firefox", "linux"])["action"], "restart");
-        assert_eq!(predicted(&["enzui-desktop"])["action"], "sign-out");
-        assert_eq!(predicted(&["firefox"]), Value::Null);
     }
 }

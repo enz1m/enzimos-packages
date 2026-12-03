@@ -24,6 +24,60 @@ impl Read for Pread<'_> {
         Ok(count)
     }
 }
+/// Visit the payload entries of a verified package without extracting them.
+pub(crate) fn visit(
+    file: &File,
+    mut observe: impl FnMut(&str, &mut tar::Entry<'_, std::io::Take<Box<dyn Read + '_>>>) -> Result<()>,
+) -> Result<()> {
+    let before = file.metadata()?;
+    let input = Pread {
+        file,
+        offset: 0,
+        bytes: before.len(),
+    };
+    let mut magic = [0; 4];
+    file.read_exact_at(&mut magic, 0)?;
+    let decoder: Box<dyn Read> = match magic {
+        [0x28, 0xb5, 0x2f, 0xfd] => Box::new(zstd::stream::read::Decoder::new(input)?),
+        [0x1f, 0x8b, ..] => Box::new(flate2::read::GzDecoder::new(input)),
+        _ => Box::new(input),
+    };
+    let mut archive = tar::Archive::new(decoder.take(32 * 1024u64 * 1024 * 1024));
+    let mut members = std::collections::BTreeSet::new();
+    for (index, entry) in archive.entries()?.enumerate() {
+        require(index < 400_000, "package member count bound")?;
+        let mut entry = entry?;
+        if entry.header().entry_type().is_dir() {
+            continue;
+        }
+        let name = entry.path()?;
+        let name = name
+            .to_str()
+            .ok_or_else(|| Error("package path encoding".into()))?;
+        let name = name.strip_prefix("./").unwrap_or(name);
+        require(
+            !name.is_empty()
+                && name.len() <= 4096
+                && name.split('/').all(|part| !matches!(part, "" | "." | "..")),
+            "invalid package member path",
+        )?;
+        let name = name.to_owned();
+        require(
+            members.insert(name.clone()),
+            "duplicate package member path",
+        )?;
+        observe(&name, &mut entry)?;
+    }
+    require(
+        archive.into_inner().limit() > 0,
+        "expanded package byte bound",
+    )?;
+    require(
+        files::identity(&file.metadata()?) == files::identity(&before),
+        "package archive changed during payload inspection",
+    )
+}
+
 /// Identity fields of a package's `.PKGINFO`.
 ///
 /// # Errors

@@ -945,6 +945,49 @@ pub(super) fn live_intent(intent: &Value) -> Result<Value> {
     Ok(anchors)
 }
 
+pub(super) fn initramfs_members(
+    intent: &Value,
+    anchors: &Value,
+) -> Result<std::collections::BTreeSet<String>> {
+    use std::collections::BTreeSet;
+    let volume = Volume::observe()?;
+    let bios = intent["uefi"] != true;
+    let mut members = BTreeSet::new();
+    for flavor in FLAVORS {
+        let fields = boot_entries::fields(super::field(&anchors[flavor], "body")?, bios)?;
+        let (member, uki) = match fields.get("uki") {
+            Some(path) => (path, true),
+            None => (
+                fields
+                    .get(if bios { "module_path" } else { "initrd" })
+                    .ok_or_else(|| Error("installed initramfs path missing".into()))?,
+                false,
+            ),
+        };
+        let path = member
+            .trim()
+            .trim_start_matches("boot():")
+            .trim_start_matches('/');
+        let artifact = volume.artifact(Path::new(path), MAX_IMAGE)?;
+        let bytes = files::read_file(&artifact.file, MAX_IMAGE as usize, Some(0), true)?;
+        artifact.recheck()?;
+        let initrd = if uki {
+            crate::pe::sections(&bytes)?
+                .get(".initrd")
+                .copied()
+                .ok_or_else(|| Error("installed UKI lacks initramfs".into()))?
+        } else {
+            &bytes
+        };
+        for (path, entry) in crate::initramfs::inventory(initrd, &BTreeSet::new())? {
+            if matches!(entry.mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFLNK) {
+                members.insert(path);
+            }
+        }
+    }
+    Ok(members)
+}
+
 /// Boot files the installer or its signer wrote for an entry, outside the
 /// directories that dated points and live publications own.
 fn installed_files(fields: &std::collections::BTreeMap<String, String>) -> Vec<String> {

@@ -4,6 +4,7 @@ mod adopt;
 mod boot;
 mod cleanup;
 mod flatpak;
+mod impact;
 mod payloads;
 mod restore;
 mod retention;
@@ -469,24 +470,6 @@ fn require_layout(guard: &storage_runtime::Guard, installed_bytes: u64) -> Resul
     Ok(())
 }
 
-/// Installed paths of long-running session components: the desktop runtime,
-/// compositor, portals, graphics drivers, agent harness, on-device AI broker
-/// and user units. A running session keeps the replaced executables, and the
-/// AI broker refuses peers whose executable no longer matches the installed
-/// one, so such an update finishes with a sign-out.
-const SESSION_PATHS: [&str; 10] = [
-    "usr/lib/enzui/",
-    "usr/share/enzui/",
-    "usr/bin/enzui-",
-    "usr/bin/enz-hyprland",
-    "usr/bin/Hyprland",
-    "usr/lib/xdg-desktop-portal",
-    "usr/lib/dri/",
-    "usr/bin/enzimos-agent-harness",
-    "usr/lib/enzimos-ai/",
-    "usr/lib/systemd/user/",
-];
-
 /// The `%FILES%` section of a local Pacman database entry.
 fn listed_files(desc: &str) -> impl Iterator<Item = &str> {
     desc.lines()
@@ -495,23 +478,23 @@ fn listed_files(desc: &str) -> impl Iterator<Item = &str> {
         .take_while(|line| !line.is_empty())
 }
 
-fn touches_session(files: &str) -> bool {
-    listed_files(files).any(|path| SESSION_PATHS.iter().any(|prefix| path.starts_with(prefix)))
+fn transaction_names(t: &Transaction) -> Vec<&str> {
+    t.add
+        .iter()
+        .map(|row| row.name.as_str())
+        .chain(t.remove.iter().map(|row| row.name.as_str()))
+        .collect()
 }
 
-/// Whether the committed packages install session components.
-fn session_changed(t: &Transaction) -> bool {
-    t.add.iter().any(|a| {
-        let path = Path::new("/var/lib/pacman/local")
-            .join(format!("{}-{}", a.name, a.version))
-            .join("files");
-        files::read(&path, 32 * MIB as usize, Some(0), true)
-            .ok()
-            .is_some_and(|bytes| touches_session(&String::from_utf8_lossy(&bytes)))
+fn held_boot_view(record: &Value) -> bool {
+    record["boot_guard"].as_bool().unwrap_or_else(|| {
+        record["affected"]
+            .as_u64()
+            .is_some_and(|flags| flags & 4 != 0)
     })
 }
 
-fn affected(t: &Transaction) -> u64 {
+fn wire_affected(t: &Transaction) -> u64 {
     t.add
         .iter()
         .map(|a| a.affected)
@@ -548,6 +531,19 @@ fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
         .iter()
         .map(|a| trust::archive(a, &epoch["manifest"]))
         .collect::<Result<Vec<_>>>()?;
+    let archives = t
+        .add
+        .iter()
+        .map(|add| {
+            let parent = files::directory(
+                add.pin
+                    .parent()
+                    .ok_or_else(|| Error("archive parent".into()))?,
+                Some(0),
+            )?;
+            files::open_relative(&parent, Path::new("archive"))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let removals = t
         .remove
         .iter()
@@ -581,9 +577,18 @@ fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
         "pending_activation":stored_action,"bootable":false});
     cleanup::superseded_roots(state, &control, lock)?;
     record["boot"] = boot::intent()?;
-    record["affected"] = value!(affected(t));
-    if affected(t) & 4 != 0 {
-        record["live_anchors"] = boot::live_intent(&record["boot"])?;
+    let anchors = boot::live_intent(&record["boot"])?;
+    let members = boot::initramfs_members(&record["boot"], &anchors)?;
+    let impact = impact::projected(root, &transaction_names(t), &archives, &members)?;
+    if let Some(review) = t.review.as_deref() {
+        worker::verify_prediction(state, review, &impact.prediction())?;
+    }
+    let boot_guard = impact.boot_candidates || wire_affected(t) & 4 != 0;
+    record["affected"] = value!(impact.flags());
+    record["boot_guard"] = value!(boot_guard);
+    record["boot_members"] = value!(members);
+    if boot_guard {
+        record["live_anchors"] = anchors;
     }
     state.write(CURRENT, &record)?;
     subvolume::snapshot(state.dir.as_fd(), root.as_fd(), &point, true)?;
@@ -616,9 +621,16 @@ fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
     state.write(CURRENT, &record)?;
     let reserve = space::transaction_reserve(&crate::boot_volume::Volume::observe()?, t)?;
     let stage = boot::Stage::build(&saved, true, &mut || lock.recheck())?;
-    if space::for_capture(state, &control, lock, &stage, reserve, affected(t) & 4 != 0)? {
+    if space::for_capture(
+        state,
+        &control,
+        lock,
+        &stage,
+        reserve,
+        impact.flags() & 4 != 0,
+    )? {
         record["boot"] = boot::intent()?;
-        if affected(t) & 4 != 0 {
+        if boot_guard {
             record["live_anchors"] = boot::live_intent(&record["boot"])?;
         }
     }
@@ -632,7 +644,7 @@ fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
     idle.recheck()?;
     guard.recheck()?;
     boot::select_safe(&record, lock)?;
-    if affected(t) & 4 != 0 {
+    if boot_guard {
         running::hold(&saved, lock)?;
     }
     record["phase"] = value!("boot-selected");
@@ -682,6 +694,18 @@ fn finish_ready(
             publication,
         )?;
     }
+    if held_boot_view(&record)
+        && record["affected"]
+            .as_u64()
+            .is_some_and(|flags| flags & 4 == 0)
+        && record["boot_id"] == operation::boot_id()?
+    {
+        let (_, saved) = restore::point(state, field(&record, "id")?)?;
+        running::release(&saved)?;
+    }
+    if let Some(object) = record.as_object_mut() {
+        object.remove("boot_members");
+    }
     boot::restore_selector(&record, lock, allow_original)?;
     record["phase"] = value!("applied");
     record["applied_seconds"] = value!(clock()?);
@@ -721,7 +745,7 @@ fn transition(t: &Transaction, state: &State, action: &str, lock: files::Lock) -
             r["phase"] == "boot-selected" && r["bootable"] == true,
             "verified safe boot selection is required before commit",
         )?;
-        if affected(t) & 4 != 0 {
+        if held_boot_view(&r) {
             let (_, saved) = restore::point(state, field(&r, "id")?)?;
             running::verify_writer(&saved)?;
         }
@@ -761,12 +785,24 @@ fn transition(t: &Transaction, state: &State, action: &str, lock: files::Lock) -
             "live transaction needs repair or a verified restore".into(),
         ));
     }
-    if session_changed(t) {
-        r["affected"] = value!(json::unsigned(&r["affected"])? | 2);
-    }
+    let (_, saved) = restore::point(state, field(&r, "id")?)?;
+    let members = json::array(&r["boot_members"])?
+        .iter()
+        .map(json::string)
+        .map(|name| name.map(str::to_owned))
+        .collect::<Result<_>>()?;
+    let impact = impact::observed(
+        &saved,
+        &root,
+        &transaction_names(t),
+        &members,
+        held_boot_view(&r),
+    )?;
+    r["affected"] = value!(impact.flags());
+    r["restart_reasons"] = value!(impact.reasons);
     r["phase"] = value!("packages-observed");
     state.write(CURRENT, &r)?;
-    let staged = if affected(t) & 4 != 0 {
+    let staged = if impact.flags() & 4 != 0 {
         match boot::Stage::live(&root, &mut || lock.recheck()) {
             Ok(stage) => Some(stage),
             Err(error) => return Err(boot_failed(state, error)),
@@ -886,7 +922,7 @@ fn refused_by_hook(
     boot::verify(&r)?;
     boot::restore_selector(&r, &lock, true)?;
     // An unchanged running view can be released, so a retry needs no restart.
-    if affected(t) & 4 != 0 && changed.iter().all(|tree| !tree.starts_with("usr/lib/")) {
+    if held_boot_view(&r) && changed.iter().all(|tree| !tree.starts_with("usr/lib/")) {
         let (_, saved) = restore::point(&state, field(&r, "id")?)?;
         if let Err(error) = running::release(&saved) {
             eprintln!("managed live update: running kernel view kept until restart: {error}");
@@ -1017,7 +1053,7 @@ pub fn gate(action: &str, input: impl Read) -> Result<()> {
             publisher_namespace()?;
         } else {
             require(
-                affected(&t) & 4 == 0,
+                wire_affected(&t) & 4 == 0,
                 "boot updates require a pre-isolated Pacman writer",
             )?;
         }
@@ -1574,15 +1610,12 @@ mod tests {
     }
 
     #[test]
-    fn session_components_finish_with_a_sign_out() {
-        let desc = |path: &str| format!("%FILES%\nusr/\n{path}\n\n%BACKUP%\nusr/lib/enzui/x\n");
-        assert!(touches_session(&desc("usr/lib/enzui/bin/enzui-settings")));
-        assert!(touches_session(&desc("usr/bin/enzimos-agent-harness")));
-        assert!(touches_session(&desc(
-            "usr/lib/enzimos-ai/enzimos-ai-broker"
-        )));
-        assert!(!touches_session(&desc("usr/share/zoneinfo/UTC")));
-        assert!(!touches_session("%BACKUP%\nusr/lib/enzui/x\n"));
+    fn package_file_listing_excludes_backup_metadata() {
+        let desc = "%FILES%\nusr/\nusr/bin/app\n\n%BACKUP%\netc/app.conf\tchecksum\n";
+        assert_eq!(
+            listed_files(desc).collect::<Vec<_>>(),
+            ["usr/", "usr/bin/app"]
+        );
     }
 
     #[test]
