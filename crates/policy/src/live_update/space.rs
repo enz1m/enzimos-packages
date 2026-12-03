@@ -1,13 +1,24 @@
 // SPDX-License-Identifier: MIT
 //! ESP budget shared by admission and both live boot publications.
-use super::{MIB, State, wire::Transaction};
+use super::{MIB, State, boot, retention};
 use crate::{boot_volume::Volume, generation_retention, storage_runtime::Guard, update_resources};
 use enzimos_platform::{Error, Result, files, require};
-use std::{io::ErrorKind, path::Path};
+use std::{
+    fs,
+    io::ErrorKind,
+    os::{
+        fd::{AsFd, AsRawFd},
+        unix::fs::MetadataExt,
+    },
+    path::Path,
+};
 
 const RECOVERY_IMAGES: [&str; 4] = ["vmlinuz", "initrd.img", "base.sfs", "usr.sfs"];
-const MIN_RESERVE: u64 = 128 * MIB;
 const RECOVERY_GROWTH: u64 = 32 * MIB;
+const LIVE_GROWTH: u64 = 32 * MIB;
+const PUBLISHER: &str = "/usr/lib/enzimos/recovery-env-publish";
+const UKI_DIRECTORY: &str = "enzimos/secure-boot";
+const RECOVERY_LOCK_DIRECTORY: &str = "/var/lib/enzimos/recovery-env";
 
 pub(super) fn republishes(package: &str) -> bool {
     // Keep in sync with the Install/Upgrade targets in 90-enzimos-recovery-env.hook.
@@ -23,16 +34,32 @@ pub(super) fn republishes(package: &str) -> bool {
     )
 }
 
-fn recovery_reserve(esp: &Volume, republish: bool) -> Result<u64> {
-    if !republish || !Path::new("/usr/lib/enzimos/recovery-env-publish").try_exists()? {
-        return Ok(MIN_RESERVE);
+pub(super) fn recovery_reserve<'a>(
+    esp: &Volume,
+    packages: impl IntoIterator<Item = &'a str>,
+) -> Result<u64> {
+    let mut scheduled = false;
+    let mut installs_publisher = false;
+    for name in packages {
+        scheduled |= republishes(name);
+        installs_publisher |= name == "enzimos-recovery-env";
     }
+    // The hook can install its own publisher. The service only runs with the
+    // system manager present and on a volume with a loader entries directory.
+    if !scheduled
+        || !Path::new("/run/systemd/system").is_dir()
+        || !esp.path(Path::new("loader/entries"))?.is_dir()
+        || !(installs_publisher || Path::new(PUBLISHER).try_exists()?)
+    {
+        return Ok(0);
+    }
+    let (_, allocation_unit) = update_resources::capacity(&esp.directory)?;
     let mut total = 0u64;
     for name in RECOVERY_IMAGES {
         let relative = format!("enzimos/recovery-env/{name}");
         match std::fs::symlink_metadata(esp.path(Path::new(&relative))?) {
             Ok(metadata) if metadata.is_file() && metadata.len() > 0 => {
-                total = add(total, metadata.len())?;
+                total = add(total, allocated(metadata.len(), allocation_unit)?)?;
             }
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(1280 * MIB),
             Err(error) => return Err(error.into()),
@@ -43,13 +70,6 @@ fn recovery_reserve(esp: &Volume, republish: bool) -> Result<u64> {
     add(total, RECOVERY_GROWTH)
 }
 
-pub(super) fn transaction_reserve(esp: &Volume, transaction: &Transaction) -> Result<u64> {
-    recovery_reserve(
-        esp,
-        transaction.add.iter().any(|row| republishes(&row.name)),
-    )
-}
-
 pub(super) fn early_legacy_retention(
     guard: &Guard,
     lock: &files::Lock,
@@ -58,16 +78,18 @@ pub(super) fn early_legacy_retention(
     let Some(packages) = review["packages"].as_array() else {
         return Ok(());
     };
-    if !packages
-        .iter()
-        .any(|row| row["name"].as_str().is_some_and(republishes))
-    {
-        return Ok(());
-    }
     let esp = Volume::observe()?;
-    if update_resources::available(&esp.directory)?
-        >= add(recovery_reserve(&esp, true)?, 384 * MIB)?
-    {
+    clean_uki_staging(&esp, lock)?;
+    clean_recovery_staging(&esp, lock)?;
+    let reserve = recovery_reserve(&esp, packages.iter().filter_map(|row| row["name"].as_str()))?;
+    // The precise admission check uses freshly built images. At this point
+    // only the reviewed activation and installed recovery image are known.
+    let boot_estimate = if review["predicted"]["action"] == "restart" {
+        384 * MIB
+    } else {
+        192 * MIB
+    };
+    if update_resources::available(&esp.directory)? >= add(reserve, boot_estimate)? {
         return Ok(());
     }
     crate::recovery_bootstrap::protect_credentials()?;
@@ -81,26 +103,194 @@ pub(super) fn early_legacy_retention(
     )
 }
 
+fn uki_staging_name(name: &str) -> bool {
+    name.strip_suffix(".efi.new")
+        .or_else(|| name.strip_suffix(".efi.signed-new"))
+        .is_some_and(|digest| crate::identity::sha(digest).is_ok())
+}
+
+fn clean_uki_staging(esp: &Volume, lock: &files::Lock) -> Result<()> {
+    let relative = Path::new(UKI_DIRECTORY);
+    match fs::symlink_metadata(esp.path(relative)?) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        result => {
+            result?;
+        }
+    }
+    let directory = esp.directory(relative)?;
+    let names = files::directory_names(&directory, 256)?;
+    let mut staging = names
+        .iter()
+        .filter_map(|name| name.to_str())
+        .filter(|name| uki_staging_name(name))
+        .peekable();
+    if staging.peek().is_none() {
+        return Ok(());
+    }
+    crate::signed_entry::enable::pending_entry()?;
+    let texts = boot::reference_texts(esp)?;
+    for name in staging {
+        let path = format!("{UKI_DIRECTORY}/{name}");
+        if !texts
+            .values()
+            .any(|body| body.to_ascii_lowercase().contains(&path))
+        {
+            remove_staging(esp, Path::new(&path), lock)?;
+        }
+    }
+    Ok(())
+}
+
+/// Exclude a recovery publisher that may have started before Pacman owned
+/// the database lock. Never wait here: the publisher may itself be waiting
+/// for Pacman or the operation lock.
+pub(super) fn recovery_lock() -> Result<Option<fs::File>> {
+    let path = Path::new(RECOVERY_LOCK_DIRECTORY);
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        result => {
+            result?;
+        }
+    }
+    let directory = files::directory(path, Some(0))?;
+    let Some(publisher) = files::optional_relative(&directory, Path::new("lock"))? else {
+        return Ok(None);
+    };
+    let original = publisher.metadata()?;
+    require(
+        original.is_file()
+            && original.uid() == 0
+            && original.nlink() == 1
+            && original.mode() & 0o022 == 0,
+        "unsafe recovery publisher lock",
+    )?;
+    match publisher.try_lock() {
+        Ok(()) => (),
+        Err(fs::TryLockError::WouldBlock) => return Err(Error(crate::operation::BUSY.into())),
+        Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+    }
+    let named = files::open_relative(&directory, Path::new("lock"))?;
+    require(
+        files::identity(&named.metadata()?) == files::identity(&original),
+        "recovery publisher lock changed",
+    )?;
+    Ok(Some(publisher))
+}
+
+fn clean_recovery_staging(esp: &Volume, lock: &files::Lock) -> Result<()> {
+    let Some(_publisher) = recovery_lock()? else {
+        return Ok(());
+    };
+    let texts = boot::reference_texts(esp)?;
+    for path in RECOVERY_IMAGES
+        .map(|name| format!("enzimos/recovery-env/.{name}.new"))
+        .into_iter()
+        .chain(["loader/entries/enzimos-recovery-env.conf.new".into()])
+    {
+        if texts
+            .values()
+            .any(|body| body.to_ascii_lowercase().contains(&path))
+        {
+            continue;
+        }
+        remove_staging(esp, Path::new(&path), lock)?;
+    }
+    Ok(())
+}
+
+// These are temporary names owned by idle publishers. There is no final
+// entry to retire or file content to authenticate before unlinking them.
+pub(super) fn remove_staging(esp: &Volume, relative: &Path, lock: &files::Lock) -> Result<()> {
+    let path = esp.path(relative)?;
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        result => {
+            result?;
+        }
+    }
+    let parent = esp.directory(
+        relative
+            .parent()
+            .ok_or_else(|| Error("staging parent missing".into()))?,
+    )?;
+    let leaf = relative
+        .file_name()
+        .ok_or_else(|| Error("staging name missing".into()))?;
+    let file = files::open_relative(&parent, Path::new(leaf))?;
+    let initial = file.metadata()?;
+    require(
+        initial.is_file()
+            && initial.uid() == 0
+            && initial.nlink() == 1
+            && enzimos_platform::mount_identity::id(file.as_fd(), true)? == esp.unique,
+        "unsafe ESP staging file",
+    )?;
+    lock.recheck()?;
+    esp.writable()?;
+    let pinned = Path::new(&format!("/proc/self/fd/{}", parent.as_raw_fd())).join(leaf);
+    let observed = fs::symlink_metadata(&pinned)?;
+    require(
+        files::identity(&observed) == files::identity(&initial),
+        "ESP staging file changed",
+    )?;
+    fs::remove_file(pinned)?;
+    parent.sync_all()?;
+    Ok(())
+}
+
 pub(super) fn for_capture(
     state: &State,
     control: &str,
     lock: &files::Lock,
-    stage: &super::boot::Stage,
-    reserve: u64,
-    replaces_kernel: bool,
+    stage: &boot::Stage,
+    esp: &Volume,
+    recovery: u64,
+    changes_boot: bool,
 ) -> Result<bool> {
-    let publication = stage.required_space()?;
-    let needed = add(reserve, publication)?;
-    let needed = if replaces_kernel {
-        add(add(needed, publication)?, RECOVERY_GROWTH)?
+    let publication = stage.required_space(esp)?;
+    let live = if changes_boot {
+        add(publication, LIVE_GROWTH)?
     } else {
-        needed
+        0
     };
-    super::retention::make_room(state, control, lock, needed)
+    let needed = add(add(publication, live)?, recovery)?;
+    let free = update_resources::available(&esp.directory)?;
+    eprintln!(
+        "live update ESP budget: available={free} restore={publication} live={live} recovery={recovery}"
+    );
+    retention::make_room(state, control, lock, needed)
 }
 
 pub(super) fn add(first: u64, second: u64) -> Result<u64> {
     first
         .checked_add(second)
         .ok_or_else(|| Error("live update ESP space overflow".into()))
+}
+
+pub(super) fn allocated(bytes: u64, unit: u64) -> Result<u64> {
+    require(unit > 0, "invalid ESP allocation unit")?;
+    Ok(add(bytes, unit - 1)? / unit * unit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn esp_space_rounds_each_file_to_its_allocation_unit() {
+        assert_eq!(allocated(0, 4096).unwrap(), 0);
+        assert_eq!(allocated(4096, 4096).unwrap(), 4096);
+        assert_eq!(allocated(4097, 4096).unwrap(), 8192);
+        assert!(allocated(4, 0).is_err());
+        assert!(allocated(u64::MAX, 4096).is_err());
+    }
+
+    #[test]
+    fn only_content_addressed_uki_temporaries_qualify_for_cleanup() {
+        let id = "a".repeat(64);
+        assert!(uki_staging_name(&format!("{id}.efi.new")));
+        assert!(uki_staging_name(&format!("{id}.efi.signed-new")));
+        assert!(!uki_staging_name(&format!("{id}.efi")));
+        assert!(!uki_staging_name("recovery.efi.signed-new"));
+    }
 }

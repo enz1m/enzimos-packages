@@ -53,8 +53,12 @@ pub(crate) fn check(
         "update filesystem space admission failed",
     )
 }
-#[allow(unsafe_code, reason = "Linux syscall ABI (fstatvfs).")]
 pub(crate) fn available(directory: &File) -> Result<u64> {
+    Ok(capacity(directory)?.0)
+}
+
+#[allow(unsafe_code, reason = "Linux syscall ABI (fstatvfs).")]
+pub(crate) fn capacity(directory: &File) -> Result<(u64, u64)> {
     // SAFETY: `libc::statvfs` is a plain C struct, for which all-zero bytes are a valid value.
     let mut info: libc::statvfs = unsafe { std::mem::zeroed() };
     require(
@@ -64,6 +68,7 @@ pub(crate) fn available(directory: &File) -> Result<u64> {
     )?;
     info.f_bavail
         .checked_mul(info.f_frsize)
+        .map(|available| (available, info.f_frsize))
         .ok_or_else(|| Error("update filesystem space overflow".into()))
 }
 pub(crate) fn transient(name: &str, filesystem_uuid: &serde_json::Value) -> Result<usize> {

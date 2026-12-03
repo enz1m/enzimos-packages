@@ -474,13 +474,17 @@ impl Stage {
         Ok(())
     }
 
-    pub(super) fn required_space(&self) -> Result<u64> {
+    pub(super) fn required_space(&self, volume: &Volume) -> Result<u64> {
+        let (_, allocation_unit) = update_resources::capacity(&volume.directory)?;
         let mut artifact_bytes = 0u64;
         for (_, _, bytes, _) in &self.sources {
-            artifact_bytes = artifact_bytes
-                .checked_add(*bytes)
-                .ok_or_else(|| Error("restore point space overflow".into()))?;
+            artifact_bytes = super::space::add(
+                artifact_bytes,
+                super::space::allocated(*bytes, allocation_unit)?,
+            )?;
         }
+        // Signing happens on the root filesystem. Only the finished UKIs
+        // take ESP space alongside the raw inputs kept for entry verification.
         update_resources::publication_required(artifact_bytes, crate::secure_boot::configured()?)
     }
 
@@ -494,7 +498,7 @@ impl Stage {
     ) -> Result<Value> {
         require(
             update_resources::available(&volume.directory)?
-                >= super::space::add(self.required_space()?, reserve)?,
+                >= super::space::add(self.required_space(volume)?, reserve)?,
             "insufficient ESP space for restore point and publication reserve",
         )?;
         let mode = files::public_directory_mode(&volume.directory)?;
@@ -530,14 +534,12 @@ impl Stage {
     }
 }
 
-fn write_signed(
+fn prepare_signed(
     volume: &Volume,
-    name: &str,
-    before: Option<&str>,
     entry: &str,
     artifacts: &mut Value,
     lock: &files::Lock,
-) -> Result<Value> {
+) -> Result<signed_entry::Wrapped> {
     let wrapped = signed_entry::wrap_retained_authorized(entry, lock, &mut || lock.recheck())?;
     let body = wrapped.text(&mut || lock.recheck())?;
     let fields = boot_entries::fields(body, false)?;
@@ -546,9 +548,7 @@ fn write_signed(
         let relative = path.trim_start_matches('/');
         artifacts[relative] = value!(volume.artifact(Path::new(relative), MAX_IMAGE)?.sha);
     }
-    write(volume, name, before, body, lock)?;
-    wrapped.recheck(&mut || lock.recheck())?;
-    Ok(value!({"name":name,"sha256":json::sha256(body.as_bytes())}))
+    Ok(wrapped)
 }
 
 pub(super) fn publish(record: &Value, snapshot: &fs::File, lock: &files::Lock) -> Result<Value> {
@@ -603,7 +603,11 @@ pub(super) fn publish_staged(record: &Value, stage: &Stage, lock: &files::Lock) 
             let entry = format!(
                 "title {title}\nsort-key enzimos-restore\nversion {version}\nlinux {kernel}\ninitrd {initrd}\noptions {options}\n"
             );
-            entries[flavor] = write_signed(&volume, &name, None, &entry, &mut artifacts, lock)?;
+            let wrapped = prepare_signed(&volume, &entry, &mut artifacts, lock)?;
+            let body = wrapped.text(&mut || lock.recheck())?;
+            write(&volume, &name, None, body, lock)?;
+            wrapped.recheck(&mut || lock.recheck())?;
+            entries[flavor] = value!({"name":name,"sha256":json::sha256(body.as_bytes())});
         } else {
             let name = if flavor == "linux" {
                 "Linux"
@@ -790,7 +794,11 @@ pub(super) fn publish_clone(record: &Value, point: &Value, lock: &files::Lock) -
             let name = format!("loader/entries/{}", efi_entry(id, flavor));
             let entry =
                 format!("title {title}\nlinux {kernel}\ninitrd {initrd}\noptions {options}\n");
-            entries[flavor] = write_signed(&volume, &name, None, &entry, &mut artifacts, lock)?;
+            let wrapped = prepare_signed(&volume, &entry, &mut artifacts, lock)?;
+            let body = wrapped.text(&mut || lock.recheck())?;
+            write(&volume, &name, None, body, lock)?;
+            wrapped.recheck(&mut || lock.recheck())?;
+            entries[flavor] = value!({"name":name,"sha256":json::sha256(body.as_bytes())});
         } else {
             let body = format!(
                 "/{title}\n    protocol: linux\n    path: boot():{kernel}\n    module_path: boot():{initrd}\n    cmdline: {options}\n"
@@ -1058,9 +1066,12 @@ initrd {initrd}
 options {options}
 "
             );
-            entries[flavor] =
-                write_signed(&volume, name, Some(original), &entry, &mut artifacts, lock)?;
+            let wrapped = prepare_signed(&volume, &entry, &mut artifacts, lock)?;
+            let body = wrapped.text(&mut || lock.recheck())?;
+            entries[flavor] = value!({"name":name,"sha256":json::sha256(body.as_bytes())});
             progress(&value!({"entries":entries,"artifacts":artifacts}))?;
+            write(&volume, name, Some(original), body, lock)?;
+            wrapped.recheck(&mut || lock.recheck())?;
         } else {
             require(
                 safe_published.matches(original).count() == 1,
@@ -1109,6 +1120,11 @@ pub(super) fn undo_live(record: &Value, lock: &files::Lock) -> Result<()> {
             let anchor = &record["live_anchors"][flavor];
             let name = super::field(anchor, "name")?;
             let original = super::field(anchor, "body")?;
+            if partial["entries"][flavor]["name"] == name {
+                // A cut after journaling but before the rename may leave the
+                // prepared entry beside its original.
+                super::space::remove_staging(&volume, Path::new(&format!("{name}.new")), lock)?;
+            }
             let actual = text(&volume, name)?;
             if actual != original {
                 require(

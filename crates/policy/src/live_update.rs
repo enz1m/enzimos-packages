@@ -504,6 +504,8 @@ fn wire_affected(t: &Transaction) -> u64 {
 
 fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
     restore::idle(state)?;
+    // Pacman's lock keeps publishers that start later from copying to the ESP.
+    let _recovery = space::recovery_lock()?;
     let guard = storage_runtime::Guard::observe()?;
     require(
         !running_view_retained(&storage_runtime::rows()?),
@@ -619,13 +621,15 @@ fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
     record["snapshot"] = observed;
     record["phase"] = value!("snapshot-verified");
     state.write(CURRENT, &record)?;
-    let reserve = space::transaction_reserve(&crate::boot_volume::Volume::observe()?, t)?;
+    let esp = crate::boot_volume::Volume::observe()?;
+    let reserve = space::recovery_reserve(&esp, t.add.iter().map(|row| row.name.as_str()))?;
     let stage = boot::Stage::build(&saved, true, &mut || lock.recheck())?;
     if space::for_capture(
         state,
         &control,
         lock,
         &stage,
+        &esp,
         reserve,
         impact.flags() & 4 != 0,
     )? {
