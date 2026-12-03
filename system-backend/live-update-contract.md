@@ -1,7 +1,11 @@
 # Live updates and dated restore points
 
-This is a future System1 capability. The contract test models its wire
-records without registering a bus method or installing any hooks.
+System1 advertises `live_updates` in `GetCapabilities` only while the opt-in
+managed mode is active. Settings reads `Query live-updates` and runs the
+`live-update-check`, `live-update-apply`, `live-restore-try`,
+`live-restore-keep`, `live-restore-confirm` and `live-update-repair`
+operations through the usual plan, polkit-authorized submit and status steps.
+The contract test models the ledger's wire records.
 
 ## Ownership
 

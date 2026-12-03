@@ -85,6 +85,11 @@ fn approved(expected: &str) -> Result<Value> {
     Ok(review)
 }
 
+pub(super) fn reviewed(expected: &str) -> Result<Value> {
+    let review = approved(expected)?;
+    Ok(value!({"review_sha256":expected,"status":review["status"]}))
+}
+
 pub(super) fn status(state: &State) -> Result<Value> {
     let Some(mut job) = state.read("job.json", 65536)? else {
         return Ok(Value::Null);
@@ -254,10 +259,18 @@ fn apply_reviewed(expected: &str) -> Result<Value> {
         Duration::from_secs(3600),
         LIMIT,
     )?;
-    require(
-        output.status.success(),
-        &process::refusal("reviewed live transaction", &output),
-    )?;
+    if !output.status.success() {
+        // Keep the gate's own reason; Pacman's last line only says a hook failed.
+        let text = String::from_utf8_lossy(&output.stderr);
+        if let Some(reason) = text
+            .lines()
+            .rev()
+            .find_map(|line| line.trim().strip_prefix("managed live update: "))
+        {
+            return Err(Error(format!("live admission refused: {reason}")));
+        }
+        return Err(Error(process::refusal("reviewed live transaction", &output)));
+    }
     super::status()
 }
 

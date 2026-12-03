@@ -20,6 +20,10 @@ pub trait Provider: Send + Sync + 'static {
     fn backup_supported(&self) -> bool {
         false
     }
+    /// The live update capability, when the opt-in managed mode is active.
+    fn live_updates(&self) -> Value {
+        Value::Null
+    }
     fn backup_review(
         &self,
         _initial: &Value,
@@ -211,6 +215,103 @@ impl Native {
             Status::observe(&self.guard)?.points()
         })
     }
+    /// Run one live update or restore operation. An apply waits for the
+    /// supervised worker so the job ends with its durable result.
+    fn run_live(
+        &self,
+        role: &str,
+        selection: &Value,
+        progress: &mut dyn FnMut(&str) -> Result<()>,
+        commit: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Value> {
+        use enzimos_policy::live_update;
+        let text = |key: &str| enzimos_platform::json::string(&selection[key]);
+        progress("validating")?;
+        match role {
+            "live-update-check" => {
+                let review = live_update::check()?;
+                Ok(value!({"status":review["status"],"review_sha256":review["review_sha256"]}))
+            }
+            "live-update-apply" => {
+                let queued = live_update::enqueue(text("review_sha256")?)?;
+                if queued["result"] == "nothing-to-do" {
+                    return Ok(value!({"status":"nothing-to-do"}));
+                }
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4 * 3600);
+                let mut reported = "validating";
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    let status = live_update::status()?;
+                    let job = &status["job"];
+                    if job["review_sha256"] != selection["review_sha256"] {
+                        return Err(Error(
+                            "backend-result-unknown-do-not-retry-automatically".into(),
+                        ));
+                    }
+                    match job["phase"].as_str() {
+                        Some("queued" | "running") => {
+                            let next = match live_update::stage(&status) {
+                                Some("saving") => "capturing",
+                                Some("installing") => "transferring",
+                                Some("finishing") => "finishing",
+                                _ => "validating",
+                            };
+                            let order = ["validating", "capturing", "transferring", "finishing"];
+                            let rank = |p: &str| order.iter().position(|o| *o == p);
+                            if rank(next) > rank(reported) {
+                                progress(next)?;
+                                reported = next;
+                            }
+                        }
+                        Some("complete") => {
+                            return Ok(value!({"status":job["result"],"id":status["id"]}));
+                        }
+                        Some("failed" | "refused") => {
+                            return Ok(value!({"status":"failed","id":status["id"],
+                                "interrupted":status["interrupted"] == true,
+                                "message":enzimos_policy::diagnostic::bounded(
+                                    job["result"].as_str().unwrap_or("live update failed"))}));
+                        }
+                        _ => {
+                            return Ok(value!({"status":"interrupted","id":status["id"],
+                                "interrupted":true,"message":"live update worker stopped"}));
+                        }
+                    }
+                    if std::time::Instant::now() > deadline {
+                        return Err(Error(
+                            "backend-result-unknown-do-not-retry-automatically".into(),
+                        ));
+                    }
+                    self.recheck()?;
+                }
+            }
+            "live-restore-try" => {
+                let result = live_update::try_restore_point(text("id")?, text("kernel")?)?;
+                Ok(
+                    value!({"status":result["status"],"id":selection["id"],"kernel":selection["kernel"],
+                    "entry":result["entry"]}),
+                )
+            }
+            "live-restore-keep" => {
+                commit()?;
+                let result = live_update::prepare_restore_point(text("id")?)?;
+                Ok(
+                    value!({"status":result["trial"]["status"],"id":selection["id"],
+                    "restore":result["restore"],"entry":result["trial"]["entry"]}),
+                )
+            }
+            "live-restore-confirm" => {
+                let result = live_update::confirm_restore_point(text("id")?)?;
+                Ok(value!({"status":result["status"],"id":selection["id"]}))
+            }
+            "live-update-repair" => {
+                let result = live_update::reconcile()?;
+                Ok(value!({"status":"repaired","phase":result["phase"],
+                    "interrupted":result["interrupted"] == true}))
+            }
+            _ => Err(Error("operation-unavailable".into())),
+        }
+    }
     pub(crate) fn recheck(&self) -> Result<()> {
         self.process.recheck()?;
         self.guard.recheck()?;
@@ -275,6 +376,51 @@ impl Native {
                 enzimos_policy::recovery_image_build::retry_observation()?
             }
             "update-recovery" => enzimos_policy::update_interruption::observation()?,
+            "live-update-check" => {
+                require(
+                    enzimos_policy::live_update::managed()?,
+                    "operation-unavailable",
+                )?;
+                // Refuse before admission while other system work holds the lock.
+                drop(enzimos_policy::operation::lock()?);
+                value!({"mode":"managed"})
+            }
+            "live-update-apply" => {
+                drop(enzimos_policy::operation::lock()?);
+                enzimos_policy::live_update::reviewed(enzimos_platform::json::string(
+                    &selection["review_sha256"],
+                )?)?
+            }
+            "live-restore-try" | "live-restore-keep" => {
+                let mut point = enzimos_policy::live_update::restore_point(
+                    enzimos_platform::json::string(&selection["id"])?,
+                )?;
+                if role == "live-restore-try" {
+                    point["kernel"] = selection["kernel"].clone();
+                }
+                point
+            }
+            "live-restore-confirm" => {
+                let view = enzimos_policy::live_update::settings_view()?;
+                require(
+                    view["restored"]["awaiting_keep"] == true
+                        && view["restored"]["id"] == selection["id"],
+                    "operation-unavailable",
+                )?;
+                value!({"id":selection["id"],"source":view["restored"]["source"]})
+            }
+            "live-update-repair" => {
+                let status = enzimos_policy::live_update::status()?;
+                require(
+                    status["interrupted"] == true
+                        || matches!(
+                            status["result"].as_str(),
+                            Some("boot-publication-failed" | "failed-hook-changed-root")
+                        ),
+                    "operation-unavailable",
+                )?;
+                value!({"id":status["id"],"phase":status["phase"]})
+            }
             "recovery-prepare" => enzimos_policy::recovery_prepare::observation(selection)?,
             "file-restore-deliver" => enzimos_policy::delivery_control::observation(selection)?,
             "file-restore-grant" => enzimos_policy::delivery_grant::observation(selection)?,
@@ -306,6 +452,16 @@ impl Native {
 impl Provider for Native {
     fn disk_unlock_supported(&self) -> bool {
         true
+    }
+    fn live_updates(&self) -> Value {
+        match enzimos_policy::live_update::managed() {
+            Ok(true) => {
+                value!({"schema":1,"provider":"managed","query":"live-updates",
+                    "operations":["live-update-check","live-update-apply","live-restore-try",
+                        "live-restore-keep","live-restore-confirm","live-update-repair"]})
+            }
+            _ => Value::Null,
+        }
     }
     fn login_appearance_supported(&self) -> bool {
         true
@@ -406,6 +562,12 @@ impl Provider for Native {
             "recovery-prepare",
             "recovery-preparation-retry",
             "update-recovery",
+            "live-update-check",
+            "live-update-apply",
+            "live-restore-try",
+            "live-restore-keep",
+            "live-restore-confirm",
+            "live-update-repair",
             "file-restore-deliver",
             "file-restore-grant",
             "delivery-cancel",
@@ -869,6 +1031,15 @@ impl Provider for Native {
             return Ok(value!({"generation":result["generation"], "status":status,
                 "reboot_requested":false}));
         }
+        if let Some(live) = plan["operation"]
+            .as_str()
+            .filter(|role| role.starts_with("live-"))
+        {
+            commit()?;
+            let result = self.run_live(live, &plan["selection"], progress, commit)?;
+            self.recheck()?;
+            return Ok(result);
+        }
         progress("capturing")?;
         let selection = &plan["selection"];
         let expected = &plan["observation"];
@@ -968,6 +1139,7 @@ impl Provider for Native {
         self.recheck()?;
         let result = match query {
             "system" => enzimos_policy::system_query::system()?,
+            "live-updates" => enzimos_policy::live_update::settings_view()?,
             "backups" => crate::backup_status_query::query(&self.guard)?,
             "backup-points" => self.backup_points()?,
             "network-trust" => enzimos_policy::network_trust::connections()?,

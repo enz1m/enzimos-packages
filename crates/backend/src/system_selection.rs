@@ -7,7 +7,7 @@ use serde_json::Value;
 pub(crate) const RETENTION_TIERS: [&str; 5] = ["last", "daily", "weekly", "monthly", "yearly"];
 
 pub(crate) const fn has_client_selection(schema: u64) -> bool {
-    !matches!(schema, 3 | 5 | 34 | 35)
+    !matches!(schema, 3 | 5 | 34 | 35 | 36 | 41)
 }
 
 fn fields(v: &Value, names: &str) -> Result<()> {
@@ -46,6 +46,17 @@ fn restore_path(v: &Value) -> bool {
                 && part.bytes().all(|b| {
                     b.is_ascii_alphanumeric() || b"_.-".contains(&b) || (i > 0 && b == b' ')
                 })
+        })
+}
+/// A dated live restore point: `pre-update-<seconds>-<uuid>`.
+fn restore_point(v: &Value) -> bool {
+    v.as_str()
+        .and_then(|s| s.strip_prefix("pre-update-"))
+        .and_then(|s| s.split_once('-'))
+        .is_some_and(|(seconds, nonce)| {
+            (1..=20).contains(&seconds.len())
+                && seconds.bytes().all(|b| b.is_ascii_digit())
+                && uuid(nonce)
         })
 }
 pub(crate) fn validate(schema: u64, v: &Value) -> Result<()> {
@@ -196,6 +207,25 @@ pub(crate) fn validate(schema: u64, v: &Value) -> Result<()> {
             fields(v, "mode")?;
             matches!(v["mode"].as_str(), Some("ram" | "disk"))
         }
+        37 => {
+            fields(v, "review_sha256")?;
+            sha(&v["review_sha256"])
+        }
+        38 => {
+            fields(v, "id kernel")?;
+            restore_point(&v["id"]) && matches!(v["kernel"].as_str(), Some("linux" | "linux-lts"))
+        }
+        39 => {
+            fields(v, "id")?;
+            restore_point(&v["id"])
+        }
+        40 => {
+            fields(v, "id")?;
+            v["id"]
+                .as_str()
+                .and_then(|s| s.strip_prefix("restored-"))
+                .is_some_and(|s| hex(s, 24))
+        }
         _ => false,
     };
     require(valid, "job-plan-invalid")
@@ -209,5 +239,24 @@ mod tests {
     fn recovery_retry_provider_accepts_only_the_measured_plan() {
         assert!(validate(34, &Value::Null).is_ok());
         assert!(validate(34, &serde_json::json!({"id":"recovery"})).is_err());
+    }
+
+    #[test]
+    fn live_restore_selections_name_only_dated_points() {
+        let point = "pre-update-1764700000-0123abcd-0123-4567-89ab-0123456789ab";
+        assert!(validate(36, &Value::Null).is_ok());
+        assert!(validate(38, &serde_json::json!({"id":point,"kernel":"linux-lts"})).is_ok());
+        assert!(validate(38, &serde_json::json!({"id":point,"kernel":"linux-zen"})).is_err());
+        assert!(validate(39, &serde_json::json!({"id":"../etc"})).is_err());
+        assert!(validate(39, &serde_json::json!({"id":"pre-update-1-x"})).is_err());
+        assert!(
+            validate(
+                40,
+                &serde_json::json!({"id":"restored-0123456789abcdef01234567"})
+            )
+            .is_ok()
+        );
+        assert!(validate(40, &serde_json::json!({"id":point})).is_err());
+        assert!(validate(41, &serde_json::json!({})).is_err());
     }
 }

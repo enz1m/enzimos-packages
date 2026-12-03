@@ -1,0 +1,355 @@
+// SPDX-License-Identifier: MIT
+//! Bounded Settings projection of the live update ledger and dated restore points.
+use super::{CURRENT, LIMIT, State, boot, pending, worker};
+use crate::operation;
+use enzimos_platform::{Result, files, json};
+use serde_json::{Value, json as value};
+use std::path::Path;
+
+pub(super) const TRY_ONCE: &str = "try-once.json";
+const RESTORE: &str = "restore-transition.json";
+const ROWS: usize = 64;
+
+/// Why a restart is needed, from the package names that touched boot inputs.
+fn restart_reason(name: &str) -> &'static str {
+    if name.ends_with("-ucode") || name.starts_with("linux-firmware") {
+        "firmware"
+    } else if name.starts_with("linux") && !name.starts_with("linux-api-headers") {
+        "kernel"
+    } else if matches!(
+        name,
+        "systemd" | "systemd-libs" | "mkinitcpio" | "cryptsetup" | "lvm2" | "mdadm" | "pacman"
+    ) {
+        "startup"
+    } else {
+        "boot-files"
+    }
+}
+
+/// Predicted activation for a reviewed but not yet applied package set.
+fn predicted(names: &[&str]) -> Value {
+    let restart = names.iter().find(|name| {
+        name.starts_with("linux")
+            && !name.starts_with("linux-api-headers")
+            && !name.starts_with("linux-firmware")
+            || name.ends_with("-ucode")
+            || matches!(**name, "systemd" | "mkinitcpio" | "cryptsetup")
+    });
+    if let Some(name) = restart {
+        return value!({"action":"restart","reason":restart_reason(name)});
+    }
+    if names.iter().any(|name| {
+        matches!(
+            *name,
+            "enzui-desktop" | "enzimos-desktop-runtime" | "enz-hyprland" | "mesa"
+        ) || name.starts_with("xdg-desktop-portal")
+    }) {
+        return value!({"action":"sign-out","reason":"desktop"});
+    }
+    Value::Null
+}
+
+fn rows(list: &Value) -> Value {
+    Value::Array(
+        list.as_array()
+            .into_iter()
+            .flatten()
+            .take(ROWS)
+            .map(|row| value!({"name":row["name"],"version":row["version"]}))
+            .collect(),
+    )
+}
+
+fn review(state: &State, records: &[Value]) -> Result<Value> {
+    let Some(review) = state.read("review.json", LIMIT)? else {
+        return Ok(Value::Null);
+    };
+    let digest = json::sha256(&json::canonical(&review)?);
+    // A review that a finished transaction already applied offers nothing more.
+    if records
+        .iter()
+        .any(|row| row["phase"] == "applied" && row["review_sha256"] == digest.as_str())
+    {
+        return Ok(value!({"status":"installed","checked_seconds":review["checked_at"],
+            "review_sha256":digest,"count":0,"removal_count":0,"packages":[],"removals":[],
+            "predicted":null}));
+    }
+    let packages = review["packages"].as_array().cloned().unwrap_or_default();
+    let removals = review["removals"].as_array().cloned().unwrap_or_default();
+    let names = packages
+        .iter()
+        .filter_map(|row| row["name"].as_str())
+        .collect::<Vec<_>>();
+    Ok(
+        value!({"status":review["status"],"checked_seconds":review["checked_at"],
+        "review_sha256":digest,
+        "count":packages.len(),"removal_count":removals.len(),
+        "packages":rows(&review["packages"]),"removals":rows(&review["removals"]),
+        "predicted":if review["status"] == "available" { predicted(&names) } else { Value::Null }}),
+    )
+}
+
+fn kernel_args() -> Vec<String> {
+    files::read_kernel(Path::new("/proc/cmdline"), 65536)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .map(|text| text.split_whitespace().map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+fn previewing(args: &[String], record: &Value) -> bool {
+    let Some(id) = record["snapshot"]["id"].as_u64() else {
+        return false;
+    };
+    args.iter().any(|word| word == "enzimos.live-preview=1")
+        && args.iter().any(|word| {
+            word.strip_prefix("rootflags=").is_some_and(|flags| {
+                flags
+                    .split(',')
+                    .any(|flag| flag == format!("subvolid={id}"))
+            })
+        })
+}
+
+fn restored_as(args: &[String]) -> Option<String> {
+    args.iter()
+        .find_map(|word| word.strip_prefix("enzimos.live-restored="))
+        .map(str::to_owned)
+}
+
+fn point(record: &Value, state: &str, interrupted: bool) -> Value {
+    let packages = record["packages"].as_array().map_or(0, Vec::len);
+    let removals = record["removals"].as_array().map_or(0, Vec::len);
+    let kernel_changed = record["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(record["removals"].as_array().into_iter().flatten())
+        .filter_map(|row| row["name"].as_str())
+        .any(|name| restart_reason(name) == "kernel");
+    value!({"id":record["id"],"utc_seconds":record["utc_seconds"],"state":state,
+        "changes":packages + removals,"kernel":record["publication"]["kernels"]["linux"],
+        "kernel_changed":kernel_changed,"result":record["result"],"pinned":record["pinned"] == true,
+        "interrupted":interrupted && pending(record)})
+}
+
+/// The running system's outstanding activation, strongest first.
+fn activation(records: &[Value], boot: &Value) -> Value {
+    let mut restart = Vec::new();
+    let mut sign_out = None;
+    for record in records
+        .iter()
+        .filter(|row| row["boot_id"] == *boot && row["phase"] == "applied")
+    {
+        for row in record["packages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain(record["removals"].as_array().into_iter().flatten())
+        {
+            let affected = row["affected"].as_u64().unwrap_or(0);
+            let name = row["name"].as_str().unwrap_or_default();
+            if affected & 4 != 0 && !restart.contains(&restart_reason(name)) {
+                restart.push(restart_reason(name));
+            }
+        }
+        if record["result"] == "applied-restart" && restart.is_empty() {
+            restart.push("boot-files");
+        }
+        if record["result"] == "applied-sign-out" {
+            sign_out = Some(record["applied_seconds"].clone());
+        }
+    }
+    if !restart.is_empty() {
+        restart.sort_unstable();
+        return value!({"action":"restart","reasons":restart});
+    }
+    sign_out.map_or(
+        Value::Null,
+        |since| value!({"action":"sign-out","reasons":["desktop"],"applied_seconds":since}),
+    )
+}
+
+/// What a running supervised apply is doing, from the durable status record.
+pub(super) fn stage(status: &Value) -> Option<&'static str> {
+    let job = &status["job"];
+    if !matches!(job["phase"].as_str(), Some("queued" | "running")) {
+        return None;
+    }
+    let started = job["utc_seconds"].as_u64().unwrap_or(u64::MAX);
+    if status["utc_seconds"].as_u64().is_none_or(|at| at < started) {
+        return Some("downloading");
+    }
+    Some(match status["phase"].as_str() {
+        Some("intent" | "snapshot-verified" | "boot-ready" | "boot-selected") => "saving",
+        Some("commit-entered") => "installing",
+        _ => "finishing",
+    })
+}
+
+/// Settings view of the opt-in live update mode.
+///
+/// # Errors
+///
+/// Refuses unreadable or invalid local state.
+pub(super) fn settings() -> Result<Value> {
+    operation::root_only()?;
+    if !super::enabled()? {
+        return Ok(value!({"schema":1,"mode":"disabled"}));
+    }
+    let args = kernel_args();
+    let preview = args.iter().any(|word| word == "enzimos.live-preview=1");
+    let status = super::status()?;
+    let Some(state) = State::optional()? else {
+        return Ok(
+            value!({"schema":1,"mode":"managed","preview":preview,"stage":null,"status":status,"review":null,
+            "points":[],"keep":boot::KEEP,"activation":null}),
+        );
+    };
+    let boot_id = value!(operation::boot_id()?);
+    let mut records = Vec::new();
+    for name in files::directory_names(&state.dir, 256)? {
+        if let Some(id) = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".json"))
+            .filter(|id| id.starts_with("pre-update-"))
+            && let Some(record) = state.read(&format!("{id}.json"), LIMIT)?
+            && record["id"] == id
+        {
+            records.push(record);
+        }
+    }
+    if let Some(current) = state.read(CURRENT, LIMIT)?
+        && !records.iter().any(|row| row["id"] == current["id"])
+    {
+        records.push(current);
+    }
+    records.sort_by_key(|row| std::cmp::Reverse(row["utc_seconds"].as_u64()));
+    let once = state
+        .read(TRY_ONCE, 65536)?
+        .filter(|row| row["boot_id"] == boot_id);
+    let restore = state.read(RESTORE, LIMIT)?;
+    let running_clone = restored_as(&args);
+    let mut points = Vec::new();
+    for record in records.iter().filter(|row| row["bootable"] == true) {
+        let id = &record["id"];
+        let from_restore = restore.as_ref().filter(|r| r["source"] == *id);
+        let state = if previewing(&args, record)
+            || from_restore.is_some_and(|r| {
+                r["phase"] == "boot-ready" && running_clone.as_deref() == r["id"].as_str()
+            })
+        {
+            "current"
+        } else if once.as_ref().is_some_and(|row| row["id"] == *id)
+            || from_restore
+                .is_some_and(|r| r["phase"] == "boot-ready" && r["created_boot"] == boot_id)
+        {
+            "ready-after-restart"
+        } else if from_restore.is_some_and(|r| r["phase"] == "boot-ready") {
+            "didnt-start"
+        } else {
+            "previous"
+        };
+        points.push(point(record, state, status["interrupted"] == true));
+    }
+    let applied = records
+        .iter()
+        .find(|row| row["phase"] == "applied")
+        .map(|row| {
+            row["applied_seconds"]
+                .clone()
+                .as_u64()
+                .or(row["utc_seconds"].as_u64())
+        });
+    let awaiting_keep = restore.as_ref().is_some_and(|r| {
+        r["phase"] == "boot-ready" && running_clone.as_deref() == r["id"].as_str()
+    });
+    let esp = files::directory(Path::new("/boot"), Some(0))
+        .ok()
+        .and_then(|dir| crate::update_resources::available(&dir).ok());
+    Ok(
+        value!({"schema":1,"mode":"managed","preview":preview,"stage":stage(&status),"status":status,
+        "review":review(&state, &records)?,"points":points,"keep":boot::KEEP,
+        "boot_free_bytes":esp,"last_applied_seconds":applied.flatten(),
+        "restored":running_clone.as_ref().map(|_| value!({"awaiting_keep":awaiting_keep,
+            "id":restore.as_ref().map(|r| r["id"].clone()),"source":restore.as_ref().map(|r| r["source"].clone())})),
+        "repair":match status["result"].as_str() {
+            Some("boot-publication-failed") => value!("boot-files"),
+            Some("failed-hook-changed-root") => value!("hook-changed-root"),
+            _ => Value::Null,
+        },
+        "activation":activation(&records, &boot_id),
+        "job":worker::status(&state)?}),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restart_reasons_name_the_changed_boot_input() {
+        assert_eq!(restart_reason("linux"), "kernel");
+        assert_eq!(restart_reason("linux-lts"), "kernel");
+        assert_eq!(restart_reason("linux-firmware-intel"), "firmware");
+        assert_eq!(restart_reason("intel-ucode"), "firmware");
+        assert_eq!(restart_reason("systemd"), "startup");
+        assert_eq!(restart_reason("dkms"), "boot-files");
+    }
+
+    #[test]
+    fn activation_reports_only_the_current_boot() {
+        let boot = value!("this");
+        let kernel = value!({"boot_id":"this","phase":"applied","result":"applied-restart",
+            "packages":[{"name":"linux","affected":5}],"removals":[]});
+        let desktop = value!({"boot_id":"this","phase":"applied","result":"applied-sign-out",
+            "applied_seconds":10,"packages":[{"name":"enzui-desktop","affected":3}],"removals":[]});
+        let earlier = value!({"boot_id":"old","phase":"applied","result":"applied-restart",
+            "packages":[{"name":"linux","affected":4}],"removals":[]});
+        assert_eq!(activation(&[earlier.clone()], &boot), Value::Null);
+        assert_eq!(
+            activation(&[kernel, desktop.clone(), earlier], &boot),
+            value!({"action":"restart","reasons":["kernel"]})
+        );
+        assert_eq!(
+            activation(&[desktop], &boot),
+            value!({"action":"sign-out","reasons":["desktop"],"applied_seconds":10})
+        );
+    }
+
+    #[test]
+    fn preview_matches_only_its_snapshot() {
+        let args = [
+            "ro",
+            "rootflags=compress=zstd,subvolid=301",
+            "enzimos.live-preview=1",
+        ]
+        .map(str::to_owned);
+        assert!(previewing(&args, &value!({"snapshot":{"id":301}})));
+        assert!(!previewing(&args, &value!({"snapshot":{"id":30}})));
+        assert!(!previewing(&args[..2], &value!({"snapshot":{"id":301}})));
+    }
+
+    #[test]
+    fn stage_follows_the_current_transaction() {
+        let job = value!({"phase":"running","utc_seconds":100});
+        let at = |phase: &str, seconds: u64| {
+            stage(&value!({"phase":phase,"utc_seconds":seconds,"job":job}))
+        };
+        assert_eq!(at("applied", 50), Some("downloading"));
+        assert_eq!(at("boot-ready", 101), Some("saving"));
+        assert_eq!(at("commit-entered", 101), Some("installing"));
+        assert_eq!(at("live-boot-ready", 101), Some("finishing"));
+        assert_eq!(
+            stage(&value!({"phase":"applied","job":{"phase":"complete"}})),
+            None
+        );
+    }
+
+    #[test]
+    fn predicted_activation_follows_the_reviewed_names() {
+        assert_eq!(predicted(&["firefox", "linux"])["action"], "restart");
+        assert_eq!(predicted(&["enzui-desktop"])["action"], "sign-out");
+        assert_eq!(predicted(&["firefox"]), Value::Null);
+    }
+}

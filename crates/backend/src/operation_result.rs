@@ -275,6 +275,56 @@ pub(crate) fn validate(record: &Value) -> Result<()> {
                 })
                 && r["reboot_requested"] == false
         }
+        Some("live-update-check") => {
+            fields(r, "status review_sha256")?;
+            matches!(
+                r["status"].as_str(),
+                Some("available" | "up-to-date" | "postponed")
+            ) && sha(&r["review_sha256"])
+        }
+        Some("live-update-apply") => match r["status"].as_str() {
+            Some("nothing-to-do") => fields(r, "status").is_ok(),
+            Some("applied" | "applied-restart" | "applied-sign-out") => {
+                fields(r, "status id")?;
+                r["id"].is_string()
+            }
+            Some("failed" | "interrupted") => {
+                fields(r, "status id interrupted message")?;
+                r["interrupted"].is_boolean()
+                    && r["message"].as_str().is_some_and(|message| {
+                        !message.is_empty()
+                            && message.len() <= 1024
+                            && !message.chars().any(char::is_control)
+                    })
+            }
+            _ => false,
+        },
+        Some("live-restore-try") => {
+            fields(r, "status id kernel entry")?;
+            r["id"] == s["id"]
+                && r["kernel"] == s["kernel"]
+                && matches!(
+                    r["status"].as_str(),
+                    Some("selected-once" | "select-from-boot-menu")
+                )
+        }
+        Some("live-restore-keep") => {
+            fields(r, "status id restore entry")?;
+            r["id"] == s["id"]
+                && r["restore"].is_string()
+                && matches!(
+                    r["status"].as_str(),
+                    Some("selected-once" | "select-from-boot-menu")
+                )
+        }
+        Some("live-restore-confirm") => {
+            fields(r, "status id")?;
+            r["id"] == s["id"] && r["status"] == "restore-confirmed"
+        }
+        Some("live-update-repair") => {
+            fields(r, "status phase interrupted")?;
+            r["status"] == "repaired" && r["interrupted"].is_boolean()
+        }
         Some("recovery-preparation-retry") => {
             fields(r, "status")?;
             r["status"] == "recovery-preparation-completed"

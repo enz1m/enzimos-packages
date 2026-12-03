@@ -7,6 +7,7 @@ mod restore;
 mod retention;
 mod running;
 mod trust;
+mod view;
 mod wire;
 mod worker;
 pub use worker::{apply, check, enqueue, verify_review};
@@ -610,6 +611,7 @@ fn finish_ready(
     }
     boot::restore_selector(&record, lock, allow_original)?;
     record["phase"] = value!("applied");
+    record["applied_seconds"] = value!(clock()?);
     let activation =
         json::unsigned(&record["pending_activation"])? | json::unsigned(&record["affected"])?;
     record["pending_activation"] = value!(activation);
@@ -1136,7 +1138,58 @@ pub fn try_restore_point(id: &str, flavor: &str) -> Result<Value> {
     let (record, _snapshot) = restore::point(&state, id)?;
     lock.recheck()?;
     guard.recheck()?;
-    boot::try_once(&record, flavor, &lock)
+    let result = boot::try_once(&record, flavor, &lock)?;
+    state.write(
+        view::TRY_ONCE,
+        &value!({"schema":1,"id":id,"kernel":flavor,"boot_id":operation::boot_id()?,
+            "status":result["status"]}),
+    )?;
+    Ok(result)
+}
+
+/// Settings view of the live mode, restore points and outstanding activation.
+///
+/// # Errors
+///
+/// Refuses unreadable or invalid local state.
+pub fn settings_view() -> Result<Value> {
+    view::settings()
+}
+
+/// Whether the opt-in managed live update mode is active.
+///
+/// # Errors
+///
+/// Refuses an unrecognized mode marker.
+pub fn managed() -> Result<bool> {
+    enabled()
+}
+
+/// Coarse progress of a supervised apply, from [`status`].
+#[must_use]
+pub fn stage(status: &Value) -> Option<&'static str> {
+    view::stage(status)
+}
+
+/// The reviewed package set an approval names, without any writes.
+///
+/// # Errors
+///
+/// Refuses a disabled mode or a stale review.
+pub fn reviewed(expected: &str) -> Result<Value> {
+    worker::reviewed(expected)
+}
+
+/// A verified bootable restore point's public identity.
+///
+/// # Errors
+///
+/// Refuses a disabled mode or a missing, unbootable or changed point.
+pub fn restore_point(id: &str) -> Result<Value> {
+    operation::root_only()?;
+    require(enabled()?, "managed live update mode disabled")?;
+    let (record, _) = restore::point(&State::open(false)?, id)?;
+    Ok(value!({"id":record["id"],"utc_seconds":record["utc_seconds"],"bootable":true}))
 }
 
 /// Prepare a writable clone of the immutable dated point and offer a trial boot.

@@ -45,7 +45,11 @@ pub(crate) fn query_failure(query: &str, error: Error, worker_active: bool) -> E
 pub(crate) fn continues_without_session(operation: &str) -> bool {
     matches!(
         operation,
-        "backup-create" | "update-apply" | "update-recovery"
+        "backup-create"
+            | "update-apply"
+            | "update-recovery"
+            | "live-update-apply"
+            | "live-restore-keep"
     )
 }
 /// Session boundary of one admitted job. Returns `Ok(true)` exactly once, on
@@ -163,8 +167,26 @@ impl<P: Provider> Api<P> {
         if self.history.is_some() {
             operations.push("home-history-create");
         }
+        let live = self.provider.live_updates();
+        let mut queries = vec![
+            "disk-unlock",
+            "network-trust",
+            "memory-policy",
+            "tmp-storage",
+            "power-policy",
+            "history",
+            "snapshots",
+            "backup-candidates",
+            "backups",
+            "backup-points",
+        ];
+        if live.is_null() {
+            operations.retain(|operation| !operation.starts_with("live-"));
+        } else {
+            queries.push("live-updates");
+        }
         json!({"schema":1,"deployment":"dbus-activated",
-            "queries":["disk-unlock","network-trust","memory-policy","tmp-storage","power-policy","history","snapshots","backup-candidates","backups","backup-points"],"operations":operations,
+            "queries":queries,"operations":operations,"live_updates":live,
             "arbitrary_command_or_path":false,"long_jobs":"server-made reviewed plans; uncertain results never replay",
             "durable_jobs":"owner UID bound; completed deduplicated; uncertain never replayed",
             "cancellation":"no cancellation after backend entry; disconnect is not rollback",

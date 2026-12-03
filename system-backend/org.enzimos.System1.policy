@@ -420,4 +420,34 @@
     <message xml:lang="es">Se requiere autenticación de administrador para cambiar el almacenamiento de archivos temporales</message>
     <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
   </action>
+  <action id="org.enzimos.system.live-update-check">
+    <description>Check for system updates</description>
+    <message>Checking for system updates requires a local session.</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>yes</allow_active></defaults>
+  </action>
+  <action id="org.enzimos.system.live-update-apply">
+    <description>Install system updates</description>
+    <message>Authenticate as an administrator to install system updates.</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
+  </action>
+  <action id="org.enzimos.system.live-restore-try">
+    <description>Start a restore point once</description>
+    <message>Authenticate as an administrator to start a saved version of the system once.</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
+  </action>
+  <action id="org.enzimos.system.live-restore-keep">
+    <description>Go back to a restore point</description>
+    <message>Authenticate as an administrator to go back to a saved version of the system.</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
+  </action>
+  <action id="org.enzimos.system.live-restore-confirm">
+    <description>Keep the restored system</description>
+    <message>Authenticate as an administrator to keep the restored version of the system.</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
+  </action>
+  <action id="org.enzimos.system.live-update-repair">
+    <description>Repair an interrupted update</description>
+    <message>Authenticate as an administrator to repair an interrupted system update.</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
+  </action>
 </policyconfig>
