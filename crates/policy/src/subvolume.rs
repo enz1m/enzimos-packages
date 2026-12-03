@@ -206,11 +206,35 @@ fn destruction_arguments(id: u64) -> Result<[u64; 512]> {
     Ok(arguments)
 }
 /// Private primitive: owning snapshot actor must enter durable cleanup first.
-#[allow(unsafe_code, reason = "Linux syscall ABI (ioctl).")]
 pub(crate) fn destroy_readonly_original(
     parent: BorrowedFd<'_>,
     original: BorrowedFd<'_>,
     expected: &Value,
+) -> Result<()> {
+    destroy_original(parent, original, expected, Some(true))
+}
+/// Private primitive for a retired writable root. The caller proves it unreferenced first.
+pub(crate) fn destroy_writable_original(
+    parent: BorrowedFd<'_>,
+    original: BorrowedFd<'_>,
+    expected: &Value,
+) -> Result<()> {
+    destroy_original(parent, original, expected, Some(false))
+}
+/// Private primitive for a retired root's own nested snapshot subvolumes.
+pub(crate) fn destroy_nested_original(
+    parent: BorrowedFd<'_>,
+    original: BorrowedFd<'_>,
+    expected: &Value,
+) -> Result<()> {
+    destroy_original(parent, original, expected, None)
+}
+#[allow(unsafe_code, reason = "Linux syscall ABI (ioctl).")]
+fn destroy_original(
+    parent: BorrowedFd<'_>,
+    original: BorrowedFd<'_>,
+    expected: &Value,
+    expect_readonly: Option<bool>,
 ) -> Result<()> {
     operation::root_only()?;
     storage_runtime::initial_namespace()?;
@@ -219,8 +243,8 @@ pub(crate) fn destroy_readonly_original(
         .ok_or_else(|| Error("original snapshot path missing".into()))?;
     let (actual, readonly) = observe(original, path)?;
     require(
-        readonly && actual == *expected,
-        "readonly original subvolume identity changed",
+        expect_readonly.is_none_or(|expected| readonly == expected) && actual == *expected,
+        "original subvolume identity changed",
     )?;
     require(
         crate::filesystem::observe(parent)?["filesystem_uuid"]

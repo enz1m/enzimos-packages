@@ -17,6 +17,16 @@ fn artifacts(row: &Value) -> impl Iterator<Item = &String> {
         .flat_map(|paths| paths.keys())
 }
 
+/// A file at the boot volume root is named by a whole path word, which a
+/// longer path ending in the same name does not match.
+fn mentions(body: &str, path: &str) -> bool {
+    if path.contains('/') {
+        return body.contains(path);
+    }
+    body.split_whitespace()
+        .any(|word| word.trim_start_matches("boot():").trim_start_matches('/') == path)
+}
+
 /// Publications other than `current` whose files no loader text names. A file
 /// the current publication shares, such as an identical signed UKI, stays with it.
 fn superseded(rows: &[Value], texts: &BTreeMap<String, String>, current: &str) -> Vec<String> {
@@ -31,7 +41,7 @@ fn superseded(rows: &[Value], texts: &BTreeMap<String, String>, current: &str) -
             let directory = format!("{PARENT}/{}/", row["id"].as_str().unwrap_or_default());
             !texts.values().any(|body| {
                 body.contains(&directory)
-                    || artifacts(row).any(|path| !kept.contains(&path) && body.contains(path))
+                    || artifacts(row).any(|path| !kept.contains(&path) && mentions(body, path))
             })
         })
         .filter_map(|row| row["id"].as_str().map(str::to_owned))
@@ -68,11 +78,8 @@ fn remove(volume: &Volume, row: &Value, current: &Value, lock: &files::Lock) -> 
 }
 
 /// Record the applied publication, then remove earlier ones nothing references.
+/// An update without boot changes rechecks the payloads an earlier one retained.
 pub(super) fn retire(state: &State, record: &Value, lock: &files::Lock) -> Result<()> {
-    let Some(publication) = record.get("live_publication") else {
-        return Ok(());
-    };
-    let id = field(record, "id")?;
     let mut rows = match state.read(LIST, LIMIT)? {
         Some(list) => list
             .as_array()
@@ -80,9 +87,42 @@ pub(super) fn retire(state: &State, record: &Value, lock: &files::Lock) -> Resul
             .ok_or_else(|| Error("invalid live payload list".into()))?,
         None => Vec::new(),
     };
-    if !rows.iter().any(|row| row["id"] == id) {
-        rows.push(value!({"id":id,"artifacts":publication["artifacts"]}));
-    }
+    let (current_id, current) = if let Some(publication) = record.get("live_publication") {
+        let id = field(record, "id")?.to_owned();
+        if !rows.iter().any(|row| row["id"] == id.as_str()) {
+            rows.push(value!({"id":id,"artifacts":publication["artifacts"]}));
+        }
+        // The first live publication replaces the installer's kernels and images.
+        let mut installed = value!({});
+        for anchor in record["live_anchors"]
+            .as_object()
+            .into_iter()
+            .flat_map(|a| a.values())
+        {
+            for (path, digest) in anchor["files"].as_object().into_iter().flatten() {
+                installed[path] = digest.clone();
+            }
+        }
+        let original = format!("installed-{id}");
+        if installed.as_object().is_some_and(|files| !files.is_empty())
+            && !rows.iter().any(|row| row["id"] == original.as_str())
+        {
+            rows.push(value!({"id":original,"artifacts":installed}));
+        }
+        (id, value!({"artifacts":publication["artifacts"]}))
+    } else {
+        let Some(latest) = rows.iter().rev().find(|row| {
+            row["id"]
+                .as_str()
+                .is_some_and(|id| !id.starts_with("installed-"))
+        }) else {
+            return Ok(());
+        };
+        if rows.len() < 2 {
+            return Ok(());
+        }
+        (field(latest, "id")?.to_owned(), latest.clone())
+    };
     require(rows.len() <= BOUND, "live boot payload list bound")?;
     state.write(LIST, &Value::Array(rows.clone()))?;
     let volume = Volume::observe()?;
@@ -90,13 +130,13 @@ pub(super) fn retire(state: &State, record: &Value, lock: &files::Lock) -> Resul
         volume.uuid == field(&record["boot"], "uuid")?,
         "live payload ESP changed",
     )?;
-    let retired = superseded(&rows, &root_rebind_boot::texts(&volume)?, id);
+    let retired = superseded(&rows, &root_rebind_boot::texts(&volume)?, &current_id);
     for row in rows.iter().filter(|row| {
         row["id"]
             .as_str()
             .is_some_and(|id| retired.iter().any(|r| r == id))
     }) {
-        remove(&volume, row, publication, lock)?;
+        remove(&volume, row, &current, lock)?;
     }
     rows.retain(|row| {
         !row["id"]
@@ -136,5 +176,24 @@ mod tests {
         ]);
         assert_eq!(superseded(&rows, &texts, "second"), ["first", "shared"]);
         assert!(superseded(&rows[..1], &texts, "first").is_empty());
+    }
+
+    #[test]
+    fn installer_images_retire_only_when_no_entry_names_them() {
+        let installed = value!({"id":"installed-second","artifacts":{
+            "vmlinuz-linux":"a","initramfs-linux.img":"b"}});
+        let rows = [row("second", "u3"), installed];
+        let live = BTreeMap::from([(
+            "loader/entries/linux.conf".to_owned(),
+            format!(
+                "linux /{PARENT}/second/vmlinuz-linux\ninitrd /{PARENT}/second/initramfs-linux.img\n"
+            ),
+        )]);
+        assert_eq!(superseded(&rows, &live, "second"), ["installed-second"]);
+        let fallback = BTreeMap::from([(
+            "limine/limine.conf".to_owned(),
+            "/fallback\n    path: boot():/vmlinuz-linux\n".to_owned(),
+        )]);
+        assert!(superseded(&rows, &fallback, "second").is_empty());
     }
 }

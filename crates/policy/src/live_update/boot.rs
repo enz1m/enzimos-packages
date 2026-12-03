@@ -14,15 +14,6 @@ const FLAVORS: [&str; 2] = ["linux", "linux-lts"];
 const MAX_IMAGE: u64 = 256 * super::MIB;
 pub(super) const KEEP: usize = 3;
 
-pub(super) fn restore_directories(volume: &Volume) -> Result<Vec<std::ffi::OsString>> {
-    let relative = Path::new("enzimos/live-restore");
-    match fs::symlink_metadata(volume.path(relative)?) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(err) => Err(err.into()),
-        Ok(_) => files::directory_names(&volume.directory(relative)?, KEEP),
-    }
-}
-
 pub(super) fn text(volume: &Volume, name: &str) -> Result<String> {
     String::from_utf8(root_rebind_boot::body(
         volume,
@@ -237,6 +228,35 @@ fn title(date: &str, id: &str, flavor: &str) -> String {
 
 const BIOS_RESTORE_GROUP: &str = "Restore points";
 
+/// The menu without the entries `owned` selects, keeping the same default.
+/// `None` while the default itself is owned. Already removed entries are a no-op.
+pub(super) fn menu_without(body: &str, owned: impl Fn(&str) -> bool) -> Result<Option<String>> {
+    let parsed = boot_entries::menu(body)?;
+    let selected = &parsed.entries[parsed.selected - 1].title;
+    if owned(selected) {
+        return Ok(None);
+    }
+    if !parsed.entries.iter().any(|entry| owned(&entry.title)) {
+        return Ok(Some(body.to_owned()));
+    }
+    let kept = parsed
+        .entries
+        .iter()
+        .filter(|entry| !owned(&entry.title))
+        .collect::<Vec<_>>();
+    let number = kept
+        .iter()
+        .position(|entry| &entry.title == selected)
+        .ok_or_else(|| Error("BIOS default entry missing".into()))?;
+    let mut next = parsed.header;
+    for entry in kept {
+        next.push_str(&entry.text);
+    }
+    let next = recovery_boot::replace_default(&next, "default_entry: ", &(number + 1).to_string())?;
+    boot_entries::menu(&next)?;
+    Ok(Some(next))
+}
+
 fn append_bios_date(original: &str, body: &str) -> Result<String> {
     let menu = boot_entries::menu(original)?;
     let count = menu.entries.len();
@@ -282,14 +302,18 @@ pub(super) struct Stage {
 }
 
 impl Stage {
-    fn build(snapshot: &fs::File, preview: bool, lock: &files::Lock) -> Result<Self> {
+    fn build(
+        snapshot: &fs::File,
+        preview: bool,
+        authorize: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Self> {
         let kernels = update_plan::installed_kernels()?;
         let stage = tempfile::Builder::new()
             .prefix("live-boot-")
             .tempdir_in(operation::STATE)?;
         let mut sources = Vec::new();
         for flavor in FLAVORS {
-            lock.recheck()?;
+            authorize()?;
             let release = crate::identity::safe_id(json::string(&kernels[flavor])?)?;
             let kernel_path = format!("usr/lib/modules/{release}/vmlinuz");
             let kernel = files::open_relative(snapshot, Path::new(&kernel_path))?;
@@ -334,16 +358,82 @@ impl Stage {
         })
     }
 
-    pub(super) fn live(root: &fs::File, lock: &files::Lock) -> Result<Self> {
+    pub(super) fn live(root: &fs::File, authorize: &mut dyn FnMut() -> Result<()>) -> Result<Self> {
         let owner = crate::secure_owner_source::Owner::observe()?;
         if let Some(material) = owner.material() {
             let kernels = update_plan::installed_kernels()?;
             crate::secure_modules::sign_live(root, &kernels, material, &mut || {
-                lock.recheck()?;
+                authorize()?;
                 owner.recheck()
             })?;
         }
-        Self::build(root, false, lock)
+        Self::build(root, false, authorize)
+    }
+
+    /// Build the live boot inputs in a child process that sees the updated
+    /// module and firmware trees instead of the running kernel's retained view.
+    pub(super) fn resumed(lock: &files::Lock) -> Result<Self> {
+        let kernels = update_plan::installed_kernels()?;
+        let stage = tempfile::Builder::new()
+            .prefix("live-boot-")
+            .tempdir_in(operation::STATE)?;
+        let path = stage
+            .path()
+            .to_str()
+            .ok_or_else(|| Error("boot stage path encoding".into()))?;
+        lock.recheck()?;
+        operation::query(
+            super::worker::GATE,
+            &["stage-boot", path],
+            Duration::from_secs(900),
+            512 * 1024,
+            &[0],
+        )?;
+        lock.recheck()?;
+        let directory = files::directory(stage.path(), Some(0))?;
+        require(
+            files::directory_names(&directory, 8)?.len() == 4,
+            "unexpected live boot stage output",
+        )?;
+        let mut sources = Vec::new();
+        for flavor in FLAVORS {
+            for name in [
+                format!("vmlinuz-{flavor}"),
+                format!("initramfs-{flavor}.img"),
+            ] {
+                let file = files::open_relative(&directory, Path::new(&name))?;
+                let (bytes, hash) = stream_copy::hash_borrowed(&file, MAX_IMAGE, Some(0))?;
+                sources.push((name, file, bytes, hash));
+            }
+        }
+        Ok(Self {
+            _work: stage,
+            kernels,
+            sources,
+        })
+    }
+
+    /// Copy a freshly built live stage into the caller's empty directory.
+    pub(super) fn export(&self, target: &Path) -> Result<()> {
+        let directory = files::directory(target, Some(0))?;
+        require(
+            files::directory_names(&directory, 1)?.is_empty(),
+            "live boot stage directory is not empty",
+        )?;
+        for (name, source, bytes, hash) in &self.sources {
+            let mut source = source.try_clone()?;
+            stream_copy::verified_with_checkpoint(
+                &mut source,
+                &directory,
+                name,
+                *bytes,
+                hash,
+                0,
+                &mut || Ok(()),
+            )?;
+        }
+        directory.sync_all()?;
+        Ok(())
     }
 
     fn install(
@@ -440,7 +530,7 @@ pub(super) fn publish(record: &Value, snapshot: &fs::File, lock: &files::Lock) -
         super::field(intent, "options")?,
         json::unsigned(&record["snapshot"]["id"])?,
     );
-    let stage = Stage::build(snapshot, true, lock)?;
+    let stage = Stage::build(snapshot, true, &mut || lock.recheck())?;
     let relative = format!("enzimos/live-restore/{id}");
     let mut artifacts = stage.install(&volume, "enzimos/live-restore", id, lock)?;
     let kernels = stage.kernels;
@@ -751,12 +841,48 @@ pub(super) fn live_intent(intent: &Value) -> Result<Value> {
         if uefi {
             signed_entry::verify(&parsed)?;
         }
-        anchors[flavor] = value!({"name":name,"body":body,"options":options});
+        let mut files = value!({});
+        for path in installed_files(&parsed) {
+            files[&path] = value!(volume.artifact(Path::new(&path), MAX_IMAGE)?.sha);
+        }
+        anchors[flavor] = value!({"name":name,"body":body,"options":options,"files":files});
     }
     Ok(anchors)
 }
 
-pub(super) fn publish_live(record: &Value, stage: &Stage, lock: &files::Lock) -> Result<Value> {
+/// Boot files the installer or its signer wrote for an entry, outside the
+/// directories that dated points and live publications own.
+fn installed_files(fields: &std::collections::BTreeMap<String, String>) -> Vec<String> {
+    ["linux", "initrd", "uki", "path", "module_path"]
+        .iter()
+        .filter_map(|key| fields.get(*key))
+        .map(|value| {
+            value
+                .trim()
+                .trim_start_matches("boot():")
+                .trim_start_matches('/')
+                .to_owned()
+        })
+        .filter(|path| {
+            let root_image = !path.contains('/')
+                && (path.starts_with("vmlinuz-") || path.starts_with("initramfs-"));
+            let signed = path
+                .strip_prefix("enzimos/secure-boot/")
+                .is_some_and(|name| !name.contains('/') && name.ends_with(".efi"));
+            (root_image || signed)
+                && crate::identity::safe_id(path.rsplit('/').next().unwrap_or("")).is_ok()
+        })
+        .collect()
+}
+
+/// Each loader write is reported to `progress` first, so an interrupted
+/// publication can be undone by [`undo_live`] before it is retried.
+pub(super) fn publish_live(
+    record: &Value,
+    stage: &Stage,
+    lock: &files::Lock,
+    progress: &mut dyn FnMut(&Value) -> Result<()>,
+) -> Result<Value> {
     let volume = Volume::observe()?;
     let intent = &record["boot"];
     let predecessor = &record["publication"];
@@ -795,6 +921,7 @@ options {options}
             );
             entries[flavor] =
                 write_signed(&volume, name, Some(original), &entry, &mut artifacts, lock)?;
+            progress(&value!({"entries":entries,"artifacts":artifacts}))?;
         } else {
             require(
                 safe_published.matches(original).count() == 1,
@@ -816,6 +943,7 @@ options {options}
     let live_selector = if uefi {
         from.to_owned()
     } else {
+        progress(&value!({"bios":safe_published,"artifacts":artifacts}))?;
         write(&volume, selector, Some(safe), &safe_published, lock)?;
         let default = boot_entries::menu(from)?.selected;
         recovery_boot::replace_default(&safe_published, "default_entry: ", &default.to_string())?
@@ -824,6 +952,79 @@ options {options}
         value!({"from":live_selector,"safe":safe_published,"kernels":stage.kernels,
         "entries":entries,"artifacts":artifacts}),
     )
+}
+
+/// Undo an interrupted live publication: restore the installed entries it
+/// rewrote, then remove the files only this attempt wrote.
+pub(super) fn undo_live(record: &Value, lock: &files::Lock) -> Result<()> {
+    let volume = Volume::observe()?;
+    let intent = &record["boot"];
+    require(
+        volume.uuid == super::field(intent, "uuid")?,
+        "live boot ESP changed",
+    )?;
+    let id = crate::identity::safe_id(super::field(record, "id")?)?;
+    let partial = &record["live_partial"];
+    if intent["uefi"] == true {
+        for flavor in FLAVORS {
+            let anchor = &record["live_anchors"][flavor];
+            let name = super::field(anchor, "name")?;
+            let original = super::field(anchor, "body")?;
+            let actual = text(&volume, name)?;
+            if actual != original {
+                require(
+                    value!(json::sha256(actual.as_bytes())) == partial["entries"][flavor]["sha256"],
+                    "installed boot entry changed outside the interrupted update",
+                )?;
+                write(&volume, name, Some(&actual), original, lock)?;
+            }
+        }
+    } else {
+        let selector = super::field(intent, "selector")?;
+        let safe = super::field(&record["publication"], "safe")?;
+        let actual = text(&volume, selector)?;
+        if actual != safe {
+            require(
+                partial["bios"] == actual.as_str(),
+                "boot menu changed outside the interrupted update",
+            )?;
+            write(&volume, selector, Some(&actual), safe, lock)?;
+        }
+    }
+    let texts = root_rebind_boot::texts(&volume)?;
+    let relative = format!("enzimos/live-system/{id}");
+    require(
+        !texts
+            .values()
+            .any(|body| body.contains(&format!("{relative}/"))),
+        "interrupted live boot files are still referenced",
+    )?;
+    if fs::symlink_metadata(volume.path(Path::new(&relative))?).is_ok() {
+        for member in files::directory_names(&volume.directory(Path::new(&relative))?, 16)? {
+            let name = member
+                .to_str()
+                .filter(|name| super::retention::partial_member(name))
+                .ok_or_else(|| Error("interrupted live boot directory has foreign files".into()))?;
+            let path = format!("{relative}/{name}");
+            let digest = super::retention::member_digest(&volume, &path)?;
+            super::retention::remove_present(&volume, &path, &digest, lock)?;
+        }
+        lock.recheck()?;
+        volume.writable()?;
+        fs::remove_dir(volume.path(Path::new(&relative))?)?;
+        volume
+            .directory(Path::new("enzimos/live-system"))?
+            .sync_all()?;
+    }
+    for (path, digest) in partial["artifacts"].as_object().into_iter().flatten() {
+        if path.starts_with("enzimos/secure-boot/")
+            && fs::symlink_metadata(volume.path(Path::new(path))?).is_ok()
+            && !texts.values().any(|body| body.contains(path.as_str()))
+        {
+            super::retention::remove_artifact(&volume, path, digest, lock)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -847,6 +1048,46 @@ mod tests {
         assert_eq!(
             menu.entries[menu.selected - 1].title,
             "Restore points/newer/Linux LTS"
+        );
+    }
+
+    #[test]
+    fn removing_a_date_group_twice_changes_nothing_more() {
+        let menu = "default_entry: 1\n/normal\n/+Restore points\n//+old\n///Linux\n///Linux LTS\n//+new\n///Linux\n";
+        let owned =
+            |title: &str| title == "Restore points/old" || title.starts_with("Restore points/old/");
+        let once = menu_without(menu, owned).unwrap().unwrap();
+        assert!(!once.contains("//+old"));
+        assert_eq!(menu_without(&once, owned).unwrap().unwrap(), once);
+        let selected = "default_entry: 4\n/normal\n/+Restore points\n//+old\n///Linux\n";
+        assert!(menu_without(selected, owned).unwrap().is_none());
+    }
+
+    #[test]
+    fn installer_files_exclude_owned_publications() {
+        let unsigned = boot_entries::fields(
+            "title enzimOS\nlinux /vmlinuz-linux\ninitrd /initramfs-linux.img\noptions root=x\n",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            installed_files(&unsigned),
+            ["vmlinuz-linux", "initramfs-linux.img"]
+        );
+        let live = boot_entries::fields(
+            "title enzimOS\nlinux /enzimos/live-system/a/vmlinuz-linux\ninitrd /intel-ucode.img\noptions root=x\n",
+            false,
+        )
+        .unwrap();
+        assert!(installed_files(&live).is_empty());
+        let bios = boot_entries::fields(
+            "/enzimOS linux\n    protocol: linux\n    path: boot():/vmlinuz-linux\n    module_path: boot():/initramfs-linux.img\n    cmdline: root=x\n",
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            installed_files(&bios),
+            ["vmlinuz-linux", "initramfs-linux.img"]
         );
     }
 

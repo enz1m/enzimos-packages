@@ -93,6 +93,35 @@ fn check(input: &str, source: &File) -> Result<()> {
     )
 }
 
+/// Stop retaining the running kernel's view when the live trees did not change.
+#[allow(unsafe_code, reason = "Detach the retained bind mounts.")]
+pub(super) fn release(snapshot: &File) -> Result<()> {
+    storage_runtime::initial_namespace()?;
+    for input in INPUTS {
+        let target = format!("/{input}");
+        if !storage_runtime::rows()?
+            .iter()
+            .any(|row| row.target == target)
+        {
+            continue;
+        }
+        let source = files::directory_relative(snapshot, Path::new(input), Some(0))?;
+        check(input, &source)?;
+        let path = CString::new(target.as_str())
+            .map_err(|_| Error("running kernel lookup path".into()))?;
+        // SAFETY: The target string is NUL-terminated and stays live.
+        let detached = unsafe { libc::umount2(path.as_ptr(), libc::MNT_DETACH) };
+        require(detached == 0, "could not release the running kernel view")?;
+        require(
+            !storage_runtime::rows()?
+                .iter()
+                .any(|row| row.target == target),
+            "running kernel view is still retained",
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn verify_writer(snapshot: &File) -> Result<()> {
     for input in INPUTS {
         let saved = files::directory_relative(snapshot, Path::new(input), Some(0))?;

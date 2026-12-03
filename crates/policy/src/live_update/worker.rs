@@ -9,7 +9,7 @@ use std::time::Duration;
 
 const REVIEW: &str = "review.json";
 const REVIEW_PATH: &str = "/var/lib/enzimos-control/live-update-v1/review.json";
-const GATE: &str = "/usr/lib/enzimos-native/enzimos-live-gate";
+pub(super) const GATE: &str = "/usr/lib/enzimos-native/enzimos-live-gate";
 const DB: &str = "/var/lib/pacman";
 const GPG: &str = "/etc/pacman.d/gnupg";
 const CACHE: &str = "/var/cache/pacman/pkg";
@@ -43,6 +43,10 @@ pub fn check() -> Result<Value> {
     require(enabled()?, "managed live update mode disabled")?;
     let _lock = operation::lock()?;
     let guard = crate::storage_runtime::Guard::observe()?;
+    require(
+        !super::running_view_retained(&crate::storage_runtime::rows()?),
+        super::RESTART_FIRST,
+    )?;
     require(
         rolling_update::source()? == rolling_update::Source::Rolling,
         "managed live qualification requires the rolling check source",
@@ -122,6 +126,10 @@ pub fn enqueue(expected: &str) -> Result<Value> {
         return Ok(value!({"schema":1,"result":"nothing-to-do"}));
     }
     let state = State::open(false)?;
+    require(
+        !super::running_view_retained(&crate::storage_runtime::rows()?),
+        super::RESTART_FIRST,
+    )?;
     {
         let _lock = operation::lock()?;
         let current = status(&state)?;

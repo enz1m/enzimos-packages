@@ -10,7 +10,7 @@ use std::{
     path::Path,
 };
 
-const RECEIPT: &str = "restore-transition.json";
+pub(super) const RECEIPT: &str = "restore-transition.json";
 
 pub(super) fn idle(state: &State) -> Result<()> {
     require(

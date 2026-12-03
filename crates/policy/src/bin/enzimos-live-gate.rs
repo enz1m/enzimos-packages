@@ -24,6 +24,9 @@ fn run() -> Result<()> {
         }
         [action, review] if action == "apply" => enzimos_policy::live_update::enqueue(review)?,
         [action, review] if action == "apply-worker" => enzimos_policy::live_update::apply(review)?,
+        [action, directory] if action == "stage-boot" => {
+            return enzimos_policy::live_update::stage_boot(directory);
+        }
         [action] => return enzimos_policy::live_update::gate(action, io::stdin().lock()),
         _ => return Err(Error("invalid live update command".into())),
     };

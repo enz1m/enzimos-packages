@@ -58,6 +58,7 @@ pub(super) fn run_observed_context(
             || program == "/usr/lib/systemd/ukify"
             || program == "/usr/lib/enzimos-native/enzimos-policy"
             || program == "/usr/lib/enzimos-native/enzimos-media-auth"
+            || program == "/usr/lib/enzimos-native/enzimos-live-gate"
             || program == "/usr/lib/enzimos-native/enzimos-update-worker"
             || program == "/usr/lib/enzimos-native/enzimos-rolling-transaction"
             || program == "/usr/lib/enzimos-migration/enzimos-rolling-transaction"
