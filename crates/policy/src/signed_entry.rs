@@ -408,6 +408,38 @@ pub(crate) fn retry_recovery_signing(
     wrap_retained_authorized(text, lock, authorize)
 }
 
+pub(crate) fn wrap_generated_recovery(text: &str, lock: &files::Lock) -> Result<String> {
+    let binding = Binding::observe(&boot_entries::fields(text, false)?)?;
+    binding.volume.writable()?;
+    let directory = Path::new("enzimos/secure-boot");
+    let parent = binding.volume.directory(directory)?;
+    let leaf = Path::new(&binding.relative)
+        .file_name()
+        .ok_or_else(|| Error("recovery UKI name missing".into()))?;
+    let leaf = Path::new(leaf);
+    let mut authorize = || {
+        lock.recheck()?;
+        binding.recheck()
+    };
+    if let Some(file) = files::optional_relative(&parent, leaf)? {
+        let metadata = file.metadata()?;
+        if metadata.len() == 0 {
+            // A cut can leave the generated name on FAT without the image data.
+            enzimos_platform::named_retirement::Quarantined::enter_original(
+                &parent,
+                &file,
+                leaf,
+                1,
+                files::identity(&metadata),
+                &mut authorize,
+            )?
+            .unlink(&mut authorize)?;
+        }
+    }
+    let wrapped = retry_recovery_signing(text, lock, &mut authorize)?;
+    Ok(wrapped.text(&mut authorize)?.to_owned())
+}
+
 /// Sign `text` while `lock` is held and return the rewritten entry.
 ///
 /// # Errors

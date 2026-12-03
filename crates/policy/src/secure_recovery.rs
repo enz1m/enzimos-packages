@@ -92,13 +92,15 @@ fn read_entries(volume: &Volume) -> Result<BTreeMap<String, String>> {
             continue;
         }
         crate::identity::safe_id(&name)?;
-        let artifact = volume.artifact(
-            &Path::new("loader/entries").join(&name),
-            boot_entries::MAX_TEXT as u64,
-        )?;
-        let body = files::read_file(&artifact.file, boot_entries::MAX_TEXT, Some(0), true)?;
+        let relative = Path::new("loader/entries").join(&name);
+        let body = volume
+            .read_optional_config(&relative, boot_entries::MAX_TEXT)?
+            .ok_or_else(|| Error("loader entry disappeared".into()))?;
+        if body.is_empty() && matches!(name.as_str(), ENVIRONMENT_ENTRY | CONSOLE_ENTRY) {
+            continue;
+        }
+        require(!body.is_empty(), "empty loader entry")?;
         let text = String::from_utf8(body).map_err(|_| Error("loader entry encoding".into()))?;
-        artifact.recheck()?;
         result.insert(name, text);
     }
     Ok(result)
@@ -124,7 +126,7 @@ fn publish(
     name: &str,
     text: &str,
 ) -> Result<bool> {
-    let wrapped = signed_entry::wrap_locked(text, lock)?;
+    let wrapped = signed_entry::wrap_generated_recovery(text, lock)?;
     require(
         signed(&wrapped),
         "recovery entry signing produced no owner UKI",
