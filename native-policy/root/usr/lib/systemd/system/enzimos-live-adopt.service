@@ -2,6 +2,7 @@
 [Unit]
 Description=Switch enzimOS to live updates with dated restore points
 After=local-fs.target enzimos-rolling-confirm.service enzimos-recovery-env-publish.service
+ConditionPathExists=/etc/enzimos/storage.json
 
 [Service]
 Type=oneshot
