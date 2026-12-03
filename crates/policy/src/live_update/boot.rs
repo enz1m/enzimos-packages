@@ -340,7 +340,7 @@ pub(super) struct Stage {
 }
 
 impl Stage {
-    fn build(
+    pub(super) fn build(
         snapshot: &fs::File,
         preview: bool,
         authorize: &mut dyn FnMut() -> Result<()>,
@@ -474,24 +474,27 @@ impl Stage {
         Ok(())
     }
 
-    fn install(
-        &self,
-        volume: &Volume,
-        parent: &str,
-        id: &str,
-        lock: &files::Lock,
-    ) -> Result<Value> {
+    pub(super) fn required_space(&self) -> Result<u64> {
         let mut artifact_bytes = 0u64;
         for (_, _, bytes, _) in &self.sources {
             artifact_bytes = artifact_bytes
                 .checked_add(*bytes)
                 .ok_or_else(|| Error("restore point space overflow".into()))?;
         }
-        let signed = crate::secure_boot::configured()?;
+        update_resources::publication_required(artifact_bytes, crate::secure_boot::configured()?)
+    }
+
+    fn install(
+        &self,
+        volume: &Volume,
+        parent: &str,
+        id: &str,
+        reserve: u64,
+        lock: &files::Lock,
+    ) -> Result<Value> {
         require(
             update_resources::available(&volume.directory)?
-                >= update_resources::publication_required(artifact_bytes, signed)?
-                    + 128 * super::MIB,
+                >= super::space::add(self.required_space()?, reserve)?,
             "insufficient ESP space for restore point and publication reserve",
         )?;
         let mode = files::public_directory_mode(&volume.directory)?;
@@ -549,6 +552,19 @@ fn write_signed(
 }
 
 pub(super) fn publish(record: &Value, snapshot: &fs::File, lock: &files::Lock) -> Result<Value> {
+    let stage = Stage::build(snapshot, true, &mut || lock.recheck())?;
+    publish_staged(record, &stage, lock)
+}
+
+fn reserve(record: &Value) -> Result<u64> {
+    record
+        .get("esp_reserve")
+        .map(json::unsigned)
+        .transpose()
+        .map(|value| value.unwrap_or(128 * super::MIB))
+}
+
+pub(super) fn publish_staged(record: &Value, stage: &Stage, lock: &files::Lock) -> Result<Value> {
     let intent = &record["boot"];
     let volume = Volume::observe()?;
     require(
@@ -568,10 +584,10 @@ pub(super) fn publish(record: &Value, snapshot: &fs::File, lock: &files::Lock) -
         super::field(intent, "options")?,
         json::unsigned(&record["snapshot"]["id"])?,
     );
-    let stage = Stage::build(snapshot, true, &mut || lock.recheck())?;
     let relative = format!("enzimos/live-restore/{id}");
-    let mut artifacts = stage.install(&volume, "enzimos/live-restore", id, lock)?;
-    let kernels = stage.kernels;
+    let mut artifacts =
+        stage.install(&volume, "enzimos/live-restore", id, reserve(record)?, lock)?;
+    let kernels = &stage.kernels;
     let signed = crate::secure_boot::configured()?;
     let bios_before = super::field(intent, "bios_before")?;
     let bios_date = format!("{date} UTC ({})", id.rsplit('-').next().unwrap_or(id));
@@ -972,7 +988,8 @@ pub(super) fn publish_live(
         "safe selection changed before live boot publication",
     )?;
     let id = crate::identity::safe_id(super::field(record, "id")?)?;
-    let mut artifacts = stage.install(&volume, "enzimos/live-system", id, lock)?;
+    let mut artifacts =
+        stage.install(&volume, "enzimos/live-system", id, reserve(record)?, lock)?;
     let relative = format!("/enzimos/live-system/{id}");
     let mut entries = value!({});
     let uefi = intent["uefi"] == true;

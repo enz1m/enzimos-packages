@@ -7,6 +7,7 @@ mod payloads;
 mod restore;
 mod retention;
 mod running;
+mod space;
 mod trust;
 mod view;
 mod wire;
@@ -464,11 +465,7 @@ fn require_layout(guard: &storage_runtime::Guard, installed_bytes: u64) -> Resul
             .any(|row| row.target == "/boot" && row.filesystem == "vfat"),
         "managed live update requires an independently mounted ESP",
     )?;
-    let esp = files::directory(Path::new("/boot"), Some(0))?;
-    require(
-        update_resources::available(&esp)? >= 128 * MIB,
-        "insufficient ESP reserve for managed live update",
-    )
+    Ok(())
 }
 
 /// Installed paths of long-running session components: the desktop runtime,
@@ -583,9 +580,6 @@ fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
         "pending_activation":stored_action,"bootable":false});
     cleanup::superseded_roots(state, &control, lock)?;
     record["boot"] = boot::intent()?;
-    if retention::make_room(state, &control, lock)? {
-        record["boot"] = boot::intent()?;
-    }
     record["affected"] = value!(affected(t));
     if affected(t) & 4 != 0 {
         record["live_anchors"] = boot::live_intent(&record["boot"])?;
@@ -619,7 +613,17 @@ fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
     record["snapshot"] = observed;
     record["phase"] = value!("snapshot-verified");
     state.write(CURRENT, &record)?;
-    record["publication"] = boot::publish(&record, &saved, lock)?;
+    let reserve = space::transaction_reserve(&crate::boot_volume::Volume::observe()?, t)?;
+    let stage = boot::Stage::build(&saved, true, &mut || lock.recheck())?;
+    if space::for_capture(state, &control, lock, &stage, reserve, affected(t) & 4 != 0)? {
+        record["boot"] = boot::intent()?;
+        if affected(t) & 4 != 0 {
+            record["live_anchors"] = boot::live_intent(&record["boot"])?;
+        }
+    }
+    record["esp_reserve"] = value!(reserve);
+    state.write(CURRENT, &record)?;
+    record["publication"] = boot::publish_staged(&record, &stage, lock)?;
     record["phase"] = value!("boot-ready");
     record["bootable"] = value!(true);
     state.write(CURRENT, &record)?;

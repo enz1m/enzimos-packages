@@ -507,23 +507,30 @@ fn bootable_points(state: &State) -> Result<Vec<Value>> {
     Ok(points)
 }
 
-pub(super) fn make_room(state: &State, control: &str, lock: &files::Lock) -> Result<bool> {
+pub(super) fn make_room(
+    state: &State,
+    control: &str,
+    lock: &files::Lock,
+    needed: u64,
+) -> Result<bool> {
     reclaim_orphans(state, control, lock)?;
     idle(state)?;
     let volume = Volume::observe()?;
-    let points = bootable_points(state)?;
-    if points.len() < boot::KEEP {
+    let mut points = bootable_points(state)?;
+    let enough_space =
+        || crate::update_resources::available(&volume.directory).map(|free| free >= needed);
+    if points.len() < boot::KEEP && enough_space()? {
         return Ok(false);
     }
     let current = state.read(CURRENT, LIMIT)?.unwrap_or(Value::Null);
-    let mut candidates = points
-        .into_iter()
-        .filter(|candidate| {
-            candidate["id"] != current["id"] && !pending(candidate) && candidate["pinned"] != true
-        })
-        .collect::<Vec<_>>();
-    candidates.sort_by_key(|row| row["utc_seconds"].as_u64());
-    for candidate in candidates {
+    points.sort_by_key(|row| row["utc_seconds"].as_u64());
+    // Keep an existing verified point until the new point has been published.
+    let mut remaining = points.len();
+    points.pop();
+    for candidate in points {
+        if candidate["id"] == current["id"] || pending(&candidate) || candidate["pinned"] == true {
+            continue;
+        }
         let id = field(&candidate, "id")?;
         if Plan::observe(&volume, &candidate, control, false)?.is_some() {
             restore::point(state, id)?;
@@ -532,9 +539,16 @@ pub(super) fn make_room(state: &State, control: &str, lock: &files::Lock) -> Res
                 "snapshot":candidate["snapshot"],"phase":"intent"});
             state.write(RECEIPT, &receipt)?;
             retire_point(state, control, &mut receipt, lock)?;
-            return Ok(true);
+            remaining -= 1;
+            if remaining < boot::KEEP && enough_space()? {
+                return Ok(true);
+            }
         }
     }
+    require(
+        enough_space()?,
+        "insufficient ESP reserve for managed live update",
+    )?;
     Err(Error(
         "dated restore point retention has no unreferenced candidate".into(),
     ))

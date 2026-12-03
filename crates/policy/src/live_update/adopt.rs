@@ -301,8 +301,32 @@ fn adopt_inner(authorized: bool, authorize: &mut dyn FnMut() -> Result<()>) -> R
         if let Err((reason, detail)) = eligible(&guard)? {
             return deferred(&state, reason, detail);
         }
-        // Nothing runs the staged updater's cleanup after the switch. Let it
-        // retire generations beyond its newest pair once, freeing boot space.
+        if Path::new("/sys/firmware/efi").is_dir() {
+            let volume = crate::boot_volume::Volume::observe()?;
+            if crate::secure_boot::configured()? {
+                crate::secure_loader_refresh::refresh_authorized(&volume, &lock, authorize)?;
+            } else {
+                let directory = volume.directory(Path::new("EFI/enzimos"))?;
+                let leaf = Path::new("select-entry.efi");
+                let bytes = files::read(
+                    Path::new("/usr/share/enzimos-boot/select-entry.efi"),
+                    16 * MIB as usize,
+                    Some(0),
+                    true,
+                )?;
+                files::atomic_relative(
+                    &directory,
+                    leaf,
+                    &bytes,
+                    files::public_file_mode(&directory)?,
+                    Some(0),
+                    true,
+                    16 * MIB as usize,
+                )?;
+            }
+        }
+        // Start with the staged retention rules. After the first dated point,
+        // the timer and update admission can use the live rules.
         retain_legacy(&guard, &lock);
         guard.recheck()?;
         lock.recheck()?;
@@ -493,7 +517,7 @@ fn capture(state: &State, guard: &storage_runtime::Guard, lock: &files::Lock) ->
         "pending_activation":0,"affected":0,"bootable":false});
     cleanup::superseded_roots(state, &control, lock)?;
     record["boot"] = boot::intent()?;
-    if retention::make_room(state, &control, lock)? {
+    if retention::make_room(state, &control, lock, 0)? {
         record["boot"] = boot::intent()?;
     }
     state.write(CURRENT, &record)?;

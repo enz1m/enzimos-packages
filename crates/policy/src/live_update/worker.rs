@@ -202,6 +202,13 @@ pub fn apply(expected: &str) -> Result<Value> {
             super::status()
         }
         Err(error) => {
+            if state.read(super::CURRENT, LIMIT)?.is_some_and(|row| {
+                row["review_sha256"] == expected
+                    && matches!(row["phase"].as_str(), Some("intent" | "snapshot-verified"))
+            }) && let Err(recovery) = super::reconcile()
+            {
+                eprintln!("managed live update: failed admission still needs review: {recovery}");
+            }
             job(
                 &state,
                 expected,
@@ -220,12 +227,13 @@ fn apply_reviewed(expected: &str) -> Result<Value> {
         "review has no prepared package writes",
     )?;
     {
-        let _lock = operation::lock()?;
-        crate::storage_runtime::Guard::observe()?;
+        let lock = operation::lock()?;
+        let guard = crate::storage_runtime::Guard::observe()?;
         require(
             review["inventory_sha256"] == json::sha256(rolling_update::inventory()?.as_bytes()),
             "stale live package inventory",
         )?;
+        super::space::early_legacy_retention(&guard, &lock, &review)?;
     }
     let workspace = tempfile::Builder::new()
         .prefix("enzimos-live-review-")

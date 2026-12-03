@@ -66,8 +66,14 @@ pub fn material(boot: &Path, restore_pending: bool) -> Result<BTreeMap<String, V
         })
         .transpose()?
         .unwrap_or_default();
-    let mut default =
-        crate::loader_default::literal(&config)?.unwrap_or_else(|| "linux.conf".to_owned());
+    let variable = if boot == Path::new("/boot") {
+        crate::loader_default::variable()?
+    } else {
+        None
+    };
+    let mut default = variable
+        .or(crate::loader_default::literal(&config)?)
+        .unwrap_or_else(|| "linux.conf".to_owned());
     if restore_pending && default.starts_with("enzimos-recovery-run-") {
         let runs =
             crate::recovery_journal::Journal::open(crate::recovery_journal::Kind::Runs, false)?;

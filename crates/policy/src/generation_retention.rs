@@ -304,7 +304,7 @@ fn retain(
     let offered = if live_retention {
         json::object(&generations)?
             .iter()
-            .filter(|(id, row)| row["state"] == "ready" && !protected.contains(*id))
+            .filter(|(_, row)| row["state"] == "ready")
             .map(|(id, _)| id.clone())
             .collect()
     } else {
