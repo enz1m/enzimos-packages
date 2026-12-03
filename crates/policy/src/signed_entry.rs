@@ -429,6 +429,7 @@ pub(crate) fn wrap_generated_recovery(text: &str, lock: &files::Lock) -> Result<
                 &parent,
                 &file,
                 leaf,
+                0,
                 1,
                 files::identity(&metadata),
                 &mut authorize,

@@ -295,13 +295,13 @@ pub(crate) fn review(
                     && mount_identity::id(folder.as_fd(), true)? == mount,
                 "unsafe media generation registry",
             )?;
-            match control_record::optional(
+            match control_record::Retained::optional_open(
                 &folder,
                 Path::new("catalog.json"),
                 catalog::MAX_CATALOG,
                 mount,
             )? {
-                Some(catalog) => catalog,
+                Some(catalog) => catalog.value()?.clone(),
                 None => {
                     require(
                         files::directory_names(&folder, 2)?
