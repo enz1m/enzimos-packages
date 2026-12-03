@@ -4,18 +4,82 @@ set -euo pipefail
 
 options=$(findmnt --noheadings --mountpoint /sysroot --types btrfs --output VFS-OPTIONS)
 [[ ,$options, == *,ro,* ]]
+source=$(findmnt --noheadings --mountpoint /sysroot --types btrfs --output SOURCE)
+device=${source%%\[*}
 base=/run/enzimos-live-preview
 mkdir -m 0700 "$base"
 mkdir "$base/lower" "$base/upper" "$base/work"
 mount --bind /sysroot "$base/lower"
+mount --make-private "$base/lower"
 mount -t overlay -o "lowerdir=$base/lower,upperdir=$base/upper,workdir=$base/work" overlay /sysroot
 
-# Local accounts need a usable home even with shared mounts disabled.
-[[ -d /sysroot/home && ! -L /sysroot/home ]]
-while IFS=: read -r account _ uid gid _ home _; do
-    if [[ $account =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ && $home == "/home/$account" &&
-          $uid =~ ^[1-9][0-9]{3,8}$ && $gid =~ ^[0-9]{1,9}$ && ! -e /sysroot$home ]]; then
-        mkdir -m 0700 -- "/sysroot$home"
-        chown -- "$uid:$gid" "/sysroot$home"
-    fi
-done < /sysroot/etc/passwd
+# Mount shared home and control subvolumes from the same Btrfs device, and
+# generate a systemd mount unit for /boot so System1 and restore actions work
+# while swap and the normal root stay unmounted.
+home_mounted=0
+if [[ -r /sysroot/etc/fstab ]]; then
+    while read -r fs_spec fs_file fs_vfstype fs_mntops _rest; do
+        [[ -z $fs_spec || $fs_spec == \#* ]] && continue
+        case $fs_file in
+            /home)
+                if [[ $fs_vfstype == btrfs && -d /sysroot/home && ! -L /sysroot/home ]]; then
+                    if mount -t btrfs -o "$fs_mntops" "$device" /sysroot/home; then
+                        home_mounted=1
+                    fi
+                fi
+                ;;
+            /var/lib/enzimos-control)
+                if [[ $fs_vfstype == btrfs && -d /sysroot/var/lib/enzimos-control && ! -L /sysroot/var/lib/enzimos-control ]]; then
+                    mount -t btrfs -o "$fs_mntops" "$device" /sysroot/var/lib/enzimos-control || true
+                fi
+                ;;
+            /boot)
+                if [[ $fs_vfstype == vfat ]]; then
+                    mkdir -p /run/systemd/system/local-fs.target.wants
+                    printf '%s\n' \
+                        '[Unit]' \
+                        'Description=EFI System Partition (restore point preview)' \
+                        'DefaultDependencies=no' \
+                        'Before=local-fs.target umount.target' \
+                        'Conflicts=umount.target' \
+                        '' \
+                        '[Mount]' \
+                        "What=$fs_spec" \
+                        'Where=/boot' \
+                        'Type=vfat' \
+                        "Options=$fs_mntops" \
+                        > /run/systemd/system/boot.mount
+                    ln -sf ../boot.mount /run/systemd/system/local-fs.target.wants/boot.mount
+                fi
+                ;;
+        esac
+    done < /sysroot/etc/fstab
+fi
+
+# Use the normal desktop greeter instead of the recovery kiosk or its one-time
+# initial-login wrapper. The overlay root is intentionally not a block-device root.
+mkdir -p /run/systemd/system/greetd.service.d
+ln -sf /dev/null /run/systemd/system/enzimos-recovery-mode.service
+ln -sf /dev/null /run/systemd/system/enzimos-recovery-session-state.service
+printf '%s\n' \
+    '[Unit]' \
+    'Wants=' \
+    'After=' \
+    'After=systemd-user-sessions.service local-fs.target' \
+    '' \
+    '[Service]' \
+    'ExecStart=' \
+    'ExecStart=/usr/bin/greetd --config /etc/greetd/config.toml' \
+    > /run/systemd/system/greetd.service.d/zz-enzimos-live-preview.conf
+
+# Fall back to temporary home directories if the shared /home mount was unavailable.
+if (( ! home_mounted )); then
+    [[ -d /sysroot/home && ! -L /sysroot/home ]]
+    while IFS=: read -r account _ uid gid _ home _; do
+        if [[ $account =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ && $home == "/home/$account" &&
+              $uid =~ ^[1-9][0-9]{3,8}$ && $gid =~ ^[0-9]{1,9}$ && ! -e /sysroot$home ]]; then
+            mkdir -m 0700 -- "/sysroot$home"
+            chown -- "$uid:$gid" "/sysroot$home"
+        fi
+    done < /sysroot/etc/passwd
+fi

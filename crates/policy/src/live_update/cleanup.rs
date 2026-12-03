@@ -63,9 +63,18 @@ fn plan(
     if rest.values().any(|body| body.contains(id)) {
         return Ok(None);
     }
+    let mut artifacts = value!({});
+    if let Some(map) = record["publication"]["artifacts"].as_object() {
+        for (path, sha) in map {
+            if path.starts_with("enzimos/secure-boot/") && path.ends_with(".efi") {
+                artifacts[path] = sha.clone();
+            }
+        }
+    }
     Ok(Some(
         value!({"schema":1,"kind":"restored-root","id":id,"phase":"intent",
-        "root":record["root"],"entries":entries,"bios":bios,"record_sha256":json::fingerprint(record)?}),
+        "root":record["root"],"entries":entries,"bios":bios,"artifacts":artifacts,
+        "record_sha256":json::fingerprint(record)?}),
     ))
 }
 
@@ -95,11 +104,7 @@ pub(super) fn superseded_roots(state: &State, control: &str, lock: &files::Lock)
         let Some(record) = state.read(&format!("{id}.json"), LIMIT)? else {
             continue;
         };
-        if record["id"] != id
-            || record["phase"] != "confirmed"
-            || id == running
-            || transition["id"] == id
-        {
+        if record["id"] != id || record["phase"] != "confirmed" || id == running {
             continue;
         }
         let volume = Volume::observe()?;
@@ -212,12 +217,19 @@ pub(super) fn retire_root(state: &State, receipt: &mut Value, lock: &files::Lock
         state.write(RECEIPT, receipt)?;
     }
     if receipt["phase"] == "entries-removed" {
+        let texts = root_rebind_boot::texts(&volume)?;
         require(
-            !root_rebind_boot::texts(&volume)?
-                .values()
-                .any(|body| body.contains(&id)),
+            !texts.values().any(|body| body.contains(&id)),
             "retiring restored root is referenced again",
         )?;
+        if let Some(artifacts) = receipt["artifacts"].as_object() {
+            let shared = retention::shared_artifact_digests(state, &id)?;
+            for (name, sha) in artifacts {
+                if !retention::artifact_referenced(&texts, &shared, name, sha) {
+                    retention::remove_present(&volume, name, sha, lock)?;
+                }
+            }
+        }
         let guard = storage_runtime::Guard::observe()?;
         require(
             guard.configuration["root_subvol"] != id,

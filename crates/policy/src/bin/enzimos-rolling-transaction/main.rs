@@ -399,9 +399,20 @@ fn run() -> Result<ExitCode> {
             !manual_intervention,
             "package resolution requires manual intervention",
         )?;
+        let add = alpm_trans_get_add(handle);
+        let mut download_bytes = 0u64;
+        let mut cursor = add;
+        while let Some(node) = NonNull::new(cursor) {
+            let size = alpm_pkg_download_size(node.as_ref().data);
+            if let Ok(bytes) = u64::try_from(size) {
+                download_bytes = download_bytes.saturating_add(bytes);
+            }
+            cursor = node.as_ref().next;
+        }
         let plan = value!({
-            "packages": package_rows(alpm_trans_get_add(handle), true)?,
+            "packages": package_rows(add, true)?,
             "removals": package_rows(alpm_trans_get_remove(handle), false)?,
+            "download_bytes": download_bytes,
         });
         for name in configuration
             .lines()

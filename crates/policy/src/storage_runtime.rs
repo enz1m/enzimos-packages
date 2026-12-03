@@ -65,6 +65,23 @@ pub fn mount_row<'a>(
     )?;
     Ok(row)
 }
+
+fn mount_row_readonly<'a>(
+    rows: &'a [mountinfo::Row],
+    path: &str,
+    normal_id: u64,
+) -> Result<&'a mountinfo::Row> {
+    let matches = rows.iter().filter(|r| r.target == path).collect::<Vec<_>>();
+    require(matches.len() == 1, "storage mount is missing or shadowed")?;
+    let row = matches[0];
+    require(
+        row.id == normal_id
+            && row.filesystem == "btrfs"
+            && row.options.split(',').any(|s| s == "ro"),
+        "storage mount identity mismatch",
+    )?;
+    Ok(row)
+}
 fn directory_identity(m: &std::fs::Metadata) -> (u64, u64, u32, u32) {
     (m.dev(), m.ino(), m.uid(), m.mode())
 }
@@ -111,6 +128,21 @@ impl Mounted {
         )
     }
 }
+/// Mount point of the read-only Btrfs snapshot beneath the preview overlay.
+pub const PREVIEW_LOWER: &str = "/run/enzimos-live-preview/lower";
+
+/// Whether this boot is a one-time read-only restore point preview.
+#[must_use]
+pub fn live_preview() -> bool {
+    files::read_kernel(Path::new("/proc/cmdline"), 65536)
+        .ok()
+        .is_some_and(|bytes| {
+            bytes
+                .split(|byte| byte.is_ascii_whitespace())
+                .any(|word| word == b"enzimos.live-preview=1")
+        })
+}
+
 /// The installed system's Btrfs control and root mounts with their configuration.
 pub struct Guard {
     /// Validated storage configuration.
@@ -118,6 +150,7 @@ pub struct Guard {
     original_configuration: crate::storage_configuration::Configuration,
     control: Mounted,
     root: Mounted,
+    root_target: &'static str,
     topology: topology::Graph,
     namespace: (u64, u64),
 }
@@ -137,7 +170,21 @@ impl Guard {
             control.file.metadata()?.mode() & 0o7777 == 0o700,
             "unsafe private control storage",
         )?;
-        let root = Mounted::open(Path::new("/"))?;
+        let observed = rows()?;
+        let root_target = if live_preview() {
+            require(
+                observed
+                    .iter()
+                    .rev()
+                    .find(|row| row.target == "/")
+                    .is_some_and(|row| row.filesystem == "overlay"),
+                "restore point preview requires an overlay root",
+            )?;
+            PREVIEW_LOWER
+        } else {
+            "/"
+        };
+        let root = Mounted::open(Path::new(root_target))?;
         for mounted in [&control, &root] {
             require(
                 mounted.filesystem["filesystem_uuid"] == configuration["filesystem_uuid"],
@@ -148,14 +195,17 @@ impl Guard {
             "/{}",
             enzimos_platform::json::string(&configuration["control_subvol"])?
         );
-        let observed = rows()?;
         mount_row(
             &observed,
             operation::CONTROL,
             Some(&expected),
             control.normal,
         )?;
-        mount_row(&observed, "/", None, root.normal)?;
+        if root_target == PREVIEW_LOWER {
+            mount_row_readonly(&observed, root_target, root.normal)?;
+        } else {
+            mount_row(&observed, root_target, None, root.normal)?;
+        }
         let topology = topology::mounted_btrfs(enzimos_platform::json::string(
             &configuration["filesystem_uuid"],
         )?)?;
@@ -165,6 +215,7 @@ impl Guard {
             original_configuration,
             control,
             root,
+            root_target,
             topology,
             namespace,
         };
@@ -246,7 +297,11 @@ impl Guard {
             Some(&expected),
             self.control.normal,
         )?;
-        mount_row(&observed, "/", None, self.root.normal)?;
+        if self.root_target == PREVIEW_LOWER {
+            mount_row_readonly(&observed, self.root_target, self.root.normal)?;
+        } else {
+            mount_row(&observed, self.root_target, None, self.root.normal)?;
+        }
         require(
             topology::mounted_btrfs(enzimos_platform::json::string(
                 &self.configuration["filesystem_uuid"],

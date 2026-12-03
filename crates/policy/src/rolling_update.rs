@@ -465,6 +465,9 @@ impl Check {
                 });
                 this.review["packages"] = plan["packages"].clone();
                 this.review["removals"] = plan["removals"].clone();
+                if plan["download_bytes"].is_u64() {
+                    this.review["download_bytes"] = plan["download_bytes"].clone();
+                }
                 if let Some(migration) = &this.migration {
                     let desktop = packages
                         .iter()

@@ -8,7 +8,12 @@ use super::{CURRENT, LIMIT, State, boot, field, pending, restore};
 use crate::{boot_volume::Volume, namespaces, root_rebind_boot, subvolume};
 use enzimos_platform::{Error, Result, files, json, require};
 use serde_json::{Value, json as value};
-use std::{collections::BTreeMap, fs, os::fd::AsFd, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    os::fd::AsFd,
+    path::Path,
+};
 
 const RECEIPT: &str = "retirement.json";
 const MENU: &str = "limine/limine.conf";
@@ -166,6 +171,88 @@ fn remove_directory(volume: &Volume, id: &str, lock: &files::Lock) -> Result<()>
     Ok(())
 }
 
+/// Remove the point's boot directory if all of its artifacts were removed.
+/// Shared artifacts kept for another entry remain in place until unreferenced.
+fn remove_directory_if_empty(
+    volume: &Volume,
+    id: &str,
+    allowed: &serde_json::Map<String, Value>,
+    lock: &files::Lock,
+) -> Result<()> {
+    let relative = format!("{PARENT}/{id}");
+    if !exists(&volume.path(Path::new(&relative))?)? {
+        return Ok(());
+    }
+    let remaining = directory_files(volume, id)?;
+    if remaining.is_empty() {
+        return remove_directory(volume, id, lock);
+    }
+    require(
+        remaining.keys().all(|member| allowed.contains_key(member)),
+        "retired restore directory has foreign files",
+    )
+}
+
+/// Digests of boot artifacts referenced by other bootable points, restored roots
+/// or live publications.
+pub(super) fn shared_artifact_digests(
+    state: &State,
+    excluding_id: &str,
+) -> Result<BTreeSet<String>> {
+    let mut digests = BTreeSet::new();
+    let mut collect = |artifacts: &Value| {
+        if let Some(map) = artifacts.as_object() {
+            for sha in map.values().filter_map(Value::as_str) {
+                digests.insert(sha.to_owned());
+            }
+        }
+    };
+    for name in files::directory_names(&state.dir, 256)? {
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(id) = name.strip_suffix(".json") else {
+            continue;
+        };
+        if id == excluding_id {
+            continue;
+        }
+        if id.starts_with("pre-update-")
+            && let Some(row) = state.read(name, LIMIT)?
+            && row["bootable"] == true
+        {
+            collect(&row["publication"]["artifacts"]);
+        } else if id.starts_with("restored-")
+            && let Some(row) = state.read(name, LIMIT)?
+        {
+            collect(&row["publication"]["artifacts"]);
+        }
+    }
+    if let Some(row) = state.read(restore::RECEIPT, LIMIT)? {
+        collect(&row["publication"]["artifacts"]);
+    }
+    if let Some(rows) = state.read("live-payloads.json", LIMIT)? {
+        for row in rows.as_array().into_iter().flatten() {
+            collect(&row["artifacts"]);
+        }
+    }
+    Ok(digests)
+}
+
+/// Whether a boot artifact is still named by any remaining loader text or
+/// shares its digest with another retained publication.
+pub(super) fn artifact_referenced(
+    texts: &BTreeMap<String, String>,
+    shared_digests: &BTreeSet<String>,
+    name: &str,
+    sha: &Value,
+) -> bool {
+    texts.values().any(|body| body.contains(name))
+        || sha
+            .as_str()
+            .is_some_and(|digest| shared_digests.contains(digest))
+}
+
 /// Destroy the point's read-only snapshot if it still exists with the recorded identity.
 fn destroy_snapshot(state: &State, control: &str, id: &str, expected: &Value) -> Result<()> {
     let Some(snapshot) = optional_directory(&state.dir, id)? else {
@@ -220,11 +307,19 @@ fn retire_point(
     let id = crate::identity::safe_id(field(receipt, "id")?)?.to_owned();
     let volume = Volume::observe()?;
     let Some(candidate) = state.read(&format!("{id}.json"), LIMIT)? else {
-        // The receipt is the last object removed, so nothing else remains.
+        // The receipt is the last object removed. Shared boot files still named
+        // by another entry may remain in the boot directory.
         require(
-            optional_directory(&state.dir, &id)?.is_none()
-                && !exists(&volume.path(Path::new(&format!("{PARENT}/{id}")))?)?,
-            "retired restore point left objects without a receipt",
+            optional_directory(&state.dir, &id)?.is_none(),
+            "retired restore point left snapshot without a receipt",
+        )?;
+        let texts = root_rebind_boot::texts(&volume)?;
+        let remaining = directory_files(&volume, &id)?;
+        require(
+            remaining
+                .keys()
+                .all(|path| texts.values().any(|body| body.contains(path))),
+            "retired restore point left unreferenced boot files without a receipt",
         )?;
         return advance(state, receipt, "complete");
     };
@@ -240,10 +335,16 @@ fn retire_point(
         advance(state, receipt, "entries-removed")?;
     }
     if receipt["phase"] == "entries-removed" {
-        for (name, sha) in json::object(&candidate["publication"]["artifacts"])? {
+        let texts = root_rebind_boot::texts(&volume)?;
+        let shared = shared_artifact_digests(state, &id)?;
+        let artifacts = json::object(&candidate["publication"]["artifacts"])?;
+        for (name, sha) in artifacts {
+            if artifact_referenced(&texts, &shared, name, sha) {
+                continue;
+            }
             remove_present(&volume, name, sha, lock)?;
         }
-        remove_directory(&volume, &id, lock)?;
+        remove_directory_if_empty(&volume, &id, artifacts, lock)?;
         advance(state, receipt, "payloads-removed")?;
     }
     lock.recheck()?;
@@ -386,13 +487,20 @@ pub(super) fn reclaim_orphans(state: &State, control: &str, lock: &files::Lock) 
     Ok(())
 }
 
-fn bootable_points(state: &State, volume: &Volume) -> Result<Vec<Value>> {
+fn bootable_points(state: &State) -> Result<Vec<Value>> {
     let mut points = Vec::new();
-    for id in dated_directories(volume)? {
-        let candidate = state
-            .read(&format!("{id}.json"), LIMIT)?
-            .ok_or_else(|| Error("restore point has no retention receipt".into()))?;
-        if candidate["bootable"] == true {
+    for name in files::directory_names(&state.dir, 256)? {
+        let Some(id) = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".json"))
+            .filter(|id| id.starts_with("pre-update-"))
+        else {
+            continue;
+        };
+        let Some(candidate) = state.read(&format!("{id}.json"), LIMIT)? else {
+            continue;
+        };
+        if candidate["id"] == id && candidate["bootable"] == true {
             points.push(candidate);
         }
     }
@@ -403,7 +511,7 @@ pub(super) fn make_room(state: &State, control: &str, lock: &files::Lock) -> Res
     reclaim_orphans(state, control, lock)?;
     idle(state)?;
     let volume = Volume::observe()?;
-    let points = bootable_points(state, &volume)?;
+    let points = bootable_points(state)?;
     if points.len() < boot::KEEP {
         return Ok(false);
     }
@@ -432,10 +540,71 @@ pub(super) fn make_room(state: &State, control: &str, lock: &files::Lock) -> Res
     ))
 }
 
+/// Explicitly remove older unpinned restore points while keeping at least the
+/// newest bootable point. Used when Settings asks to make room manually.
+pub(super) fn prune(state: &State, control: &str, lock: &files::Lock) -> Result<Value> {
+    resume(state, control, lock)?;
+    super::cleanup::superseded_roots(state, control, lock)?;
+    reclaim_orphans(state, control, lock)?;
+    idle(state)?;
+    let volume = Volume::observe()?;
+    let mut points = bootable_points(state)?;
+    points.sort_by_key(|row| row["utc_seconds"].as_u64());
+    if points.len() <= 1 {
+        return Ok(value!({"status":"removed","removed":0u64,"remaining":points.len() as u64}));
+    }
+    let newest_id = points
+        .last()
+        .and_then(|row| row["id"].as_str())
+        .map(str::to_owned);
+    let mut removed = 0u64;
+    for candidate in points {
+        let id = field(&candidate, "id")?;
+        if newest_id.as_deref() == Some(id) || pending(&candidate) || candidate["pinned"] == true {
+            continue;
+        }
+        if Plan::observe(&volume, &candidate, control, false)?.is_some() {
+            restore::point(state, id)?;
+            boot::verify(&candidate)?;
+            let mut receipt = value!({"schema":1,"kind":"restore-point","id":id,
+                "snapshot":candidate["snapshot"],"phase":"intent"});
+            state.write(RECEIPT, &receipt)?;
+            retire_point(state, control, &mut receipt, lock)?;
+            removed += 1;
+        }
+    }
+    let remaining = bootable_points(state)?.len() as u64;
+    Ok(value!({"status":"removed","removed":removed,"remaining":remaining}))
+}
+
 fn ensure_unmounted(control: &str, id: &str) -> Result<()> {
     let root = format!("/{control}/live-update-v1/{id}");
     let target = format!("{}/{}", super::STATE, id);
     namespaces::observe_active()?.refuse_subtrees(&target, &target, &root)
+}
+
+/// Whether any remaining loader text or one-shot variable still names this
+/// point's own entries or snapshot subvolume. Shared boot payloads are handled
+/// separately by reference counting in [`artifact_referenced`].
+fn point_referenced(
+    texts: &BTreeMap<String, String>,
+    entry_names: &[String],
+    root_id: &str,
+    one_shot: &str,
+) -> bool {
+    let leaves = entry_names
+        .iter()
+        .map(|name| {
+            name.strip_prefix("loader/entries/")
+                .unwrap_or(name.as_str())
+        })
+        .collect::<Vec<_>>();
+    if !one_shot.is_empty() && leaves.contains(&one_shot) {
+        return true;
+    }
+    texts
+        .values()
+        .any(|body| body.contains(root_id) || leaves.iter().any(|leaf| body.contains(leaf)))
 }
 
 struct Plan {
@@ -454,20 +623,25 @@ impl Plan {
         let id = crate::identity::safe_id(field(point, "id")?)?;
         let mut texts = root_rebind_boot::texts(volume)?;
         let mut uefi_entries = Vec::new();
+        let mut entry_names = Vec::new();
         let mut bios = None;
         let entries = &point["publication"]["entries"];
-        if point["boot"]["uefi"] == true {
+        let one_shot = if point["boot"]["uefi"] == true {
             for flavor in ["linux", "linux-lts"] {
                 let name = field(&entries[flavor], "name")?;
+                entry_names.push(name.to_owned());
                 if texts.remove(name).is_some() {
                     uefi_entries.push((name.to_owned(), entries[flavor]["sha256"].clone()));
                 } else if !resuming {
                     return Err(Error("retirement loader entry missing".into()));
                 }
             }
+            crate::rolling_boot::variable("LoaderEntryOneShot").unwrap_or_default()
         } else {
             let body = texts[MENU].clone();
             let name = field(&entries["linux"], "name")?;
+            entry_names.push(name.to_owned());
+            entry_names.push(field(&entries["linux-lts"], "name")?.to_owned());
             let group = name.rsplit_once('/').map(|(group, _)| group);
             let owned = |title: &str| {
                 entries["linux"]["name"] == title
@@ -483,14 +657,11 @@ impl Plan {
             } else if !resuming {
                 return Err(Error("retirement BIOS entry missing".into()));
             }
-        }
+            String::new()
+        };
         let paths = json::object(&point["publication"]["artifacts"])?;
         let root_id = format!("subvolid={}", json::unsigned(&point["snapshot"]["id"])?);
-        if texts.values().any(|body| {
-            body.contains(id)
-                || body.contains(&root_id)
-                || paths.keys().any(|path| body.contains(path))
-        }) {
+        if point_referenced(&texts, &entry_names, &root_id, &one_shot) {
             return Ok(None);
         }
         if ensure_unmounted(control, id).is_err() {
@@ -546,5 +717,67 @@ mod tests {
             let texts = BTreeMap::from([("loader/entries/x.conf".to_owned(), body)]);
             assert!(referenced(&texts, id, Some("subvolid=300"), &files));
         }
+    }
+
+    #[test]
+    fn shared_boot_files_do_not_block_point_retirement_and_stay_retained() {
+        let id = "pre-update-1-00000000-0000-4000-8000-000000000000";
+        let entries = vec![
+            format!("loader/entries/enzimos-{id}-linux.conf"),
+            format!("loader/entries/enzimos-{id}-linux-lts.conf"),
+        ];
+        // A restored root entry that reuses the point's kernel/initrd does not
+        // reference the snapshot or the point's own loader entries.
+        let restored = BTreeMap::from([
+            (
+                "loader/loader.conf".to_owned(),
+                "default enzimos-restored-0123456789abcdef01234567-linux.conf\n".to_owned(),
+            ),
+            (
+                "loader/entries/enzimos-restored-0123456789abcdef01234567-linux.conf".to_owned(),
+                format!(
+                    "linux /{PARENT}/{id}/vmlinuz-linux\noptions rootflags=subvol=restored-0123456789abcdef01234567\n"
+                ),
+            ),
+        ]);
+        assert!(!point_referenced(&restored, &entries, "subvolid=300", ""));
+        // Default or one-shot selection of the point's entry, or a snapshot reference, blocks it.
+        assert!(point_referenced(
+            &restored,
+            &entries,
+            "subvolid=300",
+            &format!("enzimos-{id}-linux.conf"),
+        ));
+        let default_point = BTreeMap::from([(
+            "loader/loader.conf".to_owned(),
+            format!("default enzimos-{id}-linux.conf\n"),
+        )]);
+        assert!(point_referenced(
+            &default_point,
+            &entries,
+            "subvolid=300",
+            ""
+        ));
+
+        // Shared artifacts are kept by path or by digest; unshared ones are removed.
+        let shared = BTreeSet::from(["shared-uki-digest".to_owned()]);
+        assert!(artifact_referenced(
+            &restored,
+            &shared,
+            &format!("{PARENT}/{id}/vmlinuz-linux"),
+            &value!("kernel-digest"),
+        ));
+        assert!(artifact_referenced(
+            &restored,
+            &shared,
+            "enzimos/secure-boot/other.efi",
+            &value!("shared-uki-digest"),
+        ));
+        assert!(!artifact_referenced(
+            &restored,
+            &shared,
+            &format!("{PARENT}/{id}/vmlinuz-linux-lts"),
+            &value!("unused-digest"),
+        ));
     }
 }

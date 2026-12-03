@@ -48,11 +48,18 @@ pub(super) fn prepare(id: &str) -> Result<Value> {
     let lock = operation::lock_for_live_update()?;
     crate::update_apply_pending::entry()?;
     crate::signed_entry::enable::pending_entry()?;
-    let mut pacman_lock = crate::pacman_lock::PacmanLock::acquire()?;
+    let preview = storage_runtime::live_preview();
+    let pacman_lock = if preview {
+        None
+    } else {
+        Some(crate::pacman_lock::PacmanLock::acquire()?)
+    };
     let guard = storage_runtime::Guard::observe()?;
     let state = State::open(false)?;
     super::retention::idle(&state)?;
-    let intent = if let Some(record) = state.read(super::CURRENT, LIMIT)?.filter(super::pending) {
+    let intent = if preview {
+        boot::recovery_intent()?
+    } else if let Some(record) = state.read(super::CURRENT, LIMIT)?.filter(super::pending) {
         require(
             record["bootable"] == true && guard.backup_root_binding()?["root"] == record["root"],
             "interrupted update has no verified predecessor for the running root",
@@ -71,11 +78,16 @@ pub(super) fn prepare(id: &str) -> Result<Value> {
         &mut || {
             guard.recheck()?;
             top.recheck()?;
-            pacman_lock.recheck()
+            if let Some(pacman_lock) = &pacman_lock {
+                pacman_lock.recheck()?;
+            }
+            Ok(())
         },
     );
     top.close()?;
-    pacman_lock.close()?;
+    if let Some(mut pacman_lock) = pacman_lock {
+        pacman_lock.close()?;
+    }
     result
 }
 

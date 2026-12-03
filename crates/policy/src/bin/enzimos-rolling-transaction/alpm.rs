@@ -101,6 +101,7 @@ unsafe extern "C" {
     pub(super) fn alpm_pkg_get_name(pkg: *mut Pkg) -> *const c_char;
     pub(super) fn alpm_pkg_get_version(pkg: *mut Pkg) -> *const c_char;
     pub(super) fn alpm_pkg_get_sha256sum(pkg: *mut Pkg) -> *const c_char;
+    pub(super) fn alpm_pkg_download_size(pkg: *mut Pkg) -> i64;
 }
 
 unsafe extern "C" {

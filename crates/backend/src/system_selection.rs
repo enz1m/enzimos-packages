@@ -7,7 +7,7 @@ use serde_json::Value;
 pub(crate) const RETENTION_TIERS: [&str; 5] = ["last", "daily", "weekly", "monthly", "yearly"];
 
 pub(crate) const fn has_client_selection(schema: u64) -> bool {
-    !matches!(schema, 3 | 5 | 34 | 35 | 36 | 41)
+    !matches!(schema, 3 | 5 | 34 | 35 | 36 | 41 | 42)
 }
 
 fn fields(v: &Value, names: &str) -> Result<()> {
@@ -258,5 +258,7 @@ mod tests {
         );
         assert!(validate(40, &serde_json::json!({"id":point})).is_err());
         assert!(validate(41, &serde_json::json!({})).is_err());
+        assert!(validate(42, &Value::Null).is_ok());
+        assert!(validate(42, &serde_json::json!({})).is_err());
     }
 }

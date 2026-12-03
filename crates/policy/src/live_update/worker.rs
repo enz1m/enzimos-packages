@@ -41,6 +41,10 @@ fn recorded_databases(review: &Value) -> Result<Value> {
 /// Refuses a disabled mode, unsafe storage, a busy writer or an untrusted release.
 pub fn check() -> Result<Value> {
     require(enabled()?, "managed live update mode disabled")?;
+    require(
+        !crate::storage_runtime::live_preview(),
+        "updates are disabled in restore point previews",
+    )?;
     let _lock = operation::lock()?;
     let guard = crate::storage_runtime::Guard::observe()?;
     require(
@@ -122,6 +126,10 @@ fn job(state: &State, review: &str, phase: &str, result: Value) -> Result<()> {
 /// Refuses a stale review, an active operation or an unavailable service manager.
 pub fn enqueue(expected: &str) -> Result<Value> {
     operation::root_only()?;
+    require(
+        !crate::storage_runtime::live_preview(),
+        "updates are disabled in restore point previews",
+    )?;
     let review = approved(expected)?;
     if review["status"] == "up-to-date" {
         require(
@@ -269,7 +277,10 @@ fn apply_reviewed(expected: &str) -> Result<Value> {
         {
             return Err(Error(format!("live admission refused: {reason}")));
         }
-        return Err(Error(process::refusal("reviewed live transaction", &output)));
+        return Err(Error(process::refusal(
+            "reviewed live transaction",
+            &output,
+        )));
     }
     super::status()
 }

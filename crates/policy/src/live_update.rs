@@ -980,6 +980,10 @@ fn gate_lock<T>(
 pub fn reconcile() -> Result<Value> {
     operation::root_only()?;
     require(enabled()?, "managed live update mode disabled")?;
+    require(
+        !storage_runtime::live_preview(),
+        "updates are disabled in restore point previews",
+    )?;
     crate::recovery_bootstrap::protect_credentials()?;
     let operation_lock = operation::lock_for_live_update()?;
     let guard = storage_runtime::Guard::observe()?;
@@ -989,6 +993,7 @@ pub fn reconcile() -> Result<Value> {
     let state = State::open(false)?;
     let control = field(&guard.configuration, "control_subvol")?.to_owned();
     retention::resume(&state, &control, &operation_lock)?;
+    cleanup::superseded_roots(&state, &control, &operation_lock)?;
     let Some(mut r) = state.read(CURRENT, LIMIT)?.filter(pending) else {
         pacman_lock.close()?;
         return status();
@@ -1131,6 +1136,10 @@ fn inventory_digest(root: &File) -> Result<Value> {
 pub fn try_restore_point(id: &str, flavor: &str) -> Result<Value> {
     operation::root_only()?;
     require(enabled()?, "managed live update mode disabled")?;
+    require(
+        !storage_runtime::live_preview(),
+        "preview selection is disabled while previewing a restore point",
+    )?;
     crate::recovery_bootstrap::protect_credentials()?;
     let lock = operation::lock()?;
     let guard = storage_runtime::Guard::observe()?;
@@ -1208,6 +1217,29 @@ pub fn prepare_restore_point(id: &str) -> Result<Value> {
 /// Refuses a changed selector or a root, inventory, or kernel that differs from the prepared clone.
 pub fn confirm_restore_point(id: &str) -> Result<Value> {
     restore::confirm(id)
+}
+
+/// Remove older unpinned restore points while keeping at least the newest one.
+///
+/// # Errors
+///
+/// Refuses a disabled mode, preview boot, active update, or unsafe storage state.
+pub fn prune_restore_points() -> Result<Value> {
+    operation::root_only()?;
+    require(enabled()?, "managed live update mode disabled")?;
+    require(
+        !storage_runtime::live_preview(),
+        "removing restore points is disabled while previewing a restore point",
+    )?;
+    crate::recovery_bootstrap::protect_credentials()?;
+    let lock = operation::lock_for_live_update()?;
+    let guard = storage_runtime::Guard::observe()?;
+    let mut pacman_lock = crate::pacman_lock::PacmanLock::acquire()?;
+    let state = State::open(false)?;
+    let control = field(&guard.configuration, "control_subvol")?.to_owned();
+    let result = retention::prune(&state, &control, &lock)?;
+    pacman_lock.close()?;
+    Ok(result)
 }
 
 pub(crate) fn recovery_points() -> Result<Vec<Value>> {
@@ -1324,8 +1356,7 @@ mod tests {
         let hooks = hooks_in(log);
         assert_eq!(hooks.len(), 2);
         assert!(foreign_hooks(&hooks).is_empty());
-        let dkms =
-            format!("{log}[ALPM] running '71-dkms-remove.hook'...\n");
+        let dkms = format!("{log}[ALPM] running '71-dkms-remove.hook'...\n");
         assert_eq!(foreign_hooks(&hooks_in(&dkms)), ["71-dkms-remove.hook"]);
     }
 

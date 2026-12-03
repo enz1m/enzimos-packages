@@ -12,6 +12,9 @@ fn run() -> Result<()> {
         [action] if action == "reconcile" => enzimos_policy::live_update::reconcile()?,
         [action] if action == "status" => enzimos_policy::live_update::status()?,
         [action] if action == "settings" => enzimos_policy::live_update::settings_view()?,
+        [action] if action == "prune-restore-points" => {
+            enzimos_policy::live_update::prune_restore_points()?
+        }
         [action] if action == "protect" => return enzimos_policy::live_update::protect_hook(),
         [action] if action == "check" => enzimos_policy::live_update::check()?,
         [action, id, flavor] if action == "try-restore-point" => {

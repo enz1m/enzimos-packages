@@ -309,6 +309,7 @@ impl Native {
                 Ok(value!({"status":"repaired","phase":result["phase"],
                     "interrupted":result["interrupted"] == true}))
             }
+            "live-restore-prune" => live_update::prune_restore_points(),
             _ => Err(Error("operation-unavailable".into())),
         }
     }
@@ -421,6 +422,16 @@ impl Native {
                 )?;
                 value!({"id":status["id"],"phase":status["phase"]})
             }
+            "live-restore-prune" => {
+                let view = enzimos_policy::live_update::settings_view()?;
+                require(
+                    view["mode"] == "managed"
+                        && view["preview"] != true
+                        && view["removable_points"].as_u64().unwrap_or(0) > 0,
+                    "operation-unavailable",
+                )?;
+                value!({"removable_points":view["removable_points"]})
+            }
             "recovery-prepare" => enzimos_policy::recovery_prepare::observation(selection)?,
             "file-restore-deliver" => enzimos_policy::delivery_control::observation(selection)?,
             "file-restore-grant" => enzimos_policy::delivery_grant::observation(selection)?,
@@ -458,7 +469,8 @@ impl Provider for Native {
             Ok(true) => {
                 value!({"schema":1,"provider":"managed","query":"live-updates",
                     "operations":["live-update-check","live-update-apply","live-restore-try",
-                        "live-restore-keep","live-restore-confirm","live-update-repair"]})
+                        "live-restore-keep","live-restore-confirm","live-update-repair",
+                        "live-restore-prune"]})
             }
             _ => Value::Null,
         }
@@ -568,6 +580,7 @@ impl Provider for Native {
             "live-restore-keep",
             "live-restore-confirm",
             "live-update-repair",
+            "live-restore-prune",
             "file-restore-deliver",
             "file-restore-grant",
             "delivery-cancel",

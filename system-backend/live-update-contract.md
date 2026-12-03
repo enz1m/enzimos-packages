@@ -3,8 +3,9 @@
 System1 advertises `live_updates` in `GetCapabilities` only while the opt-in
 managed mode is active. Settings reads `Query live-updates` and runs the
 `live-update-check`, `live-update-apply`, `live-restore-try`,
-`live-restore-keep`, `live-restore-confirm` and `live-update-repair`
-operations through the usual plan, polkit-authorized submit and status steps.
+`live-restore-keep`, `live-restore-confirm`, `live-update-repair` and
+`live-restore-prune` operations through the usual plan, polkit-authorized
+submit and status steps.
 The contract test models the ledger's wire records.
 
 ## Ownership
@@ -96,8 +97,9 @@ verify entries first, then unreferenced payloads, then the exact subvolume.
 Resume by durable step and observed identity. Hide partial removals from the
 bootable list and expose their repair state. Restore clones the original
 read-only snapshot, excludes preview writes and promotes after verifying the
-trial. Preview fences shared credentials, ESP, swap and automatic mutators.
-Home stays independent and read-only or unmounted in preview.
+trial. Preview fences the normal root, swap, package commits and automatic
+mutators. Its shared home is writable for the desktop session; personal-file
+changes persist. Preview explains that system changes are temporary.
 
 ## Settings projection
 

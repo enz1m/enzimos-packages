@@ -70,9 +70,11 @@ fn review(state: &State, records: &[Value]) -> Result<Value> {
         .iter()
         .any(|row| row["phase"] == "applied" && row["review_sha256"] == digest.as_str())
     {
-        return Ok(value!({"status":"installed","checked_seconds":review["checked_at"],
+        return Ok(
+            value!({"status":"installed","checked_seconds":review["checked_at"],
             "review_sha256":digest,"count":0,"removal_count":0,"packages":[],"removals":[],
-            "predicted":null}));
+            "predicted":null}),
+        );
     }
     let packages = review["packages"].as_array().cloned().unwrap_or_default();
     let removals = review["removals"].as_array().cloned().unwrap_or_default();
@@ -84,6 +86,7 @@ fn review(state: &State, records: &[Value]) -> Result<Value> {
         value!({"status":review["status"],"checked_seconds":review["checked_at"],
         "review_sha256":digest,
         "count":packages.len(),"removal_count":removals.len(),
+        "download_bytes":review["download_bytes"],
         "packages":rows(&review["packages"]),"removals":rows(&review["removals"]),
         "predicted":if review["status"] == "available" { predicted(&names) } else { Value::Null }}),
     )
@@ -237,8 +240,7 @@ pub(super) fn settings() -> Result<Value> {
         let state = if previewing(&args, record)
             || from_restore.is_some_and(|r| {
                 r["phase"] == "boot-ready" && running_clone.as_deref() == r["id"].as_str()
-            })
-        {
+            }) {
             "current"
         } else if once.as_ref().is_some_and(|row| row["id"] == *id)
             || from_restore
@@ -264,12 +266,20 @@ pub(super) fn settings() -> Result<Value> {
     let awaiting_keep = restore.as_ref().is_some_and(|r| {
         r["phase"] == "boot-ready" && running_clone.as_deref() == r["id"].as_str()
     });
+    let removable_points = points
+        .iter()
+        .skip(1)
+        .filter(|point| {
+            point["state"] == "previous" && point["pinned"] != true && point["interrupted"] != true
+        })
+        .count();
     let esp = files::directory(Path::new("/boot"), Some(0))
         .ok()
         .and_then(|dir| crate::update_resources::available(&dir).ok());
     Ok(
         value!({"schema":1,"mode":"managed","preview":preview,"stage":stage(&status),"status":status,
         "review":review(&state, &records)?,"points":points,"keep":boot::KEEP,
+        "removable_points":removable_points,
         "boot_free_bytes":esp,"last_applied_seconds":applied.flatten(),
         "restored":running_clone.as_ref().map(|_| value!({"awaiting_keep":awaiting_keep,
             "id":restore.as_ref().map(|r| r["id"].clone()),"source":restore.as_ref().map(|r| r["source"].clone())})),
