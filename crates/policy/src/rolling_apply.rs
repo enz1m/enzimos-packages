@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Apply to a private bootable snapshot. Its predecessor stays selectable throughout.
 use crate::{
-    boot_options,
+    boot_entries, boot_options,
     boot_volume::Volume,
     catalog, fallback, generation_publish_runtime, generation_stage, migration, operation,
     rolling_update::{self, Check, DESKTOP, MIGRATION_TRANSACTION, Source, TRANSACTION},
@@ -87,8 +87,51 @@ fn publication(guard: &Guard, generation: &str) -> Result<Option<Value>> {
     Ok(Some(record))
 }
 
+pub(crate) fn migration_predecessor(guard: &Guard) -> Result<Option<String>> {
+    let command = crate::boot_retirement_context::command_line()?;
+    let Ok(generation) = boot_options::marker(&command, "enzimos.generation") else {
+        return Ok(None);
+    };
+    let Some(record) = publication(guard, &generation)? else {
+        return Ok(None);
+    };
+    if record["rolling_trial"] != true
+        || record["phase"] != "complete"
+        || record["created_boot"] == operation::boot_id()?
+    {
+        return Ok(None);
+    }
+    let volume = Volume::observe()?;
+    let options = if Path::new(crate::recovery_activation_runtime::EFI).is_dir() {
+        let id = crate::loader_default::literal(text(&record, "defaults_before")?)?
+            .ok_or_else(|| Error("migration predecessor loader entry missing".into()))?;
+        let body = root_rebind_boot::body(
+            &volume,
+            &format!("loader/entries/{id}"),
+            boot_entries::MAX_TEXT,
+        )?;
+        let body = std::str::from_utf8(&body)
+            .map_err(|_| Error("migration predecessor loader encoding".into()))?;
+        let mut fields = boot_entries::fields(body, false)?;
+        crate::signed_entry::verify(&fields)?;
+        fields.remove("options")
+    } else {
+        let menu = boot_entries::menu(text(&record, "bios_before")?)?;
+        boot_entries::fields(&menu.entries[menu.selected - 1].text, true)?.remove("cmdline")
+    }
+    .ok_or_else(|| Error("migration predecessor boot options missing".into()))?;
+    let previous = boot_options::subvolume_from_options(&options)?;
+    require(
+        previous != boot_options::subvolume_from_options(&command)?,
+        "migration predecessor still names the trial root",
+    )?;
+    guard.recheck()?;
+    volume.recheck()?;
+    Ok(Some(previous))
+}
+
 pub(crate) fn repair_loader_config(lock: &files::Lock) -> Result<()> {
-    use crate::{boot_entries, loader_default};
+    use crate::loader_default;
     let volume = Volume::observe()?;
     if !Path::new(crate::recovery_activation_runtime::EFI).exists() {
         crate::limine_default::recover(&volume, lock)?;

@@ -403,10 +403,11 @@ pub fn close_interrupted_switch() -> Result<Value> {
     crate::recovery_bootstrap::protect_credentials()?;
     let lock = operation::lock_for_live_update()?;
     crate::rolling_apply::repair_loader_config(&lock)?;
+    let guard = storage_runtime::Guard::observe()?;
+    super::flatpak::attach(&guard, &lock)?;
     let Some(state) = State::optional()? else {
         return Ok(value!({"schema":1,"closed":false}));
     };
-    let guard = storage_runtime::Guard::observe()?;
     let held = lock_present()?;
     release_own_stale_lock(&state, &guard)?;
     let boot = operation::boot_id()?;

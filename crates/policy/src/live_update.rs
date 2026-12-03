@@ -3,6 +3,7 @@
 mod adopt;
 mod boot;
 mod cleanup;
+mod flatpak;
 mod payloads;
 mod restore;
 mod retention;

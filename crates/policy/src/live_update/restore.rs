@@ -172,6 +172,7 @@ pub(super) fn prepare_clone(
     authorize()?;
     fs::remove_file(clone_path.join(saved_lock_path))?;
     crate::fallback::normalize(&clone_path, &clone, &config, &directory)?;
+    super::flatpak::configure(&clone_path)?;
     subvolume::sync(directory.as_fd())?;
     drop(directory);
     lock.recheck()?;

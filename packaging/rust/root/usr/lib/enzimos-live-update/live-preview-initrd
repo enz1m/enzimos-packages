@@ -56,6 +56,15 @@ if [[ -r /sysroot/etc/fstab ]]; then
     done < /sysroot/etc/fstab
 fi
 
+# Expose the same system Flatpak deployments in the preview without allowing
+# a preview session to upgrade or uninstall anything from the shared store.
+flatpaks=/sysroot/var/lib/enzimos-control/flatpak-system
+target=/sysroot/var/lib/flatpak
+if [[ -d $flatpaks && ! -L $flatpaks && -d $target && ! -L $target ]]; then
+    mount --bind "$flatpaks" "$target"
+    mount -o remount,bind,ro "$target"
+fi
+
 # Use the normal desktop greeter instead of the recovery kiosk or its one-time
 # initial-login wrapper. The overlay root is intentionally not a block-device root.
 mkdir -p /run/systemd/system/greetd.service.d
