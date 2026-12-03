@@ -295,12 +295,23 @@ pub(crate) fn review(
                     && mount_identity::id(folder.as_fd(), true)? == mount,
                 "unsafe media generation registry",
             )?;
-            control_record::read(
+            match control_record::optional(
                 &folder,
                 Path::new("catalog.json"),
                 catalog::MAX_CATALOG,
                 mount,
-            )?
+            )? {
+                Some(catalog) => catalog,
+                None => {
+                    require(
+                        files::directory_names(&folder, 2)?
+                            .iter()
+                            .all(|name| name == "lock"),
+                        "unknown or interrupted media generation registry write",
+                    )?;
+                    catalog::empty(filesystem)?
+                }
+            }
         }
         None => catalog::empty(filesystem)?,
     };
