@@ -117,7 +117,8 @@ fn point(record: &Value, state: &str, interrupted: bool) -> Value {
 /// The running system's outstanding activation, strongest first.
 fn activation(records: &[Value], boot: &Value) -> Value {
     let mut restart = Vec::new();
-    let mut sign_out = None;
+    let mut sign_out = None::<Option<u64>>;
+    let mut carried_sign_out = None::<Option<u64>>;
     for record in records
         .iter()
         .filter(|row| row["boot_id"] == *boot && row["phase"] == "applied")
@@ -146,14 +147,24 @@ fn activation(records: &[Value], boot: &Value) -> Value {
             restart.push("boot-files");
         }
         if record["result"] == "applied-sign-out" {
-            sign_out = Some(record["applied_seconds"].clone());
+            let applied = record["applied_seconds"].as_u64();
+            if record["affected"]
+                .as_u64()
+                .is_none_or(|flags| flags & 2 != 0)
+            {
+                sign_out = Some(sign_out.flatten().max(applied));
+            } else {
+                // A later unrelated update can inherit the pending sign-out.
+                carried_sign_out =
+                    Some(carried_sign_out.flatten().into_iter().chain(applied).min());
+            }
         }
     }
     if !restart.is_empty() {
         restart.sort_unstable();
         return value!({"action":"restart","reasons":restart});
     }
-    sign_out.map_or(
+    sign_out.or(carried_sign_out).map_or(
         Value::Null,
         |since| value!({"action":"sign-out","reasons":["desktop"],"applied_seconds":since}),
     )
@@ -313,8 +324,18 @@ mod tests {
             value!({"action":"restart","reasons":["kernel"]})
         );
         assert_eq!(
-            activation(&[desktop], &boot),
+            activation(std::slice::from_ref(&desktop), &boot),
             value!({"action":"sign-out","reasons":["desktop"],"applied_seconds":10})
+        );
+        let mut newer = desktop.clone();
+        newer["applied_seconds"] = value!(20);
+        newer["affected"] = value!(2);
+        let mut unrelated = newer.clone();
+        unrelated["applied_seconds"] = value!(30);
+        unrelated["affected"] = value!(0);
+        assert_eq!(
+            activation(&[unrelated, newer, desktop], &boot),
+            value!({"action":"sign-out","reasons":["desktop"],"applied_seconds":20})
         );
     }
 
