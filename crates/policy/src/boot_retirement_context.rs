@@ -93,7 +93,7 @@ fn generations_folder_layout(absent: bool, generations: &Value) -> Result<bool> 
     Ok(!absent)
 }
 pub(crate) fn firmware() -> Result<Value> {
-    let observable = crate::recovery_activation_runtime::efi_guard()?;
+    let observable = crate::recovery_activation_runtime::efi_guard_with_default()?;
     let mut variables = value!({});
     if observable {
         let folder = Path::new(crate::recovery_activation_runtime::EFI);

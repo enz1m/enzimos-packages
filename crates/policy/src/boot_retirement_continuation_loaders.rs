@@ -368,6 +368,7 @@ impl Loaders {
                     .ok_or_else(|| Error("actual original pin protection absent".into()))?
                     .pins()?,
                 &plan::restore_points(admission.guard)?,
+                crate::live_update::legacy_retention_ready(&admission.catalog.data["generations"])?,
             )?;
         } else {
             require(
@@ -436,6 +437,7 @@ impl Loaders {
                     .ok_or_else(|| Error("original continuation pins absent".into()))?
                     .pins()?,
                 &plan::restore_points(admission.guard)?,
+                crate::live_update::legacy_retention_ready(&admission.catalog.data["generations"])?,
             )?;
         } else {
             require(

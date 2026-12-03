@@ -4,7 +4,7 @@
 use crate::{
     boot_entries, boot_options,
     boot_volume::Volume,
-    operation,
+    loader_default, operation,
     recovery_activation_runtime::{EFI, GUID, efi_guard},
     recovery_boot, root_rebind_boot,
 };
@@ -53,7 +53,7 @@ pub(crate) fn predecessor(
     volume: &Volume,
     texts: &BTreeMap<String, String>,
 ) -> Result<bool> {
-    let uefi = efi_guard()?;
+    let uefi = crate::recovery_activation_runtime::efi_guard_with_default()?;
     let menu = boot_entries::menu(&texts[BIOS])?;
     if uefi {
         let loader = variable("LoaderInfo")?;
@@ -66,7 +66,7 @@ pub(crate) fn predecessor(
                 .is_some_and(|v| v >= 258),
             "rolling boot trials require systemd-boot 258 or newer",
         )?;
-        let config = boot_entries::fields(&texts[LOADER], false)?;
+        let config = boot_entries::fields(&loader_default::effective(&texts[LOADER])?, false)?;
         require(
             !config.contains_key("preferred"),
             "boot selection preference requires review",
@@ -133,10 +133,13 @@ pub(crate) fn arm(generation: &str, volume: &Volume) -> Result<()> {
 }
 
 pub(crate) fn arm_flavor(generation: &str, flavor: &str, volume: &Volume) -> Result<()> {
-    require(efi_guard()?, "UEFI boot trial authority changed")?;
+    require(
+        crate::recovery_activation_runtime::efi_guard_with_default()?,
+        "UEFI boot trial authority changed",
+    )?;
     let id = format!("enzimos-{generation}-{flavor}.conf");
     crate::identity::safe_id(&id)?;
-    let loader = volume.artifact(Path::new(LOADER), boot_entries::MAX_TEXT as u64)?;
+    let loader = loader_default::read(volume)?;
     let entry = volume.artifact(
         Path::new(&format!("loader/entries/{id}")),
         boot_entries::MAX_TEXT as u64,
@@ -152,47 +155,85 @@ pub(crate) fn arm_flavor(generation: &str, flavor: &str, volume: &Volume) -> Res
         variable("LoaderEntryOneShot")? == id,
         "rolling boot trial selection readback differs",
     )?;
-    loader.recheck()?;
+    require(
+        loader_default::read(volume)? == loader,
+        "loader configuration changed",
+    )?;
     entry.recheck()?;
     volume.recheck()
+}
+
+pub(crate) enum Promotion {
+    Uefi {
+        previous: Option<String>,
+        entry: String,
+    },
+    Bios(String),
 }
 
 pub(crate) fn promotion(
     texts: &BTreeMap<String, String>,
     trial: &Value,
     flavor: &str,
-) -> Result<(String, String)> {
+    uefi: bool,
+) -> Result<Promotion> {
     let generation = json::string(&trial["generation"])?;
-    let uefi_initial = json::string(&trial["defaults_before"])?;
-    let bios_initial = json::string(&trial["bios_before"])?;
-    let before = boot_entries::fields(uefi_initial, false)?;
-    let actual = boot_entries::fields(&texts[LOADER], false)?;
-    let id = format!("enzimos-{generation}-{flavor}.conf");
-    require(
-        field(&actual, "default")? == field(&before, "default")?
-            || field(&actual, "default")? == id,
-        "rolling trial predecessor loader default changed",
-    )?;
-    let new_bios = bios_promotion(bios_initial, &texts[BIOS], generation, flavor)?;
-    let base = if texts[LOADER] == with_reboot_on_error(uefi_initial)? {
-        uefi_initial
+    if uefi {
+        let initial = json::string(&trial["defaults_before"])?;
+        let previous = loader_default::variable()?;
+        let actual = loader_default::literal(&texts[LOADER])?;
+        let entry = format!("enzimos-{generation}-{flavor}.conf");
+        let before = loader_default::literal(initial)?;
+        check_trial_default(
+            before.as_deref(),
+            actual.as_deref(),
+            previous.as_deref(),
+            &entry,
+        )?;
+        Ok(Promotion::Uefi { previous, entry })
     } else {
-        &texts[LOADER]
-    };
-    let next_loader = recovery_boot::replace_default(base, "default ", &id)?;
-    let next_bios =
-        recovery_boot::replace_default(&texts[BIOS], "default_entry: ", &new_bios.to_string())?;
-    Ok((next_loader, next_bios))
+        let initial = json::string(&trial["bios_before"])?;
+        let bios = bios_promotion(initial, &texts[BIOS], generation, flavor)?;
+        Ok(Promotion::Bios(recovery_boot::replace_default(
+            &texts[BIOS],
+            "default_entry: ",
+            &bios.to_string(),
+        )?))
+    }
+}
+
+fn check_trial_default(
+    before: Option<&str>,
+    disk: Option<&str>,
+    firmware: Option<&str>,
+    trial: &str,
+) -> Result<()> {
+    require(
+        before.is_some()
+            && disk.is_none_or(|id| Some(id) == before || id == trial)
+            && firmware.is_none_or(|id| Some(id) == before || id == trial),
+        "rolling trial predecessor loader default changed",
+    )
 }
 
 pub(crate) fn promote(
     volume: &Volume,
     texts: &BTreeMap<String, String>,
-    next: &(String, String),
+    next: Promotion,
     lock: &files::Lock,
 ) -> Result<()> {
-    replace(volume, LOADER, &texts[LOADER], &next.0, lock)?;
-    replace(volume, BIOS, &texts[BIOS], &next.1, lock)
+    match next {
+        Promotion::Uefi { previous, entry } => {
+            if previous.as_deref() == Some(&entry) {
+                return require(
+                    loader_default::variable()? == previous,
+                    "EFI default changed",
+                );
+            }
+            loader_default::set(volume, &entry, previous.as_deref(), lock)
+        }
+        Promotion::Bios(next) => crate::limine_default::replace(volume, &texts[BIOS], &next, lock),
+    }
 }
 
 // Titles are compared: retiring older entries since publication renumbers the
@@ -276,6 +317,17 @@ mod tests {
             "default linux.conf\ntimeout menu-hidden\nreboot-on-error yes\n"
         );
         assert_eq!(with_reboot_on_error(&changed).unwrap(), changed);
+    }
+
+    #[test]
+    fn trial_can_finish_with_a_missing_fat_default_or_an_already_committed_efi_default() {
+        let before = "enzimos-old-linux.conf";
+        let trial = "enzimos-new-linux.conf";
+        assert!(check_trial_default(Some(before), None, None, trial).is_ok());
+        assert!(check_trial_default(Some(before), None, Some(trial), trial).is_ok());
+        assert!(check_trial_default(Some(before), Some(trial), None, trial).is_ok());
+        assert!(check_trial_default(Some(before), None, Some("foreign.conf"), trial).is_err());
+        assert!(check_trial_default(None, None, None, trial).is_err());
     }
 
     #[test]

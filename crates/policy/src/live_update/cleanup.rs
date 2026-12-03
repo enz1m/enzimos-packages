@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Retire a restored root after a later confirmed restore superseded it.
 use super::{LIMIT, State, boot, field, restore, retention};
-use crate::{boot_entries, boot_volume::Volume, namespaces, root_rebind_boot, storage_runtime};
+use crate::{boot_entries, boot_volume::Volume, namespaces, storage_runtime};
 use enzimos_platform::{Error, Result, files, json, require};
 use serde_json::{Value, json as value};
 use std::{collections::BTreeMap, fs, os::fd::AsFd, path::Path, time::Duration};
@@ -109,11 +109,11 @@ pub(super) fn superseded_roots(state: &State, control: &str, lock: &files::Lock)
         }
         let volume = Volume::observe()?;
         let one_shot = if record["boot"]["uefi"] == true {
-            crate::rolling_boot::variable("LoaderEntryOneShot").unwrap_or_default()
+            crate::loader_default::optional_variable("LoaderEntryOneShot")?.unwrap_or_default()
         } else {
             String::new()
         };
-        let Some(mut receipt) = plan(&root_rebind_boot::texts(&volume)?, &record, id, &one_shot)?
+        let Some(mut receipt) = plan(&boot::reference_texts(&volume)?, &record, id, &one_shot)?
         else {
             continue;
         };
@@ -217,7 +217,7 @@ pub(super) fn retire_root(state: &State, receipt: &mut Value, lock: &files::Lock
         state.write(RECEIPT, receipt)?;
     }
     if receipt["phase"] == "entries-removed" {
-        let texts = root_rebind_boot::texts(&volume)?;
+        let texts = boot::reference_texts(&volume)?;
         require(
             !texts.values().any(|body| body.contains(&id)),
             "retiring restored root is referenced again",

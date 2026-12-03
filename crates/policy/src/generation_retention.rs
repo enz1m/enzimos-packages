@@ -299,13 +299,23 @@ fn retain(
             RunningVersion::observe(options, json::string(&guard.configuration["root_subvol"])?)
         })
         .transpose()?;
-    let offered = candidates(&generations, &protected, running.as_ref())?;
+    let live_retention = crate::live_update::legacy_retention_ready(&generations)?;
+    let limit = if live_retention { 1 } else { target() };
+    let offered = if live_retention {
+        json::object(&generations)?
+            .iter()
+            .filter(|(id, row)| row["state"] == "ready" && !protected.contains(*id))
+            .map(|(id, _)| id.clone())
+            .collect()
+    } else {
+        candidates(&generations, &protected, running.as_ref())?
+    };
     let mut remaining = before;
     let mut retired = Vec::new();
     let mut skipped = Vec::new();
     let mut stopped = Value::Null;
     for generation in &offered {
-        if remaining <= target() || retired.len() >= MAX_RETIREMENTS {
+        if remaining <= limit || retired.len() >= MAX_RETIREMENTS {
             break;
         }
         authorize()?;
@@ -351,7 +361,7 @@ fn retain(
     Ok(
         value!({"status":"generation-retention","control":[control_before,control_after],
         "generations_before":before,
-        "generations_after":remaining,"target":target(),"kept_newest":KEEP_NEWEST,
+        "generations_after":remaining,"target":limit,"kept_newest":KEEP_NEWEST,
         "retired":retired,"skipped":skipped,"stopped":stopped,"transient":transient,
         "root_subvolume_retained":true}),
     )

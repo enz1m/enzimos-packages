@@ -39,11 +39,13 @@ pub(crate) fn texts(volume: &Volume) -> Result<Texts> {
     }
     let mut result = Texts::new();
     for name in ordered {
-        result.insert(
-            name.clone(),
+        let text = if name == crate::loader_default::CONFIG {
+            crate::loader_default::read(volume)?.unwrap_or_default()
+        } else {
             String::from_utf8(body(volume, &name, boot_entries::MAX_TEXT)?)
-                .map_err(|_| Error("rebind boot text encoding".into()))?,
-        );
+                .map_err(|_| Error("rebind boot text encoding".into()))?
+        };
+        result.insert(name, text);
     }
     for original in original_members {
         original.recheck()?;

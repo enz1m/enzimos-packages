@@ -11,7 +11,8 @@ mod trust;
 mod view;
 mod wire;
 mod worker;
-pub use adopt::{adopt, adoption, close_interrupted_switch};
+pub(crate) use adopt::finish_legacy_retirements;
+pub use adopt::{adopt, adopt_reviewed, adoption, close_interrupted_switch};
 pub use worker::{apply, check, enqueue, verify_review};
 
 use crate::{generation_stage, operation, storage_runtime, subvolume, update_resources};
@@ -1274,6 +1275,55 @@ pub fn settings_view() -> Result<Value> {
 /// Refuses an unrecognized mode marker.
 pub fn managed() -> Result<bool> {
     enabled()
+}
+
+pub(crate) fn legacy_retention_ready(generations: &Value) -> Result<bool> {
+    if !enabled()? || storage_runtime::live_preview() || lock_present()? {
+        return Ok(false);
+    }
+    let Some(state) = State::optional()? else {
+        return Ok(false);
+    };
+    if state.read(CURRENT, LIMIT)?.is_some_and(|row| pending(&row)) {
+        return Ok(false);
+    }
+    restore::idle(&state)?;
+    let command = crate::boot_retirement_context::command_line()?;
+    if let Ok(id) = crate::boot_options::marker(&command, "enzimos.generation")
+        && generations[id]["first_confirmation"].is_null()
+    {
+        return Ok(false);
+    }
+    for name in files::directory_names(&state.dir, 256)? {
+        let Some(id) = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".json"))
+            .filter(|id| id.starts_with("pre-update-"))
+        else {
+            continue;
+        };
+        let Some(row) = state.read(&format!("{id}.json"), LIMIT)? else {
+            continue;
+        };
+        if row["id"] == id && row["bootable"] == true {
+            let snapshot = files::directory_relative(&state.dir, Path::new(id), Some(0))?;
+            let (identity, readonly) = subvolume::observe(snapshot.as_fd(), id)?;
+            if readonly && identity == row["snapshot"] {
+                boot::intent()?;
+                boot::verify(&row)?;
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether Settings can retry an interrupted legacy boot retirement.
+///
+/// # Errors
+/// Fails when the managed storage or its retirement registry cannot be read.
+pub fn adoption_retry_needed() -> Result<bool> {
+    Ok(enabled()? && !storage_runtime::live_preview() && adopt::boot_retirement_pending()?)
 }
 
 /// Coarse progress of a supervised apply, from [`status`].

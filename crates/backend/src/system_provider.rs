@@ -220,6 +220,7 @@ impl Native {
     fn run_live(
         &self,
         role: &str,
+        request_id: &str,
         selection: &Value,
         progress: &mut dyn FnMut(&str) -> Result<()>,
         commit: &mut dyn FnMut() -> Result<()>,
@@ -311,7 +312,7 @@ impl Native {
             }
             "live-restore-prune" => live_update::prune_restore_points(),
             "live-adopt" => {
-                let result = live_update::adopt(true)?;
+                let result = live_update::adopt_reviewed(request_id, commit)?;
                 Ok(value!({"status":result["state"],"reason":result["reason"]}))
             }
             _ => Err(Error("operation-unavailable".into())),
@@ -438,7 +439,8 @@ impl Native {
             }
             "live-adopt" => {
                 require(
-                    !enzimos_policy::live_update::managed()?,
+                    !enzimos_policy::live_update::managed()?
+                        || enzimos_policy::live_update::adoption_retry_needed()?,
                     "operation-unavailable",
                 )?;
                 drop(enzimos_policy::operation::lock()?);
@@ -478,6 +480,13 @@ impl Provider for Native {
     }
     fn live_updates(&self) -> Value {
         match enzimos_policy::live_update::managed() {
+            Ok(true)
+                if enzimos_policy::live_update::adoption_retry_needed()
+                    .is_ok_and(|pending| pending) =>
+            {
+                value!({"schema":1,"provider":"managed","query":"live-updates",
+                    "operations":["live-adopt"]})
+            }
             Ok(true) => {
                 value!({"schema":1,"provider":"managed","query":"live-updates",
                     "operations":["live-update-check","live-update-apply","live-restore-try",
@@ -1060,7 +1069,13 @@ impl Provider for Native {
             .filter(|role| role.starts_with("live-"))
         {
             commit()?;
-            let result = self.run_live(live, &plan["selection"], progress, commit)?;
+            let result = self.run_live(
+                live,
+                json::string(&plan["request_id"])?,
+                &plan["selection"],
+                progress,
+                commit,
+            )?;
             self.recheck()?;
             return Ok(result);
         }

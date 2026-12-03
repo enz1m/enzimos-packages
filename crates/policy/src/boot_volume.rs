@@ -157,6 +157,39 @@ impl Volume {
         )?;
         Ok(Path::new("/boot").join(relative))
     }
+    pub(crate) fn read_optional_config(
+        &self,
+        relative: &Path,
+        limit: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        self.path(relative)?;
+        let parent = self.directory(relative.parent().unwrap_or_else(|| Path::new("")))?;
+        let leaf = Path::new(
+            relative
+                .file_name()
+                .ok_or_else(|| Error("boot configuration name missing".into()))?,
+        );
+        let Some(file) = files::optional_relative(&parent, leaf)? else {
+            self.recheck()?;
+            return Ok(None);
+        };
+        let observed = files::identity(&file.metadata()?);
+        require(
+            mount_identity::id(file.as_fd(), true)? == self.unique,
+            "boot configuration crosses another mount",
+        )?;
+        let body = files::read_file(&file, limit, Some(0), true)?;
+        let named = files::open_relative(&parent, leaf)?;
+        require(
+            mount_identity::id(named.as_fd(), true)? == self.unique
+                && files::identity(&named.metadata()?) == observed
+                && files::identity(&file.metadata()?) == observed,
+            "boot configuration changed during read",
+        )?;
+        self.recheck()?;
+        Ok(Some(body))
+    }
+
     /// Retain a regular file below the ESP of at most `limit` bytes with its digest.
     ///
     /// # Errors

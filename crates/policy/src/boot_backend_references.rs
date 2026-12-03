@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Original read-only backend protection for native retirement previews.
-//! This actor cannot exempt a row, mutate a ledger or authorize deletion.
+//! The calling job is identified independently of the records under review.
 use crate::{control_record::Retained, identity, storage_runtime::Guard};
 use enzimos_platform::{Error, Result, files, json, mount_identity, require};
 use serde_json::{Value, json as value};
@@ -11,7 +11,7 @@ use std::{
     path::Path,
 };
 const FOLDER: &str = "backend-operations";
-static OWN_UPDATE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static OWN_UPDATE: std::sync::Mutex<Option<(&'static str, String)>> = std::sync::Mutex::new(None);
 /// While alive, the started row of update job `request_id` does not refuse
 /// boot or fallback Root retirement: that update is the caller running this
 /// retention.
@@ -23,12 +23,20 @@ impl OwnUpdate {
     ///
     /// Fails for an invalid identifier or when another exemption is active.
     pub fn enter(request_id: &str) -> Result<Self> {
+        Self::enter_operation("update-apply", request_id)
+    }
+
+    pub(crate) fn enter_adoption(request_id: &str) -> Result<Self> {
+        Self::enter_operation("live-adopt", request_id)
+    }
+
+    fn enter_operation(operation: &'static str, request_id: &str) -> Result<Self> {
         require(hex(request_id, 32), "update request identifier")?;
         let mut own = OWN_UPDATE
             .lock()
             .map_err(|_| Error("own update exemption state".into()))?;
         require(own.is_none(), "own update exemption already active")?;
-        *own = Some(request_id.to_owned());
+        *own = Some((operation, request_id.to_owned()));
         Ok(Self(()))
     }
 }
@@ -40,11 +48,12 @@ impl Drop for OwnUpdate {
     }
 }
 pub(crate) fn own_update(row: &Value) -> bool {
-    row["operation"] == "update-apply"
-        && matches!(row["state"].as_str(), Some("queued" | "running"))
-        && OWN_UPDATE
-            .lock()
-            .is_ok_and(|own| own.as_deref().is_some_and(|id| row["request_id"] == id))
+    matches!(row["state"].as_str(), Some("queued" | "running"))
+        && OWN_UPDATE.lock().is_ok_and(|own| {
+            own.as_ref().is_some_and(|(operation, id)| {
+                row["operation"] == *operation && row["request_id"] == id.as_str()
+            })
+        })
 }
 const MAX: usize = 8192;
 fn hex(s: &str, n: usize) -> bool {
@@ -299,6 +308,13 @@ mod tests {
             )));
         }
         assert!(!own_update(&row("update-apply", "running", id)));
+        {
+            let _own = OwnUpdate::enter_adoption(id).unwrap();
+            assert!(own_update(&row("live-adopt", "running", id)));
+            assert!(!own_update(&row("live-adopt", "uncertain", id)));
+            assert!(!own_update(&row("update-apply", "running", id)));
+        }
+        assert!(!own_update(&row("live-adopt", "running", id)));
         assert!(OwnUpdate::enter("not-a-request").is_err());
     }
 }

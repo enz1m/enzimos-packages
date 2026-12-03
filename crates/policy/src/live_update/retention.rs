@@ -5,7 +5,7 @@
 //! tolerates its own earlier completion, so the next update or repair resumes
 //! an interrupted retirement from that receipt.
 use super::{CURRENT, LIMIT, State, boot, field, pending, restore};
-use crate::{boot_volume::Volume, namespaces, root_rebind_boot, subvolume};
+use crate::{boot_volume::Volume, namespaces, subvolume};
 use enzimos_platform::{Error, Result, files, json, require};
 use serde_json::{Value, json as value};
 use std::{
@@ -313,7 +313,7 @@ fn retire_point(
             optional_directory(&state.dir, &id)?.is_none(),
             "retired restore point left snapshot without a receipt",
         )?;
-        let texts = root_rebind_boot::texts(&volume)?;
+        let texts = boot::reference_texts(&volume)?;
         let remaining = directory_files(&volume, &id)?;
         require(
             remaining
@@ -335,7 +335,7 @@ fn retire_point(
         advance(state, receipt, "entries-removed")?;
     }
     if receipt["phase"] == "entries-removed" {
-        let texts = root_rebind_boot::texts(&volume)?;
+        let texts = boot::reference_texts(&volume)?;
         let shared = shared_artifact_digests(state, &id)?;
         let artifacts = json::object(&candidate["publication"]["artifacts"])?;
         for (name, sha) in artifacts {
@@ -476,7 +476,7 @@ pub(super) fn reclaim_orphans(state: &State, control: &str, lock: &files::Lock) 
     ids.sort_unstable();
     ids.dedup();
     for id in ids {
-        let texts = root_rebind_boot::texts(&volume)?;
+        let texts = boot::reference_texts(&volume)?;
         let Some(mut receipt) = orphan(state, &volume, &texts, control, &root, &id)? else {
             continue;
         };
@@ -621,7 +621,7 @@ impl Plan {
         resuming: bool,
     ) -> Result<Option<Self>> {
         let id = crate::identity::safe_id(field(point, "id")?)?;
-        let mut texts = root_rebind_boot::texts(volume)?;
+        let mut texts = boot::reference_texts(volume)?;
         let mut uefi_entries = Vec::new();
         let mut entry_names = Vec::new();
         let mut bios = None;
@@ -636,7 +636,7 @@ impl Plan {
                     return Err(Error("retirement loader entry missing".into()));
                 }
             }
-            crate::rolling_boot::variable("LoaderEntryOneShot").unwrap_or_default()
+            crate::loader_default::optional_variable("LoaderEntryOneShot")?.unwrap_or_default()
         } else {
             let body = texts[MENU].clone();
             let name = field(&entries["linux"], "name")?;

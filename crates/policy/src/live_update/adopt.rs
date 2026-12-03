@@ -138,11 +138,11 @@ fn eligible(guard: &storage_runtime::Guard) -> Result<std::result::Result<(), (R
     Ok(Ok(()))
 }
 
-/// Finish the staged updater's own cleanup that stopped part way: an
-/// interrupted boot generation retirement through its reviewed continuation,
-/// then any interrupted fallback root retirement. Both fence every system
-/// transition, and nothing runs that cleanup after the switch.
-fn finish_legacy_retirements(guard: &storage_runtime::Guard, lock: &files::Lock) -> Result<()> {
+pub(crate) fn finish_legacy_retirements(
+    guard: &storage_runtime::Guard,
+    lock: &files::Lock,
+    authorize: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
     let records = crate::control_registry::read(
         guard,
         "boot-retirements",
@@ -150,6 +150,7 @@ fn finish_legacy_retirements(guard: &storage_runtime::Guard, lock: &files::Lock)
         crate::retirement_journal::validate,
     )?;
     for (id, row) in records.iter() {
+        authorize()?;
         if row["phase"] == "complete" {
             continue;
         }
@@ -161,20 +162,29 @@ fn finish_legacy_retirements(guard: &storage_runtime::Guard, lock: &files::Lock)
             json::string(&review["review_sha256"])?,
             &mut || {
                 guard.recheck()?;
-                lock.recheck()
+                lock.recheck()?;
+                authorize()
             },
             &mut |_| Ok(()),
         )?;
         eprintln!("live update switch: finished interrupted boot retirement {id}");
     }
-    let roots = crate::root_retirement_auto::retain_locked(guard, lock, &mut || {
+    crate::root_retirement_auto::settle_before_update(guard, lock, &mut || {
         guard.recheck()?;
-        lock.recheck()
-    })?;
-    require(
-        roots["stopped"].is_null(),
-        "an interrupted root retirement needs review",
-    )
+        lock.recheck()?;
+        authorize()
+    })
+}
+
+pub(super) fn boot_retirement_pending() -> Result<bool> {
+    let guard = storage_runtime::Guard::observe()?;
+    let records = crate::control_registry::read(
+        &guard,
+        "boot-retirements",
+        crate::retirement_journal::MAX_RECORDS,
+        crate::retirement_journal::validate,
+    )?;
+    Ok(records.values().any(|row| row["phase"] != "complete"))
 }
 
 fn retain_legacy(guard: &storage_runtime::Guard, lock: &files::Lock) {
@@ -234,12 +244,30 @@ fn write_marker() -> Result<()> {
 /// Refuses outside Root or on unreadable state. A busy operation lock is
 /// returned as [`operation::BUSY`] so the caller can retry.
 pub fn adopt(authorized: bool) -> Result<Value> {
+    adopt_inner(authorized, &mut || Ok(()))
+}
+
+/// Retry adoption as the backend job identified by `request_id`.
+///
+/// # Errors
+/// Fails when authorization is lost, the job is invalid, or the state is unsafe.
+pub fn adopt_reviewed(
+    request_id: &str,
+    authorize: &mut dyn FnMut() -> Result<()>,
+) -> Result<Value> {
+    authorize()?;
+    let _job = crate::boot_backend_references::OwnUpdate::enter_adoption(request_id)?;
+    adopt_inner(true, authorize)
+}
+
+fn adopt_inner(authorized: bool, authorize: &mut dyn FnMut() -> Result<()>) -> Result<Value> {
     operation::root_only()?;
+    authorize()?;
     if storage_runtime::live_preview() {
         return Ok(value!({"schema":1,"state":"preview"}));
     }
     let done = adoption()?;
-    if done["state"] == "complete" && super::enabled()? {
+    if done["state"] == "complete" && super::enabled()? && !authorized {
         return Ok(done);
     }
     crate::recovery_bootstrap::protect_credentials()?;
@@ -247,17 +275,22 @@ pub fn adopt(authorized: bool) -> Result<Value> {
     let guard = storage_runtime::Guard::observe()?;
     let state = State::open(true)?;
     let fresh = !super::enabled()?;
-    if fresh {
-        if authorized
-            && crate::transition_idle::Snapshot::online().is_err()
-            && let Err(error) = finish_legacy_retirements(&guard, &lock)
-        {
-            return deferred(
-                &state,
-                Reason::Hold("previous-update-unfinished"),
-                value!(enzimos_platform::diagnostic::bounded(&error.0)),
-            );
+    if authorized || fresh {
+        if let Err(error) = finish_legacy_retirements(&guard, &lock, authorize) {
+            if fresh {
+                return deferred(
+                    &state,
+                    Reason::Hold("previous-update-unfinished"),
+                    value!(enzimos_platform::diagnostic::bounded(&error.0)),
+                );
+            }
+            return Err(error);
         }
+    }
+    if done["state"] == "complete" && !fresh {
+        return Ok(done);
+    }
+    if fresh {
         if authorized && let Err(error) = discard_interrupted(&lock) {
             return deferred(
                 &state,
@@ -273,6 +306,7 @@ pub fn adopt(authorized: bool) -> Result<Value> {
         retain_legacy(&guard, &lock);
         guard.recheck()?;
         lock.recheck()?;
+        authorize()?;
         write_marker()?;
     }
     // From here the installation uses live updates. A missing first point
@@ -339,10 +373,15 @@ pub fn adopt(authorized: bool) -> Result<Value> {
 /// matches the running root.
 pub fn close_interrupted_switch() -> Result<Value> {
     operation::root_only()?;
+    if storage_runtime::live_preview() || crate::graphical_recovery::requested()? {
+        return Ok(value!({"schema":1,"closed":false}));
+    }
+    crate::recovery_bootstrap::protect_credentials()?;
+    let lock = operation::lock_for_live_update()?;
+    crate::rolling_apply::repair_loader_config(&lock)?;
     let Some(state) = State::optional()? else {
         return Ok(value!({"schema":1,"closed":false}));
     };
-    let lock = operation::lock_for_live_update()?;
     let guard = storage_runtime::Guard::observe()?;
     let held = lock_present()?;
     release_own_stale_lock(&state, &guard)?;

@@ -455,6 +455,7 @@ pub fn retain_locked(
         waiting,
         mut stopped,
     } = settle(guard, lock, authorize)?;
+    let mut keep = KEEP_NEWEST;
     let mut retired = Vec::new();
     let mut skipped = Vec::new();
     let mut kept = Vec::new();
@@ -465,13 +466,16 @@ pub fn retain_locked(
             transaction.recheck()?;
             generations
         };
+        if crate::live_update::legacy_retention_ready(&generations)? {
+            keep = 0;
+        }
         let live = guard.backup_root_binding()?["root"].clone();
         let (offered, protected) = candidates(
             &births(guard)?,
             &generations,
             &live,
             &receipts(guard)?,
-            KEEP_NEWEST,
+            keep,
         )?;
         kept = protected;
         let mut attempts = 0;
@@ -519,7 +523,7 @@ pub fn retain_locked(
     guard.recheck()?;
     lock.recheck()?;
     Ok(
-        value!({"status":"root-retention","kept_newest":KEEP_NEWEST,"max_retirements":MAX_RETIREMENTS,
+        value!({"status":"root-retention","kept_newest":keep,"max_retirements":MAX_RETIREMENTS,
         "finished":finished,"abandoned":abandoned,"waiting":waiting,"retired":retired,
         "skipped":skipped,"kept":kept,"stopped":stopped,"source_snapshots":snapshots,
         "control":[control_before,control_after],"abandoned_pruned":[pruned_before,pruned_after]}),

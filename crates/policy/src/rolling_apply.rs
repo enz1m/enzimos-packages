@@ -87,6 +87,67 @@ fn publication(guard: &Guard, generation: &str) -> Result<Option<Value>> {
     Ok(Some(record))
 }
 
+pub(crate) fn repair_loader_config(lock: &files::Lock) -> Result<()> {
+    use crate::{boot_entries, loader_default};
+    let volume = Volume::observe()?;
+    if !Path::new(crate::recovery_activation_runtime::EFI).exists() {
+        crate::limine_default::recover(&volume, lock)?;
+    }
+    let original = loader_default::read(&volume)?;
+    if original
+        .as_ref()
+        .is_some_and(|text| !text.trim().is_empty())
+    {
+        return Ok(());
+    }
+
+    let guard = Guard::observe()?;
+    let command = crate::boot_retirement_context::command_line()?;
+    let generation = boot_options::marker(&command, "enzimos.generation").ok();
+    let trial = if let Some(id) = generation {
+        publication(&guard, &id)?.filter(|row| row["rolling_trial"] == true)
+    } else {
+        None
+    };
+    let config = match trial {
+        Some(trial) => {
+            let previous = text(&trial, "defaults_before")?;
+            if loader_default::literal(previous)?.is_some() {
+                previous.to_owned()
+            } else {
+                return Err(Error("trial predecessor loader default missing".into()));
+            }
+        }
+        None => {
+            let name = loader_default::fallback_entry(&volume)?;
+            format!("default {name}\ntimeout menu-hidden\nreboot-on-error yes\n")
+        }
+    };
+    let name = loader_default::literal(&config)?
+        .ok_or_else(|| Error("repaired loader default missing".into()))?;
+    let entry = format!("loader/entries/{name}");
+    let body = root_rebind_boot::body(&volume, &entry, boot_entries::MAX_TEXT)?;
+    let body = std::str::from_utf8(&body).map_err(|_| Error("loader entry encoding".into()))?;
+    crate::signed_entry::verify(&boot_entries::fields(body, false)?)?;
+    volume.writable()?;
+    lock.recheck()?;
+    guard.recheck()?;
+    if loader_default::read(&volume)? != original {
+        return Err(Error("loader configuration changed before repair".into()));
+    }
+    let dir = volume.directory(Path::new("loader"))?;
+    files::atomic_relative(
+        &dir,
+        Path::new("loader.conf"),
+        config.as_bytes(),
+        files::public_file_mode(&dir)?,
+        Some(0),
+        true,
+        boot_entries::MAX_TEXT,
+    )?;
+    volume.recheck()
+}
+
 fn confirmable_trial(catalog: &Value, generation: &str, publication: &Value, boot: &str) -> bool {
     let Some(rows) = catalog["generations"].as_object() else {
         return false;
@@ -111,6 +172,7 @@ pub fn confirm_trial(lock: &files::Lock) -> Result<Value> {
         return Ok(no_trial);
     }
     let guard = Guard::observe()?;
+    crate::live_update::finish_legacy_retirements(&guard, lock, &mut || Ok(()))?;
     let boot = operation::boot_id()?;
     let options = crate::boot_retirement_context::command_line()?;
     let current = boot_options::marker(&options, "enzimos.generation").ok();

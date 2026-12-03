@@ -1,26 +1,43 @@
 // SPDX-License-Identifier: MIT
 //! Boot publication for the live transaction, before the ALPM writer is admitted.
 use crate::{
-    boot_entries, boot_volume::Volume, operation, recovery_activation_runtime, recovery_boot,
-    root_rebind_boot, signed_entry, update_plan, update_resources,
+    boot_entries, boot_volume::Volume, loader_default, operation, recovery_activation_runtime,
+    recovery_boot, root_rebind_boot, signed_entry, update_plan, update_resources,
 };
 use enzimos_platform::{Error, Result, files, json, publication, require, stream_copy};
 use serde_json::{Value, json as value};
 use std::{fs, path::Path, time::Duration};
 
-const LOADER: &str = "loader/loader.conf";
+const LOADER: &str = loader_default::CONFIG;
 const LIMINE: &str = "limine/limine.conf";
 const FLAVORS: [&str; 2] = ["linux", "linux-lts"];
 const MAX_IMAGE: u64 = 256 * super::MIB;
 pub(super) const KEEP: usize = 3;
 
 pub(super) fn text(volume: &Volume, name: &str) -> Result<String> {
+    if name == LOADER {
+        return loader_default::effective(&loader_default::read(volume)?.unwrap_or_default());
+    }
     String::from_utf8(root_rebind_boot::body(
         volume,
         name,
         boot_entries::MAX_TEXT,
     )?)
     .map_err(|_| Error("boot metadata encoding".into()))
+}
+
+pub(super) fn reference_texts(volume: &Volume) -> Result<crate::root_rebind_plan::Texts> {
+    let mut texts = root_rebind_boot::texts(volume)?;
+    for variable in [
+        "LoaderEntryDefault",
+        "LoaderEntryOneShot",
+        "LoaderEntrySelected",
+    ] {
+        if let Some(id) = loader_default::optional_variable(variable)? {
+            texts.insert(variable.to_owned(), id);
+        }
+    }
+    Ok(texts)
 }
 
 fn current_options() -> Result<String> {
@@ -140,7 +157,8 @@ fn observe_selector(volume: &Volume) -> Result<Value> {
     }
     recovery.unchanged()?;
     Ok(value!({"uuid":volume.uuid,"uefi":uefi,"selector":selector,
-        "before":texts[selector],"bios_before":bios,"options":options}))
+        "before":if uefi {loader_default::effective(&texts[LOADER])?} else {bios.clone()},
+        "bios_before":bios,"options":options}))
 }
 pub(super) fn restore_from_safe_default(record: &Value) -> Result<Value> {
     verify(record)?;
@@ -159,7 +177,7 @@ pub(super) fn restore_from_safe_default(record: &Value) -> Result<Value> {
 
 pub(super) fn recovery_intent() -> Result<Value> {
     let volume = Volume::observe()?;
-    let uefi = recovery_activation_runtime::efi_guard()?;
+    let uefi = recovery_activation_runtime::efi_guard_with_default()?;
     if uefi {
         boot_next_absent()?;
     }
@@ -178,6 +196,26 @@ pub(super) fn write(
 ) -> Result<()> {
     lock.recheck()?;
     volume.writable()?;
+    if name == LOADER {
+        let previous = loader_default::variable()?;
+        let raw = loader_default::read(volume)?.unwrap_or_default();
+        let actual = match &previous {
+            Some(id) => loader_default::with_default(&raw, id)?,
+            None => raw,
+        };
+        let next = loader_default::literal(body)?
+            .ok_or_else(|| Error("live EFI default missing".into()))?;
+        require(
+            before == Some(actual.as_str())
+                && loader_default::with_default(&actual, &next)? == body,
+            "EFI selector changed after inspection",
+        )?;
+        return loader_default::set(volume, &next, previous.as_deref(), lock);
+    }
+    if name == LIMINE {
+        let before = before.ok_or_else(|| Error("original Limine configuration missing".into()))?;
+        return crate::limine_default::replace(volume, before, body, lock);
+    }
     let original = before
         .map(|previous| {
             let artifact = volume.artifact(Path::new(name), boot_entries::MAX_TEXT as u64)?;
@@ -641,7 +679,7 @@ pub(super) fn select_safe(record: &Value, lock: &files::Lock) -> Result<()> {
     let volume = Volume::observe()?;
     if intent["uefi"] == true {
         require(
-            recovery_activation_runtime::efi_guard()?,
+            recovery_activation_runtime::efi_guard_with_default()?,
             "UEFI selector authority changed",
         )?;
         boot_next_absent()?;
@@ -668,7 +706,7 @@ pub(super) fn restore_selector(
     )?;
     if intent["uefi"] == true {
         require(
-            recovery_activation_runtime::efi_guard()?,
+            recovery_activation_runtime::efi_guard_with_default()?,
             "UEFI selector authority changed",
         )?;
         boot_next_absent()?;
@@ -766,7 +804,7 @@ pub(super) fn promote_clone(record: &Value, flavor: &str, lock: &files::Lock) ->
     let entry = super::field(&publication["entries"][flavor], "name")?;
     let next = if record["boot"]["uefi"] == true {
         require(
-            recovery_activation_runtime::efi_guard()?,
+            recovery_activation_runtime::efi_guard_with_default()?,
             "UEFI selector authority changed",
         )?;
         boot_next_absent()?;

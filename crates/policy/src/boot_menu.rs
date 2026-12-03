@@ -58,18 +58,16 @@ pub fn material(boot: &Path, restore_pending: bool) -> Result<BTreeMap<String, V
     )?;
     let directory = boot.join("EFI/enzimos");
     files::directory(&directory, Some(0))?;
-    let config = parse(&read(&boot.join("loader/loader.conf"))?);
-    require(
-        config
-            .get("default")
-            .is_some_and(|values| values.len() == 1),
-        "One literal loader default required",
-    )?;
-    let mut default = config
-        .get("default")
-        .and_then(|v| v.first())
-        .map_or("linux.conf", String::as_str)
-        .to_owned();
+    let loader = files::directory(&boot.join("loader"), Some(0))?;
+    let config = files::optional_relative(&loader, Path::new("loader.conf"))?
+        .map(|file| {
+            let bytes = files::read_file(&file, 65536, Some(0), true)?;
+            String::from_utf8(bytes).map_err(|_| Error("invalid loader configuration".into()))
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let mut default =
+        crate::loader_default::literal(&config)?.unwrap_or_else(|| "linux.conf".to_owned());
     if restore_pending && default.starts_with("enzimos-recovery-run-") {
         let runs =
             crate::recovery_journal::Journal::open(crate::recovery_journal::Kind::Runs, false)?;

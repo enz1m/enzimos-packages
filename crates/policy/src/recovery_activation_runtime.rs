@@ -21,6 +21,14 @@ pub(crate) const GUID: &str = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
 ///
 /// Fails when a selection override or unknown loader state needs review.
 pub fn efi_guard() -> Result<bool> {
+    inspect_efi_selection(false)
+}
+
+pub(crate) fn efi_guard_with_default() -> Result<bool> {
+    inspect_efi_selection(true)
+}
+
+fn inspect_efi_selection(allow_default: bool) -> Result<bool> {
     match std::fs::symlink_metadata(EFI) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e.into()),
@@ -39,10 +47,11 @@ pub fn efi_guard() -> Result<bool> {
             count += 1;
             require(
                 count <= 64
-                    && matches!(
+                    && (matches!(
                         name.strip_suffix(&suffix),
                         Some("LoaderEntrySelected" | "LoaderEntryLastBooted")
-                    ),
+                    ) || allow_default
+                        && name.strip_suffix(&suffix) == Some("LoaderEntryDefault")),
                 "EFI selection override or unknown state requires review",
             )?;
             boot_entries::efi_string(&files::read_kernel(&entry.path(), 8192)?)?;

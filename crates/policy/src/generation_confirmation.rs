@@ -149,6 +149,9 @@ pub fn confirm_locked(lock: &files::Lock) -> Result<Value> {
     }
     let mut held = Vec::new();
     for (name, body) in &texts {
+        if name == crate::loader_default::CONFIG && body.is_empty() {
+            continue;
+        }
         let artifact = volume.artifact(Path::new(name), boot_entries::MAX_TEXT as u64)?;
         require(
             files::read_file(&artifact.file, boot_entries::MAX_TEXT, Some(0), true)?
@@ -217,7 +220,7 @@ pub fn confirm_locked(lock: &files::Lock) -> Result<Value> {
         )?;
         kernels.push((path, file, before));
     }
-    let uefi = activation::efi_guard()?;
+    let uefi = activation::efi_guard_with_default()?;
     let selected = if uefi {
         Some(boot_entries::efi_string(&files::read_kernel(
             &Path::new(activation::EFI).join(format!("LoaderEntrySelected-{}", activation::GUID)),
@@ -250,7 +253,7 @@ pub fn confirm_locked(lock: &files::Lock) -> Result<Value> {
         } else {
             "linux-lts"
         };
-        Some(crate::rolling_boot::promotion(&texts, trial, flavor)?)
+        Some(crate::rolling_boot::promotion(&texts, trial, flavor, uefi)?)
     } else {
         None
     };
@@ -277,7 +280,7 @@ pub fn confirm_locked(lock: &files::Lock) -> Result<Value> {
             && generation_stage::inventory(&root)? == inventory
             && files::read_kernel(Path::new("/proc/cmdline"), 65536)? == bytes
             && operation::boot_id()? == boot
-            && activation::efi_guard()? == uefi
+            && activation::efi_guard_with_default()? == uefi
             && files::optional_relative(&pacman, Path::new("db.lck"))?.is_none()
             && root_rebind_boot::texts(&volume)? == texts,
         "actual boot inputs changed before confirmation",
@@ -296,7 +299,7 @@ pub fn confirm_locked(lock: &files::Lock) -> Result<Value> {
     transaction.data = next;
     transaction.commit()?;
     if let Some(defaults) = promotion {
-        crate::rolling_boot::promote(&volume, &texts, &defaults, lock)?;
+        crate::rolling_boot::promote(&volume, &texts, defaults, lock)?;
     }
     Ok(value!({"generation":generation,"confirmation":confirmation,"retirement_enabled":false}))
 }

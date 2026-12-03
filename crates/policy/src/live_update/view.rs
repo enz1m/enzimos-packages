@@ -206,6 +206,10 @@ pub(super) fn settings() -> Result<Value> {
         // Waiting for, or refused, the switch from the staged updater.
         return Ok(value!({"schema":1,"mode":"switching","adoption":super::adoption()?}));
     }
+    if super::adoption_retry_needed()? {
+        return Ok(value!({"schema":1,"mode":"switching",
+            "adoption":{"state":"deferred","reason":"previous-update-unfinished"}}));
+    }
     let args = kernel_args();
     let preview = args.iter().any(|word| word == "enzimos.live-preview=1");
     let status = super::status()?;

@@ -193,6 +193,7 @@ pub(crate) fn retention(
     selected: &BTreeSet<String>,
     pins: &Value,
     restore_points: &RestorePoints,
+    live_retention: bool,
 ) -> Result<()> {
     identity::safe_id(generation)?;
     identity::uuid(boot)?;
@@ -232,6 +233,9 @@ pub(crate) fn retention(
             pin["generation"] != generation,
             "generation pin protects retirement candidate",
         )?;
+    }
+    if live_retention {
+        return Ok(());
     }
     let confirmed = newest_confirmed(rows);
     require(

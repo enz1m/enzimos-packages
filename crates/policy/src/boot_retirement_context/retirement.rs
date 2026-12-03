@@ -430,6 +430,7 @@ impl<'a, 'g: 'a> Context<'a, 'g> {
             &selected,
             &self.pins.evidence()?["pins"],
             &plan::restore_points(self.guard)?,
+            crate::live_update::legacy_retention_ready(&self.transaction.data["generations"])?,
         )?;
         let (entries, _) = plan::entry_names(&self.generation)?;
         let mut ukis = BTreeMap::new();

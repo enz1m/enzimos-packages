@@ -235,11 +235,7 @@ fn default_entry(volume: &Volume) -> Result<Value> {
         artifact.recheck()?;
         String::from_utf8(body).map_err(|_| Error("graphical recovery loader text encoding".into()))
     };
-    let loader = boot_entries::fields(&read("loader/loader.conf")?, false)?;
-    let name = loader
-        .get("default")
-        .ok_or_else(|| Error("graphical recovery loader default missing".into()))?;
-    crate::identity::safe_id(name)?;
+    let name = crate::loader_default::observed_entry(volume)?;
     let entry = boot_entries::fields(&read(&format!("loader/entries/{name}"))?, false)?;
     crate::signed_entry::verify(&entry)?;
     Ok(value!(entry))

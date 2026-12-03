@@ -226,12 +226,7 @@ pub fn publish_entries() -> Result<Value> {
     } else if retire(&volume, &mut entries, ENVIRONMENT_ENTRY)? {
         changed.push(value!({"entry":ENVIRONMENT_ENTRY,"action":"removed-incomplete"}));
     }
-    let loader = files::read(Path::new("/boot/loader/loader.conf"), 65536, Some(0), false)?;
-    let loader = String::from_utf8(loader).map_err(|_| Error("loader.conf encoding".into()))?;
-    let default = boot_entries::fields(&loader, false)?
-        .get("default")
-        .cloned()
-        .ok_or_else(|| Error("literal default entry required".into()))?;
+    let default = crate::loader_default::observed_entry(&volume)?;
     require(
         default != CONSOLE_ENTRY && default != ENVIRONMENT_ENTRY,
         "recovery entry cannot be the default",
