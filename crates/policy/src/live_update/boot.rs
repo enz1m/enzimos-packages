@@ -175,6 +175,69 @@ pub(super) fn restore_from_safe_default(record: &Value) -> Result<Value> {
     Ok(observed)
 }
 
+/// Find a complete UEFI loader entry whose publication was already journaled.
+/// Refuse the half of a write where the journal exists and the entry is old.
+pub(super) fn resumable_entry(record: &Value) -> Result<Option<(Volume, String)>> {
+    let volume = Volume::observe()?;
+    let saved = &record["publication"];
+    if volume.uuid != super::field(&record["boot"], "uuid")?
+        || text(&volume, LOADER)? != super::field(saved, "safe")?
+        || !recovery_activation_runtime::efi_guard_with_default()?
+    {
+        return Ok(None);
+    }
+    let selected = crate::rolling_boot::variable("LoaderEntrySelected")?;
+    if !FLAVORS.iter().any(|flavor| {
+        saved["entries"][flavor]["name"]
+            .as_str()
+            .and_then(|path| path.strip_prefix("loader/entries/"))
+            == Some(selected.as_str())
+    }) {
+        return Ok(None);
+    }
+    boot_next_absent()?;
+    let Some(publication) = record
+        .get("live_publication")
+        .or_else(|| record.get("live_partial"))
+    else {
+        return Ok(None);
+    };
+    let mut target = None;
+    for flavor in FLAVORS {
+        let row = &publication["entries"][flavor];
+        let Some(name) = row["name"].as_str() else {
+            continue;
+        };
+        let leaf = name
+            .strip_prefix("loader/entries/")
+            .ok_or_else(|| Error("installed loader path".into()))?;
+        crate::identity::safe_id(leaf)?;
+        let body = text(&volume, name)?;
+        if value!(json::sha256(body.as_bytes())) != row["sha256"] {
+            continue;
+        }
+        let entry = boot_entries::fields(&body, false)?;
+        let options = entry
+            .get("options")
+            .ok_or_else(|| Error("installed kernel options missing".into()))?;
+        update_plan::options(options, super::field(&record["root"], "path")?)?;
+        signed_entry::verify(&entry)?;
+        target = Some(leaf.to_owned());
+        break;
+    }
+    let Some(target) = target else {
+        return Ok(None);
+    };
+    for (name, sha) in json::object(&publication["artifacts"])? {
+        require(
+            value!(volume.artifact(Path::new(name), MAX_IMAGE)?.sha) == *sha,
+            "interrupted live boot artifact changed",
+        )?;
+    }
+    verify(record)?;
+    Ok(Some((volume, target)))
+}
+
 pub(super) fn recovery_intent() -> Result<Value> {
     let volume = Volume::observe()?;
     let uefi = recovery_activation_runtime::efi_guard_with_default()?;

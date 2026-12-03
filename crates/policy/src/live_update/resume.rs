@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: MIT
+//! Boot-time continuation after Pacman completed and its result was verified.
+use super::{CURRENT, LIMIT, State, boot, field, inventory_digest, reconcile_locked, restore};
+use crate::{operation, storage_runtime, subvolume};
+use enzimos_platform::{Result, files, require};
+use serde_json::{Value, json};
+use std::{os::fd::AsFd, path::Path, time::Duration};
+
+const ATTEMPT: &str = "boot-resume.json";
+
+/// Complete an observed transaction before boot services need the package lock.
+/// A safe UEFI preview may first request one boot of the verified installed entry.
+///
+/// # Errors
+/// Refuses inconsistent transaction, root, or boot evidence.
+pub fn resume_at_boot() -> Result<Value> {
+    operation::root_only()?;
+    if !super::enabled()? || crate::graphical_recovery::requested()? {
+        return Ok(Value::Null);
+    }
+    let lock = operation::lock_for_live_update()?;
+    let Some(state) = State::optional()? else {
+        return Ok(Value::Null);
+    };
+    let Some(record) = state.read(CURRENT, LIMIT)?.filter(|record| {
+        matches!(
+            record["phase"].as_str(),
+            Some("packages-observed" | "live-boot-ready")
+        )
+    }) else {
+        return Ok(Value::Null);
+    };
+    if record["boot_id"] == operation::boot_id()? {
+        return Ok(Value::Null);
+    }
+    crate::recovery_bootstrap::protect_credentials()?;
+    let guard = storage_runtime::Guard::observe()?;
+    if !storage_runtime::live_preview() {
+        if guard.backup_root_binding()?["root"] != record["root"] {
+            return Ok(Value::Null);
+        }
+        return reconcile_locked(&lock);
+    }
+    if record["boot"]["uefi"] != true
+        || state
+            .read(ATTEMPT, LIMIT)?
+            .is_some_and(|attempt| attempt["id"] == record["id"])
+    {
+        return Ok(Value::Null);
+    }
+    let id = crate::identity::safe_id(field(&record, "id")?)?;
+    let (observed, readonly) = subvolume::observe(guard.root_descriptor()?.as_fd(), id)?;
+    if !readonly || observed != record["snapshot"] {
+        return Ok(Value::Null);
+    }
+    restore::idle(&state)?;
+    let Some((volume, entry)) = boot::resumable_entry(&record)? else {
+        return Ok(Value::Null);
+    };
+
+    // The preview shares control storage with the installed root. Inspect the
+    // real root through the same retained Btrfs top-level view as restore.
+    let mut top = storage_runtime::TopMount::open(&guard)?;
+    let name = field(&record["root"], "path")?;
+    let root = files::directory_relative(top.directory()?, Path::new(name), Some(0))?;
+    let (observed, readonly) = subvolume::observe(root.as_fd(), name)?;
+    require(
+        !readonly
+            && observed == record["root"]
+            && inventory_digest(&root)? == record["actual_sha256"],
+        "installed root inventory changed since the verified transaction",
+    )?;
+    drop(root);
+    top.close()?;
+    guard.recheck()?;
+    lock.recheck()?;
+    // Record the attempt first, so a failed boot returns to the preview
+    // without automatically retrying the same entry indefinitely.
+    state.write(ATTEMPT, &json!({"id": id}))?;
+    crate::rolling_boot::arm_entry(&entry, &volume)?;
+    // The system bus and logind start after this unit. Queue the target
+    // directly with PID 1 so the reboot does not wait for them.
+    operation::query(
+        "/usr/bin/systemctl",
+        &["--no-block", "start", "reboot.target"],
+        Duration::from_secs(30),
+        4096,
+        &[0],
+    )?;
+    Ok(json!({"status":"resuming", "id":id, "entry":entry}))
+}

@@ -133,12 +133,15 @@ pub(crate) fn arm(generation: &str, volume: &Volume) -> Result<()> {
 }
 
 pub(crate) fn arm_flavor(generation: &str, flavor: &str, volume: &Volume) -> Result<()> {
+    arm_entry(&format!("enzimos-{generation}-{flavor}.conf"), volume)
+}
+
+pub(crate) fn arm_entry(id: &str, volume: &Volume) -> Result<()> {
     require(
         crate::recovery_activation_runtime::efi_guard_with_default()?,
         "UEFI boot trial authority changed",
     )?;
-    let id = format!("enzimos-{generation}-{flavor}.conf");
-    crate::identity::safe_id(&id)?;
+    crate::identity::safe_id(id)?;
     let loader = loader_default::read(volume)?;
     let entry = volume.artifact(
         Path::new(&format!("loader/entries/{id}")),
@@ -146,7 +149,7 @@ pub(crate) fn arm_flavor(generation: &str, flavor: &str, volume: &Volume) -> Res
     )?;
     operation::query(
         "/usr/bin/bootctl",
-        &["--esp-path=/boot", "set-oneshot", &id],
+        &["--esp-path=/boot", "set-oneshot", id],
         Duration::from_secs(15),
         65536,
         &[0],

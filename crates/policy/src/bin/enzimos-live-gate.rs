@@ -10,10 +10,14 @@ fn run() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let status = match args.as_slice() {
         [action] if action == "reconcile" => enzimos_policy::live_update::reconcile()?,
+        [action] if action == "resume-at-boot" => enzimos_policy::live_update::resume_at_boot()?,
         [action] if action == "status" => enzimos_policy::live_update::status()?,
         [action] if action == "settings" => enzimos_policy::live_update::settings_view()?,
         [action] if action == "recovery-default-root" => {
-            println!("{}", enzimos_policy::graphical_recovery::boot_default_root()?);
+            println!(
+                "{}",
+                enzimos_policy::graphical_recovery::boot_default_root()?
+            );
             return Ok(());
         }
         [action] if action == "prune-restore-points" => {

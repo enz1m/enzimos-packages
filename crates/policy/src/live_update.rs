@@ -7,6 +7,7 @@ mod flatpak;
 mod impact;
 mod payloads;
 mod restore;
+mod resume;
 mod retention;
 mod running;
 mod space;
@@ -16,6 +17,7 @@ mod wire;
 mod worker;
 pub(crate) use adopt::finish_legacy_retirements;
 pub use adopt::{adopt, adopt_reviewed, adoption, close_interrupted_switch};
+pub use resume::resume_at_boot;
 pub use worker::{apply, check, enqueue, verify_review};
 
 use crate::{generation_stage, operation, storage_runtime, subvolume, update_resources};
@@ -1102,6 +1104,10 @@ pub fn reconcile() -> Result<Value> {
     )?;
     crate::recovery_bootstrap::protect_credentials()?;
     let operation_lock = operation::lock_for_live_update()?;
+    reconcile_locked(&operation_lock)
+}
+
+fn reconcile_locked(operation_lock: &files::Lock) -> Result<Value> {
     let guard = storage_runtime::Guard::observe()?;
     release_interrupted_lock(&guard)?;
     // Own the normal Pacman lock while inspecting the previous transaction.
@@ -1109,8 +1115,8 @@ pub fn reconcile() -> Result<Value> {
     let mut pacman_lock = crate::pacman_lock::PacmanLock::acquire()?;
     let state = State::open(false)?;
     let control = field(&guard.configuration, "control_subvol")?.to_owned();
-    retention::resume(&state, &control, &operation_lock)?;
-    cleanup::superseded_roots(&state, &control, &operation_lock)?;
+    retention::resume(&state, &control, operation_lock)?;
+    cleanup::superseded_roots(&state, &control, operation_lock)?;
     let Some(mut r) = state.read(CURRENT, LIMIT)?.filter(pending) else {
         pacman_lock.close()?;
         return status();
@@ -1130,17 +1136,17 @@ pub fn reconcile() -> Result<Value> {
         pacman_lock.recheck()?;
         if observed && boot_changed {
             boot::verify(&r)?;
-            boot::undo_live(&r, &operation_lock)?;
-            let stage = boot::Stage::resumed(&operation_lock)
-                .map_err(|error| boot_failed(&state, error))?;
-            publish_live(&state, &mut r, &stage, &operation_lock)
+            boot::undo_live(&r, operation_lock)?;
+            let stage =
+                boot::Stage::resumed(operation_lock).map_err(|error| boot_failed(&state, error))?;
+            publish_live(&state, &mut r, &stage, operation_lock)
                 .map_err(|error| boot_failed(&state, error))?;
         }
         if observed {
             r["phase"] = value!("live-boot-ready");
             state.write(CURRENT, &r)?;
         }
-        finish_ready(&state, r, &operation_lock, true)?;
+        finish_ready(&state, r, operation_lock, true)?;
         pacman_lock.close()?;
         return status();
     }
@@ -1164,7 +1170,7 @@ pub fn reconcile() -> Result<Value> {
     guard.recheck()?;
     pacman_lock.recheck()?;
     if r["bootable"] == true {
-        boot::restore_selector(&r, &operation_lock, true)?;
+        boot::restore_selector(&r, operation_lock, true)?;
     }
     r["phase"] = value!("abandoned");
     r["result"] = value!("failed-before-writes");
@@ -1173,7 +1179,7 @@ pub fn reconcile() -> Result<Value> {
     // A capture or publication cut short leaves a snapshot or partial boot
     // directory that no loader entry names. The next update retries this.
     if r["bootable"] != true
-        && let Err(error) = retention::reclaim_orphans(&state, &control, &operation_lock)
+        && let Err(error) = retention::reclaim_orphans(&state, &control, operation_lock)
     {
         eprintln!("managed live update: unfinished restore point kept: {error}");
     }
