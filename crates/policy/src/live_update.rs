@@ -1319,6 +1319,17 @@ pub fn settings_view() -> Result<Value> {
     view::settings()
 }
 
+/// Check whether the installed system is awaiting confirmation of this boot's
+/// writable restore trial.
+///
+/// # Errors
+///
+/// Fails if the restore transition cannot be read safely.
+pub fn restore_trial_active() -> Result<bool> {
+    operation::root_only()?;
+    State::optional()?.map_or(Ok(false), |state| restore::trial_running(&state))
+}
+
 /// Whether the opt-in managed live update mode is active.
 ///
 /// # Errors
