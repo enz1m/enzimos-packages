@@ -309,6 +309,14 @@ fn run(args: &[String]) -> Result<Value> {
             _ => unreachable!(),
         };
     }
+    if scope == "update"
+        && matches!(action, "plan" | "apply")
+        && enzimos_policy::live_update::managed()?
+    {
+        return Err(enzimos_platform::Error(
+            "this system installs updates live; use Settings or pacman -Syu".into(),
+        ));
+    }
     if (scope, action) == ("update", "activate-migration") {
         return enzimos_policy::rolling_update::activate_migration();
     }

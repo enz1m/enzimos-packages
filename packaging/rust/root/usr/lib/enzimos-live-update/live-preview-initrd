@@ -61,6 +61,8 @@ fi
 mkdir -p /run/systemd/system/greetd.service.d
 ln -sf /dev/null /run/systemd/system/enzimos-recovery-mode.service
 ln -sf /dev/null /run/systemd/system/enzimos-recovery-session-state.service
+# The package keyring stays unmounted, and package commits are disabled.
+ln -sf /dev/null /run/systemd/system/enzimos-archive-enroll.service
 printf '%s\n' \
     '[Unit]' \
     'Wants=' \

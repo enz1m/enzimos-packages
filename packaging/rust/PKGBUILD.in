@@ -2,11 +2,11 @@
 # Prebuilt Rust binaries only; no install hook or service activation.
 pkgname=enzimos-rust-packages
 pkgver=0.2.1
-pkgrel=39
+pkgrel=40
 pkgdesc='enzimOS native runtime binaries'
 arch=('x86_64')
 license=('MIT')
-depends=('glibc' 'gcc-libs' 'openssl' 'libarchive' 'util-linux' 'bubblewrap' 'btrfs-progs' 'restic' 'pacman' 'gnupg' 'systemd' 'networkmanager' 'polkit' 'dbus-broker-units' 'snapper' 'openssh' 'kmod' 'cairo' 'pango' 'ttf-dejavu' 'earlyoom' 'libgcc_s.so' 'libcrypto.so' 'libssl.so' 'libcairo.so' 'libgobject-2.0.so' 'libpango-1.0.so' 'libpangocairo-1.0.so' 'libcrypt.so' 'libalpm.so')
+depends=('glibc' 'gcc-libs' 'openssl' 'libarchive' 'util-linux' 'bubblewrap' 'btrfs-progs' 'restic' 'pacman' 'gnupg' 'systemd' 'networkmanager' 'polkit' 'dbus-broker-units' 'snapper' 'openssh' 'kmod' 'cairo' 'pango' 'ttf-dejavu' 'earlyoom' 'libgcc_s.so' 'libcrypto.so' 'libssl.so' 'libcairo.so' 'libgobject-2.0.so' 'libpango-1.0.so' 'libpangocairo-1.0.so' 'libcrypt.so' 'libalpm.so' 'enzimos-live-alpm')
 # The older environment writes an unsigned recovery entry that an owner-signed
 # installation must never offer.
 conflicts=('enzimos-recovery-env<0.1.0-4')

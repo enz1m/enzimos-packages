@@ -325,6 +325,13 @@ pub(crate) fn validate(record: &Value) -> Result<()> {
             fields(r, "status phase interrupted")?;
             r["status"] == "repaired" && r["interrupted"].is_boolean()
         }
+        Some("live-adopt") => {
+            fields(r, "status reason")?;
+            matches!(
+                r["status"].as_str(),
+                Some("complete" | "waiting" | "deferred" | "preview")
+            ) && (r["reason"].is_null() || r["reason"].is_string())
+        }
         Some("live-restore-prune") => {
             fields(r, "status removed remaining")?;
             r["status"] == "removed" && r["removed"].is_u64() && r["remaining"].is_u64()

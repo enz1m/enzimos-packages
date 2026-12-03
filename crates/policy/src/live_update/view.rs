@@ -198,7 +198,8 @@ pub(super) fn stage(status: &Value) -> Option<&'static str> {
 pub(super) fn settings() -> Result<Value> {
     operation::root_only()?;
     if !super::enabled()? {
-        return Ok(value!({"schema":1,"mode":"disabled"}));
+        // Waiting for, or refused, the switch from the staged updater.
+        return Ok(value!({"schema":1,"mode":"switching","adoption":super::adoption()?}));
     }
     let args = kernel_args();
     let preview = args.iter().any(|word| word == "enzimos.live-preview=1");

@@ -455,4 +455,9 @@
     <message>Authenticate as an administrator to remove older restore points.</message>
     <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
   </action>
+  <action id="org.enzimos.system.live-adopt">
+    <description>Switch to live system updates</description>
+    <message>Authenticate as an administrator to switch this system to live updates with dated restore points.</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
+  </action>
 </policyconfig>

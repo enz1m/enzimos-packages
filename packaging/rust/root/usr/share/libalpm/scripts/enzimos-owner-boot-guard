@@ -8,8 +8,9 @@ if [[ -e $mode || -L $mode ]]; then
 fi
 
 policy=/var/lib/enzimos-control/secure-boot/config.json
-# The rolling worker gets its own boot directory and never mounts this control subvolume.
+# Until the switch to live updates, signed boot files are only written by the
+# staged updater, which uses its own boot directory and never mounts this control subvolume.
 if [[ -e $policy || -L $policy ]]; then
-    printf '%s\n' 'Install boot updates through Settings to keep the signed working generation available.' >&2
+    printf '%s\n' 'Finish switching to live updates in Settings before installing boot updates.' >&2
     exit 1
 fi

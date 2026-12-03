@@ -8,7 +8,7 @@ pub const BUS: &str = "org.enzimos.System1";
 pub const PATH: &str = "/org/enzimos/System1";
 pub(crate) const MAX_REQUEST: usize = 4096;
 /// Operation names in their stable wire order.
-pub const OPERATIONS: [&str; 40] = enzimos_platform::system_contract::OPERATIONS;
+pub const OPERATIONS: [&str; 41] = enzimos_platform::system_contract::OPERATIONS;
 pub(crate) const QUERIES: [&str; 12] = [
     "system",
     "live-updates",

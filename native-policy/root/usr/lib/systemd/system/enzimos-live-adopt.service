@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Switch enzimOS to live updates with dated restore points
+After=local-fs.target enzimos-rolling-confirm.service enzimos-recovery-env-publish.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/enzimos-native/enzimos-live-gate adopt
+# Retry while other system work, a recovery image or a staged trial is pending.
+RestartForceExitStatus=75
+RestartSec=60s
+Nice=10

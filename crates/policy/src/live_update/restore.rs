@@ -21,6 +21,22 @@ pub(super) fn idle(state: &State) -> Result<()> {
     )
 }
 
+/// Whether this boot is the trial of the unconfirmed restore transition. Its
+/// ordinary system services may take the policy lock; package transactions
+/// and restore selection still wait for the confirmation.
+pub(super) fn trial_running(state: &State) -> Result<bool> {
+    let Some(record) = state.read(RECEIPT, LIMIT)? else {
+        return Ok(false);
+    };
+    if record["phase"] != "boot-ready" {
+        return Ok(false);
+    }
+    let marker = format!("enzimos.live-restored={}", field(&record, "id")?);
+    Ok(files::read_kernel(Path::new("/proc/cmdline"), 65536)?
+        .split(|byte| byte.is_ascii_whitespace())
+        .any(|word| word == marker.as_bytes()))
+}
+
 pub(super) fn point(state: &State, id: &str) -> Result<(Value, File)> {
     crate::identity::safe_id(id)?;
     let record = state

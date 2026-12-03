@@ -788,11 +788,55 @@ pub(super) fn promote_clone(record: &Value, flavor: &str, lock: &files::Lock) ->
     write(&volume, selector, Some(original), &next, lock)
 }
 
+/// The staged updater's generation that started this boot, if any. An
+/// installation that switched to live updates keeps booting that generation's
+/// entries, which live publication then maintains.
+fn running_generation() -> Result<Option<String>> {
+    let command = files::read_kernel(Path::new("/proc/cmdline"), 65536)?;
+    let command =
+        std::str::from_utf8(&command).map_err(|_| Error("kernel options encoding".into()))?;
+    if !command
+        .split_whitespace()
+        .any(|word| word.starts_with("enzimos.generation="))
+    {
+        return Ok(None);
+    }
+    let generation = crate::boot_options::marker(command, "enzimos.generation")?;
+    crate::identity::safe_id(&generation)?;
+    Ok(Some(generation))
+}
+
+/// The loader entry live publication rewrites for `flavor`, from the default.
+fn live_entry_name(
+    selected: &str,
+    root: &str,
+    generation: Option<&str>,
+    flavor: &str,
+) -> Result<String> {
+    if selected == "linux.conf" || selected == "linux-lts.conf" {
+        return Ok(format!("loader/entries/{flavor}.conf"));
+    }
+    if root.starts_with("restored-") {
+        return Ok(format!("loader/entries/{}", efi_entry(root, flavor)));
+    }
+    let generation = generation.ok_or_else(|| {
+        Error("live kernel publication requires an installer, generation or restored entry".into())
+    })?;
+    require(
+        FLAVORS
+            .iter()
+            .any(|kernel| selected == efi_entry(generation, kernel)),
+        "the default entry is not the running generation's",
+    )?;
+    Ok(format!("loader/entries/{}", efi_entry(generation, flavor)))
+}
+
 pub(super) fn live_intent(intent: &Value) -> Result<Value> {
     let volume = Volume::observe()?;
     let root = crate::boot_options::subvolume_from_options(super::field(intent, "options")?)?;
     let uefi = intent["uefi"] == true;
     let bios = boot_entries::menu(super::field(intent, "bios_before")?)?;
+    let generation = running_generation()?;
     let mut anchors = value!({});
     for flavor in FLAVORS {
         let name = if uefi {
@@ -800,15 +844,12 @@ pub(super) fn live_intent(intent: &Value) -> Result<Value> {
             let selected = config
                 .get("default")
                 .ok_or_else(|| Error("live default entry missing".into()))?;
-            if selected == "linux.conf" || selected == "linux-lts.conf" {
-                format!("loader/entries/{flavor}.conf")
-            } else {
-                require(
-                    root.starts_with("restored-"),
-                    "live kernel publication requires an installer or restored entry",
-                )?;
-                format!("loader/entries/{}", efi_entry(&root, flavor))
-            }
+            live_entry_name(selected, &root, generation.as_deref(), flavor)?
+        } else if let Some(generation) = generation
+            .as_deref()
+            .filter(|_| !root.starts_with("restored-"))
+        {
+            format!("enzimOS {generation} {flavor}")
         } else if root.starts_with("restored-") {
             let end = format!("({flavor}, {root})");
             bios.entries
@@ -1030,6 +1071,38 @@ pub(super) fn undo_live(record: &Value, lock: &files::Lock) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_publication_follows_the_running_generation_entries() {
+        let name =
+            |selected, root, generation| live_entry_name(selected, root, generation, "linux-lts");
+        assert_eq!(
+            name("linux.conf", "enzimos-root", None).unwrap(),
+            "loader/entries/linux-lts.conf"
+        );
+        assert_eq!(
+            name(
+                "enzimos-api-1f-linux.conf",
+                "enzimos-old-api-1f",
+                Some("api-1f")
+            )
+            .unwrap(),
+            "loader/entries/enzimos-api-1f-linux-lts.conf"
+        );
+        assert_eq!(
+            name("enzimos-restored-0a-linux.conf", "restored-0a", None).unwrap(),
+            "loader/entries/enzimos-restored-0a-linux-lts.conf"
+        );
+        assert!(
+            name(
+                "enzimos-api-2e-linux.conf",
+                "enzimos-old-api-1f",
+                Some("api-1f")
+            )
+            .is_err()
+        );
+        assert!(name("enzimos-api-1f-linux.conf", "enzimos-old-api-1f", None).is_err());
+    }
 
     #[test]
     fn adds_a_date_without_moving_the_existing_bios_default() {

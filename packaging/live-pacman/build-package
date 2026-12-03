@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# build-package ARCH_PACKAGING OUT
+#
+# Build the managed pacman package from a checkout of Arch's pacman packaging
+# repository at the release tag the adapter targets. The package keeps Arch's
+# name and version with a ".1" release suffix and provides enzimos-live-alpm,
+# which enzimos-rust-packages requires, so a stock pacman cannot replace it.
+set -euo pipefail
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+arch=$(realpath -- "${1:?Arch pacman packaging checkout}")
+out=$(realpath -- "${2:?output directory}")
+expected_tag=7.1.0.r9.g54d9411-4
+tag=$(git -C "$arch" describe --tags --exact-match HEAD)
+[[ $tag == "$expected_tag" ]] || { echo "adapter targets $expected_tag, checkout is $tag" >&2; exit 1; }
+work=$(mktemp -d)
+trap 'find "$work" -depth -delete' EXIT
+git -C "$arch" archive HEAD | tar -x -C "$work"
+install -m644 "$here/adapter.patch" "$work/enzimos-live-adapter.diff"
+install -m644 "$here/enzimos_live.c" "$here/enzimos_live.h" "$work/"
+python3 - "$work/PKGBUILD" "$work" <<'PY'
+import hashlib, pathlib, sys
+recipe = pathlib.Path(sys.argv[1])
+work = pathlib.Path(sys.argv[2])
+text = recipe.read_text()
+def once(old, new):
+    global text
+    if text.count(old) != 1:
+        sys.exit(f"unexpected Arch PKGBUILD: {old!r}")
+    text = text.replace(old, new)
+once("pkgrel=4\n", "pkgrel=4.1\n")
+once("provides=('libalpm.so')", "provides=('libalpm.so' 'enzimos-live-alpm=1')")
+names = ["enzimos-live-adapter.diff", "enzimos_live.c", "enzimos_live.h"]
+sums = [hashlib.sha256((work / n).read_bytes()).hexdigest() for n in names]
+once("        rust.conf)\n", "        rust.conf\n" + "".join(f"        {n}\n" for n in names[:-1]) + f"        {names[-1]})\n")
+last = text.index("sha256sums=(")
+end = text.index(")", last)
+text = text[:end] + "".join(f"\n            '{s}'" for s in sums) + text[end:]
+once('''        patch -Np1 < "../$patch"
+      fi
+    done
+  fi
+}''', '''        patch -Np1 < "../$patch"
+      fi
+    done
+  fi
+
+  # enzimOS managed live update boundary
+  git apply --unidiff-zero ../enzimos-live-adapter.diff
+  cp ../enzimos_live.c ../enzimos_live.h lib/libalpm/
+}''')
+recipe.write_text(text)
+PY
+chown -R "${BUILD_USER:-builder}" "$work"
+# Verify the signed upstream tag against the keys Arch's packaging names.
+runuser -u "${BUILD_USER:-builder}" -- bash -c "cd '$work' && gpg --batch --import keys/pgp/*.asc && makepkg --nocheck --noconfirm -f" >&2
+install -d "$out"
+install -m644 "$work"/pacman-7.1.0.r9.g54d9411-4.1-x86_64.pkg.tar.zst "$out/"
+library=$(bsdtar -xOf "$out/pacman-7.1.0.r9.g54d9411-4.1-x86_64.pkg.tar.zst" usr/lib/libalpm.so.16.0.1 | grep -c alpm_enzimos_live_review)
+(( library > 0 ))
+echo "$out/pacman-7.1.0.r9.g54d9411-4.1-x86_64.pkg.tar.zst"

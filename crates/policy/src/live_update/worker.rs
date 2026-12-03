@@ -56,6 +56,7 @@ pub fn check() -> Result<Value> {
         "managed live qualification requires the rolling check source",
     )?;
     let state = State::open(true)?;
+    super::restore::idle(&state)?;
     let check = rolling_update::Check::observe()?;
     let mut review = check.review;
     let databases = recorded_databases(&review)?;

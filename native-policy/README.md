@@ -48,6 +48,30 @@ private file without overwriting existing user data or restoring historical owne
 metadata. Root generation retirement and independent recovery have separate
 versioned review/coordinator contracts.
 
+## Live updates
+
+Updates apply live with Pacman after a dated, bootable restore point of the
+running root is saved. `enzimos-live-adopt.service` (wanted by
+`graphical.target`, after `enzimos-rolling-confirm.service`) switches each
+installation to this mode with `enzimos-live-gate adopt`: a fresh installation
+on its first boot, and an installation that arrived through the earlier staged
+updater on the boot that confirms that update. The switch requires the rolling
+update source, an idle package manager, no unfinished staged update, a
+confirmed boot entry for the running root, a published recovery image, the
+managed libalpm and room for a restore point on the system and startup
+volumes. It then writes the mode marker on control storage and saves the first
+dated restore point; earlier boot entries stay in the startup menu. A busy
+operation, an unpublished recovery image or a staged trial awaiting
+confirmation exits 75 for a retry a minute later. Other refusals are recorded
+in `live-update-v1/adoption.json` for Settings, which can retry the switch
+through the `live-adopt` System1 operation. If a restart interrupts the first restore point,
+`enzimos-live-adopt-lock.service` closes it early in the next boot: it
+releases the Pacman lock the capture held and abandons its record, which
+changed no package or default entry, and the switch then saves the point again. Once switched, the generation
+retention timer and the rolling confirmation unit no longer run.
+
+## Staged updater (before the switch)
+
 Boot generation retention is automatic: `enzimos-generation-retention.timer`
 (20 minutes after boot, then daily) and any update plan or apply that would
 exceed a resource bound run `enzimos-policy boot-retire auto`. It keeps the

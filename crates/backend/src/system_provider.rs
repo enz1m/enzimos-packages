@@ -310,6 +310,10 @@ impl Native {
                     "interrupted":result["interrupted"] == true}))
             }
             "live-restore-prune" => live_update::prune_restore_points(),
+            "live-adopt" => {
+                let result = live_update::adopt(true)?;
+                Ok(value!({"status":result["state"],"reason":result["reason"]}))
+            }
             _ => Err(Error("operation-unavailable".into())),
         }
     }
@@ -432,6 +436,14 @@ impl Native {
                 )?;
                 value!({"removable_points":view["removable_points"]})
             }
+            "live-adopt" => {
+                require(
+                    !enzimos_policy::live_update::managed()?,
+                    "operation-unavailable",
+                )?;
+                drop(enzimos_policy::operation::lock()?);
+                value!({"adoption":enzimos_policy::live_update::adoption()?["state"]})
+            }
             "recovery-prepare" => enzimos_policy::recovery_prepare::observation(selection)?,
             "file-restore-deliver" => enzimos_policy::delivery_control::observation(selection)?,
             "file-restore-grant" => enzimos_policy::delivery_grant::observation(selection)?,
@@ -472,7 +484,11 @@ impl Provider for Native {
                         "live-restore-keep","live-restore-confirm","live-update-repair",
                         "live-restore-prune"]})
             }
-            _ => Value::Null,
+            // Until the switch from the staged updater finishes, Settings shows
+            // why and can retry it.
+            Ok(false) => value!({"schema":1,"provider":"managed","query":"live-updates",
+                "operations":["live-adopt"]}),
+            Err(_) => Value::Null,
         }
     }
     fn login_appearance_supported(&self) -> bool {
@@ -556,10 +572,6 @@ impl Provider for Native {
     fn operations(&self) -> &[&'static str] {
         &[
             "backup-create",
-            "boot-retire",
-            "root-retire-prepare",
-            "root-retire-stage",
-            "root-retire-finish",
             "remote-replicate",
             "remote-retrieve",
             "remote-rotation-advance",
@@ -573,7 +585,6 @@ impl Provider for Native {
             "credential-complete",
             "recovery-prepare",
             "recovery-preparation-retry",
-            "update-recovery",
             "live-update-check",
             "live-update-apply",
             "live-restore-try",
@@ -581,6 +592,7 @@ impl Provider for Native {
             "live-restore-confirm",
             "live-update-repair",
             "live-restore-prune",
+            "live-adopt",
             "file-restore-deliver",
             "file-restore-grant",
             "delivery-cancel",
@@ -594,7 +606,6 @@ impl Provider for Native {
             "backup-schedule-set",
             "recovery-run-stage",
             "recovery-run-finish",
-            "update-apply",
         ]
     }
     fn plan_referenced(

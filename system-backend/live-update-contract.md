@@ -1,11 +1,19 @@
 # Live updates and dated restore points
 
-System1 advertises `live_updates` in `GetCapabilities` only while the opt-in
-managed mode is active. Settings reads `Query live-updates` and runs the
+Live updates are how enzimOS installs updates. System1 advertises
+`live_updates` in `GetCapabilities`. Until the installation has switched from
+the earlier staged updater, it offers only `live-adopt`, and
+`Query live-updates` returns `mode: "switching"` with the recorded adoption
+state. Once switched, Settings reads `Query live-updates` and runs the
 `live-update-check`, `live-update-apply`, `live-restore-try`,
 `live-restore-keep`, `live-restore-confirm`, `live-update-repair` and
 `live-restore-prune` operations through the usual plan, polkit-authorized
-submit and status steps.
+submit and status steps. The staged `update-apply`, `update-recovery`,
+`boot-retire` and `root-retire-*` operations are no longer offered.
+
+Pacman's required signatures authenticate the enzimOS databases and packages.
+Once a TUF release epoch has been enrolled, its sequence watermark keeps the
+epoch admission required for every later transaction.
 The contract test models the ledger's wire records.
 
 ## Ownership

@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Close an interrupted switch to live updates
+DefaultDependencies=no
+After=local-fs.target
+Before=basic.target
+ConditionPathExists=/var/lib/enzimos-control/live-update-v1
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/enzimos-native/enzimos-live-gate close-interrupted-switch
+RestartForceExitStatus=75
+RestartSec=5s

@@ -16,6 +16,19 @@ fn run() -> Result<()> {
             enzimos_policy::live_update::prune_restore_points()?
         }
         [action] if action == "protect" => return enzimos_policy::live_update::protect_hook(),
+        [action] if action == "close-interrupted-switch" => {
+            enzimos_policy::live_update::close_interrupted_switch()?
+        }
+        [action] if action == "adopt" => {
+            let result = enzimos_policy::live_update::adopt(false)?;
+            io::stdout().write_all(&json::canonical(&result)?)?;
+            // Ask the service manager to retry a switch that waits on other work.
+            return if result["state"] == "waiting" {
+                Err(Error(BUSY_EXIT.into()))
+            } else {
+                Ok(())
+            };
+        }
         [action] if action == "check" => enzimos_policy::live_update::check()?,
         [action, id, flavor] if action == "try-restore-point" => {
             enzimos_policy::live_update::try_restore_point(id, flavor)?
@@ -38,9 +51,17 @@ fn run() -> Result<()> {
     Ok(())
 }
 
+/// Exit status systemd units retry after a delay.
+const RETRY: u8 = 75;
+const BUSY_EXIT: &str = "waiting for other system work";
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
+        Err(error) if error.0 == BUSY_EXIT || error.0 == enzimos_policy::operation::BUSY => {
+            eprintln!("managed live update: {error}");
+            ExitCode::from(RETRY)
+        }
         Err(error) => {
             eprintln!("managed live update: {error}");
             ExitCode::FAILURE

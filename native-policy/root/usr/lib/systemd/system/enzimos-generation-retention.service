@@ -3,6 +3,8 @@
 Description=Retire old enzimOS boot generations, fallback roots and finished update staging
 Wants=enzimos-system-backend.service
 After=enzimos-system-backend.service
+# Live updates own restore point cleanup once the installation has switched.
+ConditionPathExists=!/var/lib/enzimos-control/live-update-mode
 [Service]
 Type=oneshot
 ExecStart=/usr/lib/enzimos-native/enzimos-policy boot-retire auto

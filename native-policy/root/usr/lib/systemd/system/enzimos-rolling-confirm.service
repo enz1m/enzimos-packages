@@ -2,6 +2,8 @@
 [Unit]
 Description=Confirm the running enzimOS rolling boot trial
 After=systemd-user-sessions.service display-manager.service
+# Only the boot that finishes the switch to live updates can hold a staged trial.
+ConditionPathExists=!/var/lib/enzimos-control/live-update-mode
 
 [Service]
 Type=oneshot

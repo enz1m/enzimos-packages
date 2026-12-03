@@ -44,7 +44,25 @@ pub(super) fn databases(repos: &[String]) -> Result<Value> {
     Ok(Value::Object(census))
 }
 
+/// Whether this installation must admit a TUF release epoch: once an epoch
+/// has been enrolled, its watermark keeps it required. Until then the signed
+/// enzimOS databases and packages are authenticated by Pacman's required
+/// signatures, as the staged updater did.
+fn epoch_required(state: &State) -> Result<bool> {
+    Ok(state.read("epoch-watermark.json", 4096)?.is_some())
+}
+
+/// The admitted release epoch, or `null` fields when none is enrolled.
 pub(super) fn epoch(state: &State, databases: &Value) -> Result<Value> {
+    if !epoch_required(state)? {
+        for repo in COVERED {
+            require(
+                databases[repo]["sig_sha256"].is_string(),
+                "enzimOS repository database signature missing",
+            )?;
+        }
+        return Ok(value!({"manifest":null,"manifest_sha256":null}));
+    }
     let epoch = state
         .read("epoch.json", LIMIT)?
         .ok_or_else(|| Error("no admitted TUF release epoch".into()))?;
@@ -98,7 +116,11 @@ pub(super) fn archive(add: &Add, manifest: &Value) -> Result<Value> {
     let sha = digest(&add.pin)?;
     let signature = digest(&add.pin.with_file_name("archive.sig"))?;
     let row = &manifest["packages"][&add.name];
-    if COVERED.contains(&add.repo.as_str()) || !row.is_null() || add.name.starts_with("enzimos-") {
+    if !manifest.is_null()
+        && (COVERED.contains(&add.repo.as_str())
+            || !row.is_null()
+            || add.name.starts_with("enzimos-"))
+    {
         json::fields(row, "repo filename sha256 sig_sha256")?;
         require(
             COVERED.contains(&field(row, "repo")?)

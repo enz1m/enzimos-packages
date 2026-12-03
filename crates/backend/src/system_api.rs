@@ -180,9 +180,11 @@ impl<P: Provider> Api<P> {
             "backups",
             "backup-points",
         ];
-        if live.is_null() {
-            operations.retain(|operation| !operation.starts_with("live-"));
-        } else {
+        let offered = live["operations"].as_array().cloned().unwrap_or_default();
+        operations.retain(|operation| {
+            !operation.starts_with("live-") || offered.iter().any(|name| name == *operation)
+        });
+        if !live.is_null() {
             queries.push("live-updates");
         }
         json!({"schema":1,"deployment":"dbus-activated",

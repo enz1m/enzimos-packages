@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Opt-in live ALPM preflight, Btrfs restore capture and durable status.
+mod adopt;
 mod boot;
 mod cleanup;
 mod payloads;
@@ -10,6 +11,7 @@ mod trust;
 mod view;
 mod wire;
 mod worker;
+pub use adopt::{adopt, adoption, close_interrupted_switch};
 pub use worker::{apply, check, enqueue, verify_review};
 
 use crate::{generation_stage, operation, storage_runtime, subvolume, update_resources};
@@ -50,18 +52,36 @@ fn clock() -> Result<u64> {
         .map_err(|_| Error("system clock precedes epoch".into()))
 }
 
-pub(crate) fn enabled() -> Result<bool> {
+/// The installation's update mode, from the marker on control storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// Not switched to live updates yet.
+    Legacy,
+    /// Live updates with dated restore points.
+    Live,
+}
+
+/// The marker token. Recovery images built since live updates were introduced
+/// accept only this token, so switched installations keep writing it.
+const LIVE_MARKER: &[u8] = b"qualification-v1\n";
+
+fn decode_mode(bytes: &[u8]) -> Result<Mode> {
+    match bytes {
+        LIVE_MARKER | b"live-v1\n" => Ok(Mode::Live),
+        _ => Err(Error("unrecognized managed live update mode".into())),
+    }
+}
+
+pub(crate) fn mode() -> Result<Mode> {
     match fs::symlink_metadata(MODE) {
-        Ok(_) => {
-            require(
-                files::read(Path::new(MODE), 64, Some(0), true)? == b"qualification-v1\n",
-                "unrecognized managed live update mode",
-            )?;
-            Ok(true)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(_) => decode_mode(&files::read(Path::new(MODE), 64, Some(0), true)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Mode::Legacy),
         Err(error) => Err(error.into()),
     }
+}
+
+pub(crate) fn enabled() -> Result<bool> {
+    Ok(mode()? != Mode::Legacy)
 }
 
 struct State {
@@ -140,7 +160,9 @@ pub(crate) fn external_writer_idle() -> Result<()> {
         "managed Pacman transaction is active or its lock requires review",
     )?;
     if let Some(state) = State::optional()? {
-        restore::idle(&state)?;
+        if !restore::trial_running(&state)? {
+            restore::idle(&state)?;
+        }
         retention::idle(&state)?;
         require(
             !state.read(CURRENT, LIMIT)?.is_some_and(|r| pending(&r)),
@@ -368,7 +390,7 @@ fn running_view_retained(rows: &[enzimos_platform::mountinfo::Row]) -> bool {
         .any(|row| row.target == "/usr/lib/modules" || row.target == "/usr/lib/firmware")
 }
 
-fn require_layout(guard: &storage_runtime::Guard, t: &Transaction) -> Result<()> {
+fn require_layout(guard: &storage_runtime::Guard, installed_bytes: u64) -> Result<()> {
     let root = guard.root_descriptor()?;
     let root_id = subvolume::containing_identity(root.as_fd())?;
     for path in [
@@ -412,10 +434,8 @@ fn require_layout(guard: &storage_runtime::Guard, t: &Transaction) -> Result<()>
         }),
         "nested package tree mount",
     )?;
-    let needed = t
-        .add
-        .iter()
-        .try_fold(512 * MIB, |sum, a| sum.checked_add(a.installed_bytes))
+    let needed = installed_bytes
+        .checked_add(512 * MIB)
         .ok_or_else(|| Error("live update space overflow".into()))?;
     require(
         update_resources::available(root)? >= needed,
@@ -472,7 +492,12 @@ fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
     crate::update_apply_pending::entry()?;
     crate::signed_entry::enable::pending_entry()?;
     let idle = crate::transition_idle::Snapshot::online()?;
-    require_layout(&guard, t)?;
+    let installed_bytes = t
+        .add
+        .iter()
+        .try_fold(0u64, |sum, a| sum.checked_add(a.installed_bytes))
+        .ok_or_else(|| Error("live update space overflow".into()))?;
+    require_layout(&guard, installed_bytes)?;
     let live = inventory(root)?;
     let expected = transaction_state(t, &live)?;
     let databases = trust::databases(&t.repositories)?;
@@ -1144,6 +1169,7 @@ pub fn try_restore_point(id: &str, flavor: &str) -> Result<Value> {
     let lock = operation::lock()?;
     let guard = storage_runtime::Guard::observe()?;
     let state = State::open(false)?;
+    restore::idle(&state)?;
     let (record, _snapshot) = restore::point(&state, id)?;
     lock.recheck()?;
     guard.recheck()?;
