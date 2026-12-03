@@ -158,8 +158,48 @@ struct Signed {
     uki: PathBuf,
     options: String,
 }
-fn entry(text: &str, bios: bool) -> Result<(Vec<PathBuf>, Option<String>, Option<Signed>)> {
+
+#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum RootReference {
+    Path(String),
+    Id(u64),
+}
+
+fn root_options(options: &str) -> Result<RootReference> {
+    let flags = options
+        .split_whitespace()
+        .filter_map(|word| word.strip_prefix("rootflags="))
+        .collect::<Vec<_>>();
+    require(flags.len() == 1, "one explicit rootflags value required")?;
+    let ids = flags[0]
+        .split(',')
+        .filter_map(|flag| flag.strip_prefix("subvolid="))
+        .collect::<Vec<_>>();
+    if ids.is_empty() {
+        return crate::boot_options::subvolume_from_options(options).map(RootReference::Path);
+    }
+    require(
+        ids.len() == 1 && !flags[0].split(',').any(|flag| flag.starts_with("subvol=")),
+        "one unambiguous root subvolume binding required",
+    )?;
+    let id = ids[0]
+        .parse::<u64>()
+        .ok()
+        .filter(|id| *id != 0 && id.to_string() == ids[0])
+        .ok_or_else(|| Error("canonical numeric root subvolume required".into()))?;
+    Ok(RootReference::Id(id))
+}
+
+fn entry(text: &str, bios: bool) -> Result<(Vec<PathBuf>, Option<RootReference>, Option<Signed>)> {
     let fields = boot_entries::fields(text, bios)?;
+    if bios
+        && fields.is_empty()
+        && text.lines().next().is_some_and(|title| {
+            title.starts_with('/') && title.trim_start_matches('/').starts_with('+')
+        })
+    {
+        return Ok((Vec::new(), None, None));
+    }
     let known: &[&str] = if bios {
         &["protocol", "path", "module_path", "cmdline"]
     } else {
@@ -208,7 +248,7 @@ fn entry(text: &str, bios: bool) -> Result<(Vec<PathBuf>, Option<String>, Option
         .split_whitespace()
         .any(|word| word.starts_with("root=") || word.starts_with("rootflags="))
     {
-        Some(crate::boot_options::subvolume_from_options(options)?)
+        Some(root_options(options)?)
     } else {
         None
     };
@@ -236,7 +276,7 @@ fn entry(text: &str, bios: bool) -> Result<(Vec<PathBuf>, Option<String>, Option
 }
 /// Closed loader grammar shared with original online protection observations.
 /// This returns comparison data and cannot validate a signature or create an actor.
-pub(crate) fn root_reference(text: &str, bios: bool) -> Result<Option<String>> {
+pub(crate) fn root_reference(text: &str, bios: bool) -> Result<Option<RootReference>> {
     Ok(entry(text, bios)?.1)
 }
 fn signed_identity(signed: &Signed, kernel: &str, initrd: &str, pem: &[u8]) -> Result<()> {
@@ -251,7 +291,7 @@ fn signed_identity(signed: &Signed, kernel: &str, initrd: &str, pem: &[u8]) -> R
         "original signed UKI content/certificate/options binding differs",
     )
 }
-pub(crate) fn unmentioned(roots: &BTreeSet<String>, targets: &Value) -> Result<()> {
+pub(crate) fn unmentioned(roots: &BTreeSet<RootReference>, targets: &Value) -> Result<()> {
     let targets = targets
         .as_array()
         .filter(|v| (1..=64).contains(&v.len()))
@@ -261,11 +301,22 @@ pub(crate) fn unmentioned(roots: &BTreeSet<String>, targets: &Value) -> Result<(
         .ok_or_else(|| enzimos_platform::Error("missing element".into()))?["path"]
         .as_str()
         .ok_or_else(|| Error("original final root target path".into()))?;
-    for path in roots {
+    for reference in roots {
+        let mentioned = match reference {
+            RootReference::Path(path) => {
+                path == root
+                    || path.starts_with(&format!("{root}/"))
+                    || targets.iter().any(|row| row["path"] == *path)
+            }
+            RootReference::Id(id) => {
+                for row in targets {
+                    enzimos_platform::json::unsigned(&row["id"])?;
+                }
+                targets.iter().any(|row| row["id"] == *id)
+            }
+        };
         require(
-            path != root
-                && !path.starts_with(&format!("{root}/"))
-                && !targets.iter().any(|row| row["path"] == *path),
+            !mentioned,
             "original loader entry protects retirement target",
         )?;
     }
@@ -283,7 +334,7 @@ pub struct Loaders<'a, 's> {
     entries_mount: u64,
     members: BTreeMap<String, (Artifact, i32)>,
     assets: BTreeMap<PathBuf, (Artifact, i32)>,
-    roots: BTreeSet<String>,
+    roots: BTreeSet<RootReference>,
     bios_epoch: files::FileIdentity,
     bios_flags: i32,
     bios_body: Vec<u8>,
@@ -598,5 +649,33 @@ impl<'a, 's> Loaders<'a, 's> {
             json!({"whole_current_uefi_and_bios_entry_set_retained":true,"entries":self.members.len(),"assets":self.assets.len(),
             "signed_uki_entries_supported":true,"original_signed_ukis_verified":self.signed_verified,"private_signing_key_read":false,"historical_publication_loader_closure_verified":false,"execution_authorized":false}),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_entry_protects_its_numeric_root_without_blocking_unrelated_roots() {
+        let text = "title Preview\nlinux /vmlinuz-linux\ninitrd /initramfs-linux.img\noptions ro rootflags=compress=zstd,subvolid=321 enzimos.live-preview=1\n";
+        let roots = BTreeSet::from([root_reference(text, false).unwrap().unwrap()]);
+        let targets = json!([{"id":321,"path":"old-root/local"},{"id":300,"path":"old-root"}]);
+        assert!(unmentioned(&roots, &targets).is_err());
+        assert!(unmentioned(&roots, &json!([{"id":300,"path":"old-root"}])).is_ok());
+        assert!(unmentioned(&roots, &json!([{"path":"old-root"}])).is_err());
+        assert!(root_options("rootflags=subvolid=321,subvol=old-root").is_err());
+        assert!(root_options("rootflags=subvolid=321,subvolid=300").is_err());
+    }
+
+    #[test]
+    fn limine_restore_group_has_no_root_but_its_child_does() {
+        assert_eq!(root_reference("/+Restore points\n", true).unwrap(), None);
+        assert!(root_reference("/Unqualified entry\n", true).is_err());
+        let text = "//Linux\nprotocol: linux\npath: boot():/vmlinuz-linux\nmodule_path: boot():/initramfs-linux.img\ncmdline: rootflags=subvolid=321\n";
+        assert_eq!(
+            root_reference(text, true).unwrap(),
+            Some(RootReference::Id(321))
+        );
     }
 }
