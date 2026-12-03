@@ -243,6 +243,11 @@ pub(crate) fn retain_interrupted_uki(
     )?;
     let sources = &record["sources"];
     json::fields(sources, "kernel initrd options_sha256 owner")?;
+    let certificate = crate::recovery_records::text(owner, "certificate_sha256")?;
+    crate::identity::sha(certificate)?;
+    // The signing attempt may have run before the control volume was
+    // remounted. Keep its temporary files for diagnosis and authorize any
+    // new signing against the current owner and source descriptors.
     require(
         record["phase"] == "prepared"
             && record["output_sha256"].is_null()
@@ -251,7 +256,7 @@ pub(crate) fn retain_interrupted_uki(
             && sources["initrd"]["path"] == value!(initrd.path)
             && sources["initrd"]["sha256"] == initrd.sha
             && sources["options_sha256"] == json::sha256(options.as_bytes())
-            && sources["owner"] == *owner,
+            && sources["owner"]["certificate_sha256"].as_str() == Some(certificate),
         "interrupted signing does not belong to this recovery image",
     )?;
     authorize()?;
