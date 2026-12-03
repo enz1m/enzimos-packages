@@ -12,6 +12,10 @@ fn run() -> Result<()> {
         [action] if action == "reconcile" => enzimos_policy::live_update::reconcile()?,
         [action] if action == "status" => enzimos_policy::live_update::status()?,
         [action] if action == "settings" => enzimos_policy::live_update::settings_view()?,
+        [action] if action == "recovery-default-root" => {
+            println!("{}", enzimos_policy::graphical_recovery::boot_default_root()?);
+            return Ok(());
+        }
         [action] if action == "prune-restore-points" => {
             enzimos_policy::live_update::prune_restore_points()?
         }

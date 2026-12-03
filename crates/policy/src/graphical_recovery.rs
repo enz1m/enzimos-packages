@@ -11,7 +11,7 @@ use crate::{
 };
 use enzimos_platform::{Error, Result, files, json, mount_identity, require};
 use serde_json::{Value, json as value};
-use std::{fs::File, os::fd::AsFd, path::Path, time::Duration};
+use std::{collections::BTreeMap, fs::File, os::fd::AsFd, path::Path, time::Duration};
 
 const BOOT_ESP: &str = "/run/enzimos-recovery-env/esp";
 const INSTALLED: &str = "/run/enzimos-installed/root";
@@ -228,7 +228,7 @@ impl Attached {
     }
 }
 
-fn default_entry(volume: &Volume) -> Result<Value> {
+fn default_fields(volume: &Volume) -> Result<BTreeMap<String, String>> {
     let read = |path: &str| -> Result<String> {
         let artifact = volume.artifact(Path::new(path), boot_entries::MAX_TEXT as u64)?;
         let body = files::read_file(&artifact.file, boot_entries::MAX_TEXT, Some(0), true)?;
@@ -236,9 +236,37 @@ fn default_entry(volume: &Volume) -> Result<Value> {
         String::from_utf8(body).map_err(|_| Error("graphical recovery loader text encoding".into()))
     };
     let name = crate::loader_default::observed_entry(volume)?;
-    let entry = boot_entries::fields(&read(&format!("loader/entries/{name}"))?, false)?;
+    boot_entries::fields(&read(&format!("loader/entries/{name}"))?, false)
+}
+
+fn default_entry(volume: &Volume) -> Result<Value> {
+    let entry = default_fields(volume)?;
     crate::signed_entry::verify(&entry)?;
     Ok(value!(entry))
+}
+
+/// Root to mount read-only before loading the installed administrators.
+///
+/// # Errors
+/// Refuses outside the graphical RAM environment or without a named root on its ESP.
+pub fn boot_default_root() -> Result<String> {
+    operation::root_only()?;
+    require_profile()?;
+    let volume = Volume::observe()?;
+    let esp = files::directory(Path::new(BOOT_ESP), Some(0))?;
+    let mounted = mount_view("/boot", &volume.directory, "vfat", "/", true)?;
+    let origin = mount_view(BOOT_ESP, &esp, "vfat", "/", true)?;
+    require(
+        (mounted.major, mounted.minor) == (origin.major, origin.minor),
+        "mounted ESP differs from recovery boot ESP",
+    )?;
+    let fields = default_fields(&volume)?;
+    let options = fields
+        .get("options")
+        .ok_or_else(|| Error("recovery boot default has no kernel options".into()))?;
+    let root = boot_options::subvolume_from_options(options)?;
+    volume.recheck()?;
+    Ok(root)
 }
 
 fn selection_path(source: &Value, filesystem: &str) -> Result<(File, std::path::PathBuf)> {
