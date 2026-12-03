@@ -394,6 +394,7 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
     let api = Api::new(authority, store, std::sync::Arc::clone(&provider))
         .with_history(history)
         .with_setup(setup);
+    let jobs = std::sync::Arc::clone(&api.jobs);
     let service = tokio::spawn(system_service::serve(stream, api, Duration::from_secs(60)));
     let caller = Builder::address(address.as_str())
         .unwrap()
@@ -596,17 +597,12 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
     state.locked.store(true, Ordering::SeqCst);
     provider.hold.store(false, Ordering::SeqCst);
     tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let bytes =
-                std::fs::read(temp.path().join("setup").join(format!("{setup_id}.json"))).unwrap();
-            if serde_json::from_slice::<Value>(&bytes).unwrap()["state"] == "uncertain" {
-                break;
-            }
+        while jobs.active() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .unwrap();
+    .expect("backup setup worker did not release its permit");
     state.locked.store(false, Ordering::SeqCst);
     let duplicate: String = proxy
         .call("BackupSetupControl", &setup_request("plan", Value::Null))
