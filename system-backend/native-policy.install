@@ -1,2 +1,14 @@
 # SPDX-License-Identifier: MIT
-# The build harness uses this fixed filename; this package has no activation hook.
+post_upgrade() {
+  if systemctl is-active --quiet enzimos-live-update.service; then
+    # Keep the transaction worker running until it records the update result.
+    systemd-run --quiet --no-block --collect --unit=enzimos-system-backend-refresh \
+      --property=Type=oneshot --property=TimeoutStartSec=20min \
+      /usr/bin/bash -c '
+        while systemctl is-active --quiet enzimos-live-update.service; do
+          sleep 1
+        done
+        exec systemctl try-restart enzimos-system-backend.service
+      '
+  fi
+}
