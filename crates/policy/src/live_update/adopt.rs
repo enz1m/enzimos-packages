@@ -177,6 +177,23 @@ fn finish_legacy_retirements(guard: &storage_runtime::Guard, lock: &files::Lock)
     )
 }
 
+fn retain_legacy(guard: &storage_runtime::Guard, lock: &files::Lock) {
+    let mut authorize = || {
+        guard.recheck()?;
+        lock.recheck()
+    };
+    match crate::generation_retention::retain_locked(guard, lock, &mut authorize) {
+        Ok(result) => eprintln!(
+            "live update switch: retired {} earlier generations",
+            result["retired"].as_array().map_or(0, Vec::len)
+        ),
+        Err(error) => eprintln!("live update switch: earlier generations kept: {error}"),
+    }
+    if let Err(error) = crate::root_retirement_auto::retain_locked(guard, lock, &mut authorize) {
+        eprintln!("live update switch: earlier roots kept: {error}");
+    }
+}
+
 fn discard_interrupted(lock: &files::Lock) -> Result<()> {
     if let Some(interrupted) = crate::update_interruption::review_locked(lock)? {
         let discarded =
@@ -251,6 +268,9 @@ pub fn adopt(authorized: bool) -> Result<Value> {
         if let Err((reason, detail)) = eligible(&guard)? {
             return deferred(&state, reason, detail);
         }
+        // Nothing runs the staged updater's cleanup after the switch. Let it
+        // retire generations beyond its newest pair once, freeing boot space.
+        retain_legacy(&guard, &lock);
         guard.recheck()?;
         lock.recheck()?;
         write_marker()?;

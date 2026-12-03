@@ -41,7 +41,12 @@ fn predicted(names: &[&str]) -> Value {
     if names.iter().any(|name| {
         matches!(
             *name,
-            "enzui-desktop" | "enzimos-desktop-runtime" | "enz-hyprland" | "mesa"
+            "enzui-desktop"
+                | "enzimos-desktop-runtime"
+                | "enz-hyprland"
+                | "mesa"
+                | "enzimos-agent-harness"
+                | "enzimos-ai-broker"
         ) || name.starts_with("xdg-desktop-portal")
     }) {
         return value!({"action":"sign-out","reason":"desktop"});

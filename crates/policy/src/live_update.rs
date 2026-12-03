@@ -470,6 +470,48 @@ fn require_layout(guard: &storage_runtime::Guard, installed_bytes: u64) -> Resul
     )
 }
 
+/// Installed paths of long-running session components: the desktop runtime,
+/// compositor, portals, graphics drivers, agent harness, on-device AI broker
+/// and user units. A running session keeps the replaced executables, and the
+/// AI broker refuses peers whose executable no longer matches the installed
+/// one, so such an update finishes with a sign-out.
+const SESSION_PATHS: [&str; 10] = [
+    "usr/lib/enzui/",
+    "usr/share/enzui/",
+    "usr/bin/enzui-",
+    "usr/bin/enz-hyprland",
+    "usr/bin/Hyprland",
+    "usr/lib/xdg-desktop-portal",
+    "usr/lib/dri/",
+    "usr/bin/enzimos-agent-harness",
+    "usr/lib/enzimos-ai/",
+    "usr/lib/systemd/user/",
+];
+
+/// The `%FILES%` section of a local Pacman database entry.
+fn listed_files(desc: &str) -> impl Iterator<Item = &str> {
+    desc.lines()
+        .skip_while(|line| *line != "%FILES%")
+        .skip(1)
+        .take_while(|line| !line.is_empty())
+}
+
+fn touches_session(files: &str) -> bool {
+    listed_files(files).any(|path| SESSION_PATHS.iter().any(|prefix| path.starts_with(prefix)))
+}
+
+/// Whether the committed packages install session components.
+fn session_changed(t: &Transaction) -> bool {
+    t.add.iter().any(|a| {
+        let path = Path::new("/var/lib/pacman/local")
+            .join(format!("{}-{}", a.name, a.version))
+            .join("files");
+        files::read(&path, 32 * MIB as usize, Some(0), true)
+            .ok()
+            .is_some_and(|bytes| touches_session(&String::from_utf8_lossy(&bytes)))
+    })
+}
+
 fn affected(t: &Transaction) -> u64 {
     t.add
         .iter()
@@ -712,6 +754,9 @@ fn transition(t: &Transaction, state: &State, action: &str, lock: files::Lock) -
         return Err(Error(
             "live transaction needs repair or a verified restore".into(),
         ));
+    }
+    if session_changed(t) {
+        r["affected"] = value!(json::unsigned(&r["affected"])? | 2);
     }
     r["phase"] = value!("packages-observed");
     state.write(CURRENT, &r)?;
@@ -1012,6 +1057,7 @@ pub fn reconcile() -> Result<Value> {
     crate::recovery_bootstrap::protect_credentials()?;
     let operation_lock = operation::lock_for_live_update()?;
     let guard = storage_runtime::Guard::observe()?;
+    release_interrupted_lock(&guard)?;
     // Own the normal Pacman lock while inspecting the previous transaction.
     // Creating it is nonblocking, so the opposite ordering cannot deadlock.
     let mut pacman_lock = crate::pacman_lock::PacmanLock::acquire()?;
@@ -1089,6 +1135,34 @@ pub fn reconcile() -> Result<Value> {
     status()
 }
 
+/// The Pacman lock of a transaction interrupted in an earlier boot. The
+/// record names the lock's inode in this root, and its owner cannot outlive
+/// that boot, so the lock is proven stale rather than merely old. Btrfs
+/// assigns device numbers per boot, so only the root identity and inode count.
+fn release_interrupted_lock(guard: &storage_runtime::Guard) -> Result<()> {
+    if !lock_present()? {
+        return Ok(());
+    }
+    let Some(state) = State::optional()? else {
+        return Ok(());
+    };
+    let Some(record) = state.read(CURRENT, LIMIT)?.filter(pending) else {
+        return Ok(());
+    };
+    let held = fs::symlink_metadata(LOCK)?;
+    if record["boot_id"] != operation::boot_id()?
+        && record["root"]["uuid"] == guard.backup_root_binding()?["root"]["uuid"]
+        && record["lock"]["inode"] == held.ino()
+        && held.is_file()
+        && held.uid() == 0
+        && held.nlink() == 1
+        && held.len() == 0
+    {
+        fs::remove_file(LOCK)?;
+    }
+    Ok(())
+}
+
 /// Build boot inputs for [`reconcile`] in a private mount namespace where the
 /// running kernel's retained module and firmware view is detached.
 ///
@@ -1102,6 +1176,8 @@ pub fn reconcile() -> Result<Value> {
 pub fn stage_boot(target: &str) -> Result<()> {
     operation::root_only()?;
     require(enabled()?, "managed live update mode disabled")?;
+    // Signed boot inputs read the owner credentials.
+    crate::recovery_bootstrap::protect_credentials()?;
     let target = Path::new(target);
     require(
         target.parent() == Some(Path::new(operation::STATE))
@@ -1440,6 +1516,18 @@ mod tests {
         let rows = enzimos_platform::mountinfo::parse(&row("/home")).unwrap();
         assert!(!running_view_retained(&rows));
         assert_eq!(RESTART_FIRST, "Restart to finish the previous update first");
+    }
+
+    #[test]
+    fn session_components_finish_with_a_sign_out() {
+        let desc = |path: &str| format!("%FILES%\nusr/\n{path}\n\n%BACKUP%\nusr/lib/enzui/x\n");
+        assert!(touches_session(&desc("usr/lib/enzui/bin/enzui-settings")));
+        assert!(touches_session(&desc("usr/bin/enzimos-agent-harness")));
+        assert!(touches_session(&desc(
+            "usr/lib/enzimos-ai/enzimos-ai-broker"
+        )));
+        assert!(!touches_session(&desc("usr/share/zoneinfo/UTC")));
+        assert!(!touches_session("%BACKUP%\nusr/lib/enzui/x\n"));
     }
 
     #[test]
