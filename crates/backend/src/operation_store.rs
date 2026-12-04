@@ -413,8 +413,10 @@ impl<G: Fn() -> Result<()>> Store<G> {
     pub(crate) fn update_in_progress(&self) -> Result<bool> {
         self.recheck_all()?;
         Ok(self.epochs.values().any(|entry| {
-            entry.body["operation"] == "update-apply"
-                && matches!(entry.body["state"].as_str(), Some("queued" | "running"))
+            let update = entry.body["operation"] == "update-apply";
+            #[cfg(feature = "update-worker")]
+            let update = update || interrupted_update::depthcharge_live(&entry.body);
+            update && matches!(entry.body["state"].as_str(), Some("queued" | "running"))
         }))
     }
     pub fn status(&self, id: &str, uid: u32) -> Result<Value> {
