@@ -92,6 +92,7 @@ pub struct Api<P> {
     calls: Arc<tokio::sync::Semaphore>,
     history: Option<super::history_jobs::Ledger>,
     setup: Option<super::backup_setup_jobs::Ledger>,
+    light_bar: Option<Arc<light_bar::LightBar>>,
 }
 impl Api<Native> {
     /// Open the production handler with its native provider and job stores.
@@ -125,11 +126,41 @@ impl Api<Native> {
             &Path::new(enzimos_policy::operation::CONTROL).join("backend-backup-setup"),
             setup_guard,
         )?;
-        Ok(
-            Self::new(Authority::new(connection).await?, store, provider)
-                .with_history(history)
-                .with_setup(setup),
-        )
+        let mut api = Self::new(Authority::new(connection).await?, store, provider)
+            .with_history(history)
+            .with_setup(setup);
+        api.light_bar = light_bar::LightBar::detect().map(Arc::new);
+        Ok(api)
+    }
+    /// Serve the production backend, restoring the light bar on shutdown.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the service cannot hold its bus connection or
+    /// register for termination on light bar hardware.
+    pub async fn serve(self, stream: zbus::MessageStream, idle: std::time::Duration) -> Result<()> {
+        let light_bar = self.light_bar.clone();
+        let authority = self.authority.clone();
+        let serving = crate::system_service::serve(stream, self, idle);
+        let Some(bar) = light_bar else {
+            return serving.await;
+        };
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let watch = async {
+            if let Err(error) = bar.watch(&authority).await {
+                eprintln!("enzimos-system-backend: light bar watch: {error}");
+                bar.stop();
+            }
+            std::future::pending::<()>().await;
+        };
+        let result = tokio::select! {
+            result = serving => result,
+            _ = terminate.recv() => Ok(()),
+            () = watch => Ok(()),
+        };
+        bar.stop();
+        result
     }
 }
 impl<P: Provider> Api<P> {
@@ -146,6 +177,7 @@ impl<P: Provider> Api<P> {
             calls: Arc::new(tokio::sync::Semaphore::new(8)),
             history: None,
             setup: None,
+            light_bar: None,
         }
     }
     pub(crate) fn with_history(
@@ -189,6 +221,7 @@ impl<P: Provider> Api<P> {
         }
         json!({"schema":1,"deployment":"dbus-activated",
             "queries":queries,"operations":operations,"live_updates":live,
+            "light_bar":self.light_bar.is_some(),
             "arbitrary_command_or_path":false,"long_jobs":"server-made reviewed plans; uncertain results never replay",
             "durable_jobs":"owner UID bound; completed deduplicated; uncertain never replayed",
             "cancellation":"no cancellation after backend entry; disconnect is not rollback",
@@ -439,6 +472,7 @@ impl<P: Provider> Handler for Api<P> {
             "BackupRemoteShare" | "BackupRemoteShareSetup" => self.remote_share(call).await,
             "DiskUnlock" => self.disk_unlock(call).await,
             "LoginAppearance" => self.appearance(call).await,
+            "LightBar" => self.light_bar(call).await,
             _ => Err(Error("operation-unavailable".into())),
         }
     }
@@ -454,6 +488,8 @@ impl<P: Provider> Handler for Api<P> {
 mod appearance;
 #[path = "system_disk_unlock.rs"]
 mod disk_unlock;
+#[path = "system_light_bar.rs"]
+mod light_bar;
 #[path = "system_recovery.rs"]
 mod recovery;
 #[path = "system_remote_share.rs"]

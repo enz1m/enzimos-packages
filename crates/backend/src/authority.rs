@@ -246,6 +246,30 @@ impl Authority {
     ) -> Result<Proxy<'a>> {
         bounded(Proxy::new(&self.connection, owner, path, interface), 2).await
     }
+    pub(crate) async fn logind_manager(&self) -> Result<Proxy<'_>> {
+        self.proxy(
+            self.login_owner.as_str(),
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+        )
+        .await
+    }
+
+    pub(crate) async fn logind_manager_property(&self, name: &str) -> Result<bool> {
+        let proxy = self
+            .proxy(
+                self.login_owner.as_str(),
+                "/org/freedesktop/login1",
+                "org.freedesktop.DBus.Properties",
+            )
+            .await?;
+        let value: OwnedValue = bounded(
+            proxy.call("Get", &("org.freedesktop.login1.Manager", name)),
+            2,
+        )
+        .await?;
+        bool::try_from(value).map_err(|_| refused())
+    }
     async fn properties(&self, path: &str, interface: &str) -> Result<Properties> {
         let proxy = self
             .proxy(

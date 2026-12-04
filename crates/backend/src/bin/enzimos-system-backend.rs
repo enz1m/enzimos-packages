@@ -183,8 +183,7 @@ fn execute() -> enzimos_platform::Result<i32> {
             .await
             .map_err(|_| Error("backend-service-bus-unavailable".into()))?
             .map_err(|_| Error("backend-service-bus-unavailable".into()))?;
-            enzimos_system_backend::system_service::serve(stream, api, Duration::from_secs(60))
-                .await
+            api.serve(stream, Duration::from_secs(60)).await
         })
         .map(|()| 0)
 }

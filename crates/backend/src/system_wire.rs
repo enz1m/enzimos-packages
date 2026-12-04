@@ -144,6 +144,7 @@ pub fn call(
         | "Job"
         | "Operation"
         | "Query"
+        | "LightBar"
         | "InspectBackgroundBroker"
         | "BackupSetupControl"
         | "BackupRecoveryExport"
@@ -382,6 +383,9 @@ pub fn public_failure(e: &Error) -> &'static str {
         "disk-tpm-locked-out",
         "disk-tpm-restart-required",
         "login-appearance-invalid",
+        "light-bar-invalid",
+        "light-bar-unavailable",
+        "light-bar-write-failed",
         "login-appearance-public-consent-required",
         "login-image-invalid",
         "login-image-input-refused",

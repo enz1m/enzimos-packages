@@ -30,6 +30,22 @@ struct State {
 struct Login;
 #[zbus::interface(name = "org.freedesktop.login1.Manager")]
 impl Login {
+    #[zbus(property)]
+    fn lid_closed(&self) -> bool {
+        false
+    }
+
+    #[zbus(property)]
+    fn preparing_for_sleep(&self) -> bool {
+        false
+    }
+
+    fn inhibit(&self, what: &str, _who: &str, _why: &str, mode: &str) -> zbus::zvariant::OwnedFd {
+        assert_eq!((what, mode), ("sleep", "delay"));
+        let fd: std::os::fd::OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        fd.into()
+    }
+
     #[zbus(name = "GetSessionByPID")]
     fn session(&self, pid: u32) -> OwnedObjectPath {
         assert_eq!(pid, std::process::id());
@@ -102,6 +118,7 @@ impl Policy {
                 | "org.enzimos.system.backup-remote-check"
                 | "org.enzimos.system.backup-export"
                 | "org.enzimos.system.backup-confirm-copy"
+                | "org.enzimos.system.light-bar"
         ));
         assert!(details.is_empty() && flags <= 1 && !id.is_empty());
         self.0.actions.lock().unwrap().push((action.into(), flags));
@@ -391,9 +408,18 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
     )
     .unwrap();
     let approval_authority = authority.clone();
-    let api = Api::new(authority, store, std::sync::Arc::clone(&provider))
+    let mut api = Api::new(authority, store, std::sync::Arc::clone(&provider))
         .with_history(history)
         .with_setup(setup);
+    let ec = temp.path().join("ec");
+    std::fs::create_dir(&ec).unwrap();
+    let light_bar = Arc::new(light_bar::LightBar::for_bar(&ec));
+    let watch = tokio::spawn({
+        let light_bar = Arc::clone(&light_bar);
+        let authority = approval_authority.clone();
+        async move { light_bar.watch(&authority).await }
+    });
+    api.light_bar = Some(Arc::clone(&light_bar));
     let jobs = std::sync::Arc::clone(&api.jobs);
     let service = tokio::spawn(system_service::serve(stream, api, Duration::from_secs(60)));
     let caller = Builder::address(address.as_str())
@@ -416,6 +442,59 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
     let proxy = Proxy::new(&caller, wire::BUS, wire::PATH, wire::BUS)
         .await
         .unwrap();
+    let brightness = || std::fs::read_to_string(ec.join("brightness")).unwrap_or_default();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while brightness() != "255\n" {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("restore firmware white on start");
+    let frame =
+        r#"{"frame":{"brightness":64,"segments":[[0,0,255],[0,0,255],[0,0,255],[0,0,255]]}}"#;
+    state.locked.store(true, Ordering::SeqCst);
+    assert!(
+        proxy
+            .call::<_, _, String>("LightBar", &frame)
+            .await
+            .is_err()
+    );
+    assert_eq!(brightness(), "255\n");
+    state.locked.store(false, Ordering::SeqCst);
+    let response: String = proxy.call("LightBar", &frame).await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&response).unwrap()["status"],
+        "applied"
+    );
+    assert_eq!(brightness(), "64\n");
+    login
+        .emit_signal(
+            None::<&str>,
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+            "PrepareForSleep",
+            &true,
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while brightness() != "255\n" {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("restore firmware white before sleep");
+    let response: String = proxy.call("LightBar", &frame).await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&response).unwrap()["status"],
+        "paused"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ec.join("userspace_control")).unwrap(),
+        "0\n"
+    );
+    watch.abort();
+    light_bar.stop();
     let sender = caller.unique_name().unwrap().as_str();
     let peer = approval_authority
         .authorize(
