@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 //! Apply to a private bootable snapshot. Its predecessor stays selectable throughout.
 use crate::{
-    boot_entries, boot_options,
+    boot_entries,
+    boot_management::{self, Management},
+    boot_options,
     boot_volume::Volume,
     catalog, fallback, generation_publish_runtime, generation_stage, migration, operation,
     rolling_update::{self, Check, DESKTOP, MIGRATION_TRANSACTION, Source, TRANSACTION},
@@ -15,7 +17,10 @@ use enzimos_platform::{Error, Result, files, json, process, require, stream_copy
 use serde_json::{Value, json as value};
 use std::{
     fs,
-    os::{fd::AsFd, unix::fs::PermissionsExt},
+    os::{
+        fd::AsFd,
+        unix::fs::{MetadataExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -330,10 +335,12 @@ pub fn review(_lock: &files::Lock) -> Result<Value> {
     } else {
         review
     };
-    Ok(
-        value!({"schema":1,"source":source.name(),"boot_id":boot_id,"storage":guard.configuration,
-        "rolling_review":rolling_review}),
-    )
+    let mut observation = value!({"schema":1,"source":source.name(),"boot_id":boot_id,"storage":guard.configuration,
+        "rolling_review":rolling_review});
+    if boot_management::observe()? == Management::Depthcharge {
+        observation["boot_management"] = value!("depthcharge-android-v4");
+    }
+    Ok(observation)
 }
 
 /// Construct a rolling review that fits in a durable Settings job record.
@@ -388,7 +395,7 @@ fn open_cache() -> Result<tempfile::TempDir> {
     Ok(staging)
 }
 
-fn download(check: &Check, cache: &Path) -> Result<Value> {
+fn download(check: &Check, cache: &Path, management: Management) -> Result<Value> {
     let expected = cache
         .parent()
         .ok_or_else(|| Error("rolling cache directory".into()))?;
@@ -423,7 +430,20 @@ fn download(check: &Check, cache: &Path) -> Result<Value> {
             "duplicate rolling archive",
         )?;
     }
-    let mut kernels = update_plan::installed_kernels()?;
+    let mut kernels = if management == Management::Depthcharge {
+        let listing = operation::query(
+            "/usr/bin/pacman",
+            &["-Qlq", "linux"],
+            Duration::from_secs(30),
+            MAX,
+            &[0],
+        )?;
+        value!({"linux": update_plan::kernel_listing(
+            std::str::from_utf8(&listing).map_err(|_| Error("kernel listing encoding".into()))?,
+        )?})
+    } else {
+        update_plan::installed_kernels()?
+    };
     for pkg in json::array(&check.review["packages"])? {
         let package = text(pkg, "name")?;
         let archive = archives.remove(text(pkg, "sha256")?).ok_or_else(|| {
@@ -432,6 +452,10 @@ fn download(check: &Check, cache: &Path) -> Result<Value> {
             ))
         })?;
         if matches!(package, "linux" | "linux-lts") {
+            require(
+                management == Management::Existing || package == "linux",
+                "depthcharge updates support the managed linux kernel",
+            )?;
             kernels[package] = value!(crate::package_archive::kernel_release(&archive, package)?);
         }
     }
@@ -553,6 +577,10 @@ fn run_worker(
         "--chdir",
         "/",
     ];
+    let stage = work.with_file_name("boot");
+    if stage.join("request.json").is_file() {
+        args.extend(["--bind", path(&stage)?, "/run/enzimos-lapis-stage"]);
+    }
     // Pacman changes file ownership, sets file capabilities and chroots for
     // hooks. Keep those privileges inside the stage and leave mount authority
     // and block-device access outside.
@@ -938,6 +966,7 @@ fn prepare_generation(
         }
         Ok(())
     })?;
+    let management = boot_management::observe()?;
     let name = text(&captured, "subvolume")?;
     files::directory(Path::new(operation::STATE), Some(0))?;
     let work = tempfile::Builder::new()
@@ -967,9 +996,30 @@ fn prepare_generation(
     std::os::unix::fs::symlink("/dev/null", inputs.join("36-systemd-modules-load.hook"))?;
 
     let mut target = MountedRoot::mount(guard, name, &observed_birth)?;
+    if management == Management::Depthcharge {
+        files::atomic(
+            &boot.join("request.json"),
+            &json::canonical(&value!({
+                "root":name,
+                "root_device":fs::metadata(&target.path)?.dev(),
+                "live_device":fs::metadata("/")?.dev(),
+            }))?,
+            0o600,
+            Some(0),
+            false,
+        )?;
+    }
     let staged = (|| {
         let root = files::directory(&target.path, Some(0))?;
-        let owner = crate::secure_owner_source::Owner::observe()?;
+        let owner = if management == Management::Depthcharge {
+            require(
+                !crate::secure_boot::configured()?,
+                "EFI signing policy on a depthcharge installation",
+            )?;
+            None
+        } else {
+            Some(crate::secure_owner_source::Owner::observe()?)
+        };
         let previous = generation_stage::inventory(&root)?;
         require(
             json::sha256(previous.as_bytes()) == check.review["inventory_sha256"],
@@ -1038,27 +1088,67 @@ fn prepare_generation(
             migration::finish(&target.path, &owners(&mut checkpoint)?, adoption)?;
             config.install(&target.path)?;
         }
-        let kernels = observe_kernels(&target.path, cache, &inputs, &mut checkpoint)?;
-        require(
-            kernels == *expected_kernels,
-            "staged kernels differ from reviewed archives",
-        )?;
-        owner.recheck()?;
-        if let Some(material) = owner.material() {
-            crate::secure_modules::sign_installed(&root, &kernels, material, &mut || {
-                checkpoint()?;
-                owner.recheck()
-            })?;
-        }
-        stage_boot(
-            &target.path,
-            &boot,
-            cache,
-            &inputs,
-            &kernels,
-            &mut checkpoint,
-        )?;
-        owner.recheck()?;
+        let kernels = if let Some(owner) = owner {
+            let kernels = observe_kernels(&target.path, cache, &inputs, &mut checkpoint)?;
+            require(
+                kernels == *expected_kernels,
+                "staged kernels differ from reviewed archives",
+            )?;
+            owner.recheck()?;
+            if let Some(material) = owner.material() {
+                crate::secure_modules::sign_installed(&root, &kernels, material, &mut || {
+                    checkpoint()?;
+                    owner.recheck()
+                })?;
+            }
+            stage_boot(
+                &target.path,
+                &boot,
+                cache,
+                &inputs,
+                &kernels,
+                &mut checkpoint,
+            )?;
+            owner.recheck()?;
+            kernels
+        } else {
+            let listing = run_worker(
+                &target.path,
+                cache,
+                &inputs,
+                &["/usr/bin/pacman", "-Qlq", "linux"],
+                &mut checkpoint,
+            )?;
+            let release = update_plan::kernel_listing(
+                std::str::from_utf8(&listing)
+                    .map_err(|_| Error("staged depthcharge kernel listing encoding".into()))?,
+            )?;
+            let kernels = value!({"linux":release});
+            require(
+                kernels == *expected_kernels,
+                "staged depthcharge kernel differs from review",
+            )?;
+            // Even a transaction that does not trigger a boot-input hook needs a boot set
+            // pointing to the new root. Reuse an existing post-hook result when present.
+            if !boot.join("boot.json").is_file() {
+                run_worker(
+                    &target.path,
+                    cache,
+                    &inputs,
+                    &[boot_management::STAGER, "post"],
+                    &mut checkpoint,
+                )?;
+            }
+            let boot_manifest = json::decode(
+                &files::read(&boot.join("boot.json"), 8192, Some(0), true)?,
+                8192,
+            )?;
+            require(
+                boot_manifest["kernel_release"] == kernels["linux"],
+                "staged boot manifest differs from the reviewed kernel",
+            )?;
+            kernels
+        };
         subvolume::sync(root.as_fd())?;
         Ok::<_, Error>(kernels)
     })();
@@ -1083,6 +1173,52 @@ struct PreparedGeneration {
 }
 
 impl PreparedGeneration {
+    fn publish_depthcharge(
+        &self,
+        id: &str,
+        guard: &Guard,
+        lock: &files::Lock,
+        authorize: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Value> {
+        let generation = id
+            .strip_prefix("api-")
+            .ok_or_else(|| Error("depthcharge update job identity".into()))?;
+        require(
+            self.name == format!("enzimos-old-{id}"),
+            "depthcharge root identity",
+        )?;
+        let mut mounted = MountedRoot::mount(guard, &self.name, &self.root)?;
+        let result = boot_management::publisher(
+            &[
+                "publish",
+                path(&mounted.path)?,
+                &self.name,
+                path(&self.boot)?,
+            ],
+            &mut || {
+                authorize()?;
+                lock.recheck()?;
+                guard.recheck()
+            },
+        );
+        let close = mounted.close();
+        let publication = result?;
+        if let Err(error) = close {
+            eprintln!(
+                "depthcharge update published; staging mount cleanup: {}",
+                error.0
+            );
+        }
+        require(
+            publication["generation"] == generation
+                && publication["status"] == "prepared-not-rebooted"
+                && publication["reboot_requested"] == false
+                && publication["activation"]["action"] == "restart",
+            "unexpected depthcharge publication result",
+        )?;
+        Ok(publication)
+    }
+
     fn publish(
         self,
         id: &str,
@@ -1210,6 +1346,26 @@ pub fn apply(
     if review_for_job(lock)? != expected {
         return Ok(unchanged(id, "review-changed"));
     }
+    let management = boot_management::observe()?;
+    if management == Management::Depthcharge {
+        require(
+            expected["source"] == "rolling",
+            "depthcharge requires the reviewed rolling source",
+        )?;
+        require(
+            id.strip_prefix("api-").is_some_and(|id| {
+                id.len() == 32
+                    && id
+                        .bytes()
+                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            }),
+            "depthcharge update requires a Settings job identifier",
+        )?;
+        boot_management::publisher(&["preflight"], &mut || {
+            authorize()?;
+            lock.recheck()
+        })?;
+    }
     progress("capturing")?;
     // An earlier attempt that stopped part way blocks every transition. The
     // same administrator approval that installs updates discards it first.
@@ -1251,7 +1407,9 @@ pub fn apply(
     if check.review["status"] == "up-to-date" {
         return Ok(unchanged(id, "up-to-date-no-new-generation"));
     }
-    if let Some(request) = id.strip_prefix("api-") {
+    if management == Management::Existing
+        && let Some(request) = id.strip_prefix("api-")
+    {
         let _own = crate::boot_backend_references::OwnUpdate::enter(request)?;
         crate::generation_retention::before_update_locked(lock, authorize);
     }
@@ -1262,29 +1420,35 @@ pub fn apply(
     let guard = &snapshot.guard;
     // Only a completed stage can reach publication. It adds entries without
     // rebinding the original root, so the original entry stays available.
-    let volume = Volume::observe()?;
-    volume.writable()?;
-    if let Err(error) = crate::rolling_boot::predecessor(
-        text(&guard.configuration, "root_subvol")?,
-        &volume,
-        &root_rebind_boot::texts(&volume)?,
-    ) {
-        return failed_before_publication(id, &error);
-    }
-    let catalog = catalog::Transaction::begin()?;
-    if json::object(&catalog.data["generations"])?.len() + 2
-        > crate::update_resources::BOOT_GENERATIONS
-    {
-        // Nothing has changed yet. Settings explains this code; the daily
-        // retention retires older generations once nothing protects them.
+    if management == Management::Depthcharge {
+        eprintln!(
+            "depthcharge update: skip EFI boot volume, loader entries and recovery publication"
+        );
+    } else {
+        let volume = Volume::observe()?;
+        volume.writable()?;
+        if let Err(error) = crate::rolling_boot::predecessor(
+            text(&guard.configuration, "root_subvol")?,
+            &volume,
+            &root_rebind_boot::texts(&volume)?,
+        ) {
+            return failed_before_publication(id, &error);
+        }
+        let catalog = catalog::Transaction::begin()?;
+        if json::object(&catalog.data["generations"])?.len() + 2
+            > crate::update_resources::BOOT_GENERATIONS
+        {
+            // Nothing has changed yet. Settings explains this code; the daily
+            // retention retires older generations once nothing protects them.
+            catalog.recheck()?;
+            return failed_before_publication(id, &Error(BOOT_GENERATIONS_FULL.into()));
+        }
+        root_rebind_boot::generations(&volume, &catalog.data)?;
         catalog.recheck()?;
-        return failed_before_publication(id, &Error(BOOT_GENERATIONS_FULL.into()));
+        drop(catalog);
     }
-    root_rebind_boot::generations(&volume, &catalog.data)?;
-    catalog.recheck()?;
-    drop(catalog);
     let cache = open_cache()?;
-    let kernels = match download(&check, cache.path()) {
+    let kernels = match download(&check, cache.path(), management) {
         Ok(kernels) => kernels,
         Err(error) => return stage_failed(id, error),
     };
@@ -1315,15 +1479,23 @@ pub fn apply(
         json::sha256(rolling_update::inventory()?.as_bytes()) == check.review["inventory_sha256"],
         "installed package inventory changed before rolling publication",
     )?;
-    retain_predecessor(
-        id,
-        guard,
-        &check.review["inventory_sha256"],
-        Some(&staged.boot),
-        lock,
-        authorize,
+    require(
+        boot_management::observe()? == management,
+        "boot management capability changed",
     )?;
-    let publication = staged.publish(id, guard, lock, authorize)?;
+    let publication = if management == Management::Depthcharge {
+        staged.publish_depthcharge(id, guard, lock, authorize)?
+    } else {
+        retain_predecessor(
+            id,
+            guard,
+            &check.review["inventory_sha256"],
+            Some(&staged.boot),
+            lock,
+            authorize,
+        )?;
+        staged.publish(id, guard, lock, authorize)?
+    };
     let receipt = value!({"schema":1,"source":expected["source"],"generation":id,"boot_id":expected["boot_id"],
         "status":publication["status"]});
     files::atomic_relative_retained(
