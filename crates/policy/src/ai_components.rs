@@ -354,6 +354,21 @@ pub fn recheck(selection: &Value, review: &Value) -> Result<()> {
     )
 }
 
+fn commit_refusal(detail: &str) -> &'static str {
+    for code in ["ai-update-required", "job-plan-changed", operation::BUSY] {
+        if detail.contains(code) {
+            return code;
+        }
+    }
+    if detail.contains("differs from the admitted TUF artifact")
+        || detail.contains("repository bytes differ from the review")
+        || detail.contains("transaction effects differ from the approved packages")
+    {
+        return "ai-component-trust-refused";
+    }
+    "failed"
+}
+
 fn install_or_remove(selection: &Value, expected: Option<&Value>, origin: &str) -> Result<()> {
     let (check, plan) = resolve(selection)?;
     require(
@@ -417,15 +432,11 @@ fn install_or_remove(selection: &Value, expected: Option<&Value>, origin: &str) 
             crate::diagnostic::bounded(&detail)
         );
         let status = live_update::component_failure(&digest).unwrap_or("repair-required");
-        if status == "repair-required" {
-            return Err(Error(status.into()));
-        }
-        for code in ["ai-update-required", "job-plan-changed"] {
-            if detail.contains(code) {
-                return Err(Error(code.into()));
-            }
-        }
-        return Err(Error(status.into()));
+        return Err(Error(if status == "failed" {
+            commit_refusal(&detail).into()
+        } else {
+            status.into()
+        }));
     }
     require(
         installed()?.contains_key(package) == installing,
@@ -549,6 +560,21 @@ pub fn first_boot() -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_admission_reports_contention_and_trust_refusals() {
+        assert_eq!(
+            commit_refusal(
+                "managed live update: service-busy\nerror: failed to run transaction hooks"
+            ),
+            operation::BUSY
+        );
+        assert_eq!(
+            commit_refusal("managed live update: AI repository bytes differ from the review"),
+            "ai-component-trust-refused"
+        );
+        assert_eq!(commit_refusal("failed to run transaction hooks"), "failed");
+    }
 
     #[test]
     fn interrupted_and_failed_setup_preserve_remaining_requests() {
