@@ -45,7 +45,7 @@ pub fn check() -> Result<Value> {
         !crate::storage_runtime::live_preview(),
         "updates are disabled in restore point previews",
     )?;
-    let _lock = operation::lock()?;
+    let lock = operation::lock()?;
     let guard = crate::storage_runtime::Guard::observe()?;
     require(
         !super::running_view_retained(&crate::storage_runtime::rows()?),
@@ -71,7 +71,18 @@ pub fn check() -> Result<Value> {
     review["live_epoch"] = epoch["manifest_sha256"].clone();
     review["checked_at"] = value!(clock()?);
     guard.recheck()?;
-    _lock.recheck()?;
+    lock.recheck()?;
+    if review["status"] == "available" {
+        match super::space::preflight(&guard, &lock, &state, &review) {
+            Ok(needed) => review["esp_required"] = value!(needed),
+            Err(error) if error.0 == super::space::ESP_SPACE => {
+                review["status"] = value!("insufficient-efi-space");
+                state.write(REVIEW, &review)?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
     state.write(REVIEW, &review)?;
     let mut result = review.clone();
     result["review_sha256"] = value!(review_digest(&review)?);
@@ -79,6 +90,16 @@ pub fn check() -> Result<Value> {
         result["result"] = value!("nothing-to-do");
     }
     Ok(result)
+}
+
+/// Check for updates as a running backend job.
+///
+/// # Errors
+///
+/// Refuses an invalid job identity or a failed update check.
+pub fn check_reviewed(request_id: &str) -> Result<Value> {
+    let _job = crate::boot_backend_references::OwnUpdate::enter_check(request_id)?;
+    check()
 }
 
 fn predict(check: &rolling_update::Check, root: &std::fs::File) -> Result<Value> {
@@ -171,6 +192,7 @@ fn approved(expected: &str) -> Result<Value> {
 
 pub(super) fn reviewed(expected: &str) -> Result<Value> {
     let review = approved(expected)?;
+    super::space::recheck_review(&review)?;
     Ok(value!({"review_sha256":expected,"status":review["status"]}))
 }
 
@@ -225,6 +247,7 @@ pub fn enqueue(expected: &str) -> Result<Value> {
     )?;
     {
         let _lock = operation::lock()?;
+        super::space::recheck_review(&review)?;
         let current = status(&state)?;
         require(
             !matches!(current["phase"].as_str(), Some("queued" | "running")),

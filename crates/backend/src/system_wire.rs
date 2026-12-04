@@ -375,6 +375,7 @@ pub fn public_failure(e: &Error) -> &'static str {
         "authorization-expired",
         "background-broker-unavailable",
         "service-busy",
+        "update-efi-space-insufficient",
         "disk-unlock-unavailable",
         "invalid-disk-unlock-input",
         "disk-passphrase-refused",

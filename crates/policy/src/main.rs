@@ -71,6 +71,7 @@ fn run(args: &[String]) -> Result<Value> {
         ("lifecycle", "plan") => &["inventory", "keep-good"],
         ("authority", "check" | "refresh" | "refresh-auto" | "hook") => &[],
         ("secure-boot", "sign") => &["source"],
+        ("secure-boot", "recovery-entries") if !rest.is_empty() => &["slot"],
         (
             "secure-boot",
             "status" | "create-key" | "enroll-db" | "enable" | "abandon" | "recovery-entries",
@@ -366,7 +367,9 @@ fn run(args: &[String]) -> Result<Value> {
         return enzimos_policy::maintenance::maintain(action);
     }
     if (scope, action) == ("secure-boot", "recovery-entries") {
-        return enzimos_policy::secure_recovery::publish_entries();
+        return enzimos_policy::secure_recovery::publish_entries(
+            options.get("slot").map(String::as_str),
+        );
     }
     if (scope, action) == ("secure-boot", "create-key") {
         return enzimos_policy::secure_boot::create_key();

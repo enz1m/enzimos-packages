@@ -230,7 +230,7 @@ impl Native {
         progress("validating")?;
         match role {
             "live-update-check" => {
-                let review = live_update::check()?;
+                let review = live_update::check_reviewed(request_id)?;
                 Ok(value!({"status":review["status"],"review_sha256":review["review_sha256"]}))
             }
             "live-update-apply" => {

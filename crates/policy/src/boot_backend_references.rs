@@ -30,6 +30,10 @@ impl OwnUpdate {
         Self::enter_operation("live-adopt", request_id)
     }
 
+    pub(crate) fn enter_check(request_id: &str) -> Result<Self> {
+        Self::enter_operation("live-update-check", request_id)
+    }
+
     fn enter_operation(operation: &'static str, request_id: &str) -> Result<Self> {
         require(hex(request_id, 32), "update request identifier")?;
         let mut own = OWN_UPDATE

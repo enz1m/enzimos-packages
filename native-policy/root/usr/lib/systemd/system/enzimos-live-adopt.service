@@ -7,6 +7,7 @@ ConditionPathExists=/etc/enzimos/storage.json
 [Service]
 Type=oneshot
 ExecStart=/usr/lib/enzimos-native/enzimos-live-gate adopt
+ExecStartPost=-/usr/lib/enzimos/recovery-env-publish --retry-space
 # Retry while other system work, a recovery image or a staged trial is pending.
 RestartForceExitStatus=75
 RestartSec=60s

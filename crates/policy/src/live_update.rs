@@ -18,7 +18,7 @@ mod worker;
 pub(crate) use adopt::finish_legacy_retirements;
 pub use adopt::{adopt, adopt_reviewed, adoption, close_interrupted_switch};
 pub use resume::resume_at_boot;
-pub use worker::{apply, check, enqueue, verify_review};
+pub use worker::{apply, check, check_reviewed, enqueue, verify_review};
 
 use crate::{generation_stage, operation, storage_runtime, subvolume, update_resources};
 use enzimos_platform::{Error, Result, files, json, mount_identity, require};

@@ -545,10 +545,7 @@ pub(super) fn make_room(
             }
         }
     }
-    require(
-        enough_space()?,
-        "insufficient ESP reserve for managed live update",
-    )?;
+    require(enough_space()?, super::space::ESP_SPACE)?;
     Err(Error(
         "dated restore point retention has no unreferenced candidate".into(),
     ))

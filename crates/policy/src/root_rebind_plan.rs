@@ -241,22 +241,25 @@ pub fn redirect<F: FnMut(&str) -> Result<String>>(
     }
     // The recovery environment publishes its own UEFI entry beside the
     // generations; it boots from RAM and never binds a root.
-    if let Some(environment) = files.get("loader/entries/enzimos-recovery-env.conf") {
-        require(
-            expected_uefi.insert("enzimos-recovery-env.conf".into()),
-            "ambiguous recovery environment owner",
-        )?;
-        let fields = boot_entries::fields(environment, false)?;
-        require(
-            fields.get("linux").map(String::as_str) == Some("/enzimos/recovery-env/vmlinuz")
-                && fields.get("initrd").map(String::as_str)
-                    == Some("/enzimos/recovery-env/initrd.img")
-                && fields.get("options").is_some_and(|s| {
+    for name in [
+        crate::secure_recovery::ENVIRONMENT_ENTRY,
+        crate::secure_recovery::ENVIRONMENT_BACKUP,
+    ] {
+        if let Some(environment) = files.get(&format!("loader/entries/{name}")) {
+            require(
+                expected_uefi.insert(name.into()),
+                "ambiguous recovery environment owner",
+            )?;
+            crate::secure_recovery::environment_directory(environment)?;
+            let fields = boot_entries::fields(environment, false)?;
+            require(
+                fields.get("options").is_some_and(|s| {
                     !s.split_whitespace()
                         .any(|word| word.starts_with("root=") || word.starts_with("rootflags="))
                 }),
-            "recovery environment entry must boot its own image without a root",
-        )?;
+                "recovery environment entry must boot its own image without a root",
+            )?;
+        }
     }
     // Owner-signed command-line recovery follows the default entry; its boot
     // service signs it again for the new default at the next boot.

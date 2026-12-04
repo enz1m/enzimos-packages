@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 //! ESP budget shared by admission and both live boot publications.
 use super::{MIB, State, boot, retention};
-use crate::{boot_volume::Volume, generation_retention, storage_runtime::Guard, update_resources};
+use crate::{
+    boot_volume::Volume, generation_retention, secure_recovery, storage_runtime::Guard,
+    update_resources,
+};
 use enzimos_platform::{Error, Result, files, require};
 use std::{
     fs,
@@ -13,7 +16,7 @@ use std::{
     path::Path,
 };
 
-const RECOVERY_IMAGES: [&str; 4] = ["vmlinuz", "initrd.img", "base.sfs", "usr.sfs"];
+pub(super) const ESP_SPACE: &str = "update-efi-space-insufficient";
 const RECOVERY_GROWTH: u64 = 32 * MIB;
 const LIVE_GROWTH: u64 = 32 * MIB;
 const PUBLISHER: &str = "/usr/lib/enzimos/recovery-env-publish";
@@ -54,20 +57,88 @@ pub(super) fn recovery_reserve<'a>(
         return Ok(0);
     }
     let (_, allocation_unit) = update_resources::capacity(&esp.directory)?;
+    let mut directory = secure_recovery::ENVIRONMENT_DIRECTORIES[0];
+    for entry in [
+        secure_recovery::ENVIRONMENT_ENTRY,
+        secure_recovery::ENVIRONMENT_BACKUP,
+    ] {
+        let path = Path::new("loader/entries").join(entry);
+        if let Some(text) = esp.read_optional_config(&path, crate::boot_entries::MAX_TEXT)?
+            && let Ok(text) = std::str::from_utf8(&text)
+            && let Ok(active) = secure_recovery::environment_directory(text)
+        {
+            directory = active;
+            break;
+        }
+    }
+    let signed = crate::secure_boot::configured()?;
     let mut total = 0u64;
-    for name in RECOVERY_IMAGES {
-        let relative = format!("enzimos/recovery-env/{name}");
-        match std::fs::symlink_metadata(esp.path(Path::new(&relative))?) {
+    let mut uki = 0u64;
+    for name in secure_recovery::ENVIRONMENT_IMAGES {
+        let relative = format!("{directory}/{name}");
+        match fs::symlink_metadata(esp.path(Path::new(&relative))?) {
             Ok(metadata) if metadata.is_file() && metadata.len() > 0 => {
-                total = add(total, allocated(metadata.len(), allocation_unit)?)?;
+                let bytes = allocated(metadata.len(), allocation_unit)?;
+                total = add(total, bytes)?;
+                if signed && matches!(name, "vmlinuz" | "initrd.img") {
+                    uki = add(uki, bytes)?;
+                }
             }
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(1280 * MIB),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(1792 * MIB),
             Err(error) => return Err(error.into()),
             Ok(_) => return Err(Error("invalid published recovery image member".into())),
         }
     }
     esp.recheck()?;
-    add(total, RECOVERY_GROWTH)
+    add(add(total, uki)?, RECOVERY_GROWTH)
+}
+
+pub(super) fn preflight(
+    guard: &Guard,
+    lock: &files::Lock,
+    state: &State,
+    review: &serde_json::Value,
+) -> Result<u64> {
+    let esp = Volume::observe()?;
+    clean_uki_staging(&esp, lock)?;
+    clean_recovery_staging(&esp, lock)?;
+    let packages = enzimos_platform::json::array(&review["packages"])?;
+    let recovery = recovery_reserve(&esp, packages.iter().filter_map(|row| row["name"].as_str()))?;
+    let stage = boot::Stage::build(guard.root_descriptor()?, true, &mut || lock.recheck())?;
+    let needed = required(
+        stage.required_space(&esp)?,
+        recovery,
+        review["predicted"]["action"] == "restart",
+    )?;
+    if update_resources::available(&esp.directory)? < needed {
+        retire_legacy(guard, lock)?;
+        if update_resources::available(&esp.directory)? < needed {
+            retention::make_room(
+                state,
+                super::field(&guard.configuration, "control_subvol")?,
+                lock,
+                needed,
+            )?;
+        }
+    }
+    esp.recheck()?;
+    check_available(&esp, needed)?;
+    Ok(needed)
+}
+
+pub(super) fn recheck_review(review: &serde_json::Value) -> Result<()> {
+    if let Some(needed) = review["esp_required"].as_u64() {
+        check_available(&Volume::observe()?, needed)?;
+    }
+    Ok(())
+}
+
+fn check_available(esp: &Volume, needed: u64) -> Result<()> {
+    let free = update_resources::available(&esp.directory)?;
+    if free < needed {
+        eprintln!("live update ESP budget: available={free} required={needed}");
+    }
+    require(free >= needed, ESP_SPACE)
 }
 
 pub(super) fn early_legacy_retention(
@@ -92,6 +163,10 @@ pub(super) fn early_legacy_retention(
     if update_resources::available(&esp.directory)? >= add(reserve, boot_estimate)? {
         return Ok(());
     }
+    retire_legacy(guard, lock)
+}
+
+fn retire_legacy(guard: &Guard, lock: &files::Lock) -> Result<()> {
     crate::recovery_bootstrap::protect_credentials()?;
     let result = generation_retention::retain_locked(guard, lock, &mut || {
         guard.recheck()?;
@@ -182,7 +257,7 @@ fn clean_recovery_staging(esp: &Volume, lock: &files::Lock) -> Result<()> {
         return Ok(());
     };
     let texts = boot::reference_texts(esp)?;
-    for path in RECOVERY_IMAGES
+    for path in secure_recovery::ENVIRONMENT_IMAGES
         .map(|name| format!("enzimos/recovery-env/.{name}.new"))
         .into_iter()
         .chain(["loader/entries/enzimos-recovery-env.conf.new".into()])
@@ -248,17 +323,21 @@ pub(super) fn for_capture(
     changes_boot: bool,
 ) -> Result<bool> {
     let publication = stage.required_space(esp)?;
+    let needed = required(publication, recovery, changes_boot)?;
+    let free = update_resources::available(&esp.directory)?;
+    eprintln!(
+        "live update ESP budget: available={free} restore={publication} recovery={recovery} total={needed}"
+    );
+    retention::make_room(state, control, lock, needed)
+}
+
+fn required(publication: u64, recovery: u64, changes_boot: bool) -> Result<u64> {
     let live = if changes_boot {
         add(publication, LIVE_GROWTH)?
     } else {
         0
     };
-    let needed = add(add(publication, live)?, recovery)?;
-    let free = update_resources::available(&esp.directory)?;
-    eprintln!(
-        "live update ESP budget: available={free} restore={publication} live={live} recovery={recovery}"
-    );
-    retention::make_room(state, control, lock, needed)
+    add(add(publication, live)?, recovery)
 }
 
 pub(super) fn add(first: u64, second: u64) -> Result<u64> {
@@ -283,6 +362,12 @@ mod tests {
         assert_eq!(allocated(4097, 4096).unwrap(), 8192);
         assert!(allocated(4, 0).is_err());
         assert!(allocated(u64::MAX, 4096).is_err());
+    }
+
+    #[test]
+    fn esp_budget_includes_recovery_and_both_boot_publications() {
+        assert_eq!(required(100 * MIB, 900 * MIB, false).unwrap(), 1000 * MIB);
+        assert_eq!(required(100 * MIB, 900 * MIB, true).unwrap(), 1132 * MIB);
     }
 
     #[test]
