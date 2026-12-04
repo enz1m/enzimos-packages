@@ -1,0 +1,12 @@
+[Unit]
+Description=oo7 trigger socket for UID %i
+PartOf=user@%i.service
+
+[Socket]
+ListenSequentialPacket=/run/enzimos-oo7/trigger/%i
+FileDescriptorName=trigger
+SocketUser=%i
+SocketMode=0600
+DirectoryMode=0755
+Service=enzimos-oo7@%i.service
+RemoveOnStop=yes

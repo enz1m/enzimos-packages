@@ -1,0 +1,11 @@
+[Unit]
+Description=Receive keyring credential revocations
+
+[Socket]
+ListenStream=/run/enzimos-keyring-revoke.sock
+SocketMode=0666
+Accept=yes
+MaxConnections=16
+
+[Install]
+WantedBy=sockets.target

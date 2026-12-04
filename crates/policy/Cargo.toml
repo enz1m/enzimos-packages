@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 enzimos-platform = { path = "../platform" }
 serde_json.workspace = true
+sha2.workspace = true
 libc.workspace = true
 openssl = "=0.10.81"
 zeroize = "1"

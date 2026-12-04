@@ -132,6 +132,8 @@ pub mod identity;
 pub mod initramfs;
 pub mod installer_mount_area;
 pub mod installer_volume_device;
+pub mod keyring_unlock;
+pub mod keyring_unlock_nv;
 mod limine_default;
 pub mod live_update;
 mod loader_default;

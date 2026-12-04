@@ -1,0 +1,8 @@
+[Unit]
+Description=Invalidate changed accounts and reclaim keyring TPM storage
+ConditionPathIsDirectory=/var/lib/enzimos-keyring-unlock
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/enzimos-native/enzimos-keyring-unlock prune
+TimeoutStartSec=30s

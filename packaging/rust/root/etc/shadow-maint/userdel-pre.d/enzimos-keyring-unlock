@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+[ "${ACTION:-}" = userdel ] && [ -n "${SUBJECT:-}" ] || exit 0
+uid=$(/usr/bin/id -u -- "$SUBJECT") || exit 0
+[ "$uid" -ne 0 ] || exit 0
+state=/var/lib/enzimos-keyring-unlock
+[ -e "$state/consent/$uid" ] || [ -e "$state/sealed/$uid" ] || exit 0
+/usr/lib/enzimos-native/enzimos-keyring-unlock disable --uid "$uid" || :

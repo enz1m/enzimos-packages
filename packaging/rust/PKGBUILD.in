@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Prebuilt Rust binaries only; no install hook or service activation.
+# Prebuilt Rust binaries and runtime configuration.
 pkgname=enzimos-rust-packages
 pkgver=0.2.1
 pkgrel=45
@@ -16,5 +16,9 @@ package() {
   glibc=$(pacman -Q glibc)
   depends+=("glibc=${glibc#* }")
   cp -r --preserve=mode,timestamps --no-preserve=ownership "$srcdir/runtime/." "$pkgdir/"
+  install -d "$pkgdir/usr/lib/systemd/system/"{multi-user.target.wants,timers.target.wants,sockets.target.wants}
+  ln -s ../enzimos-keyring-reconcile.path "$pkgdir/usr/lib/systemd/system/multi-user.target.wants/"
+  ln -s ../enzimos-keyring-reconcile.timer "$pkgdir/usr/lib/systemd/system/timers.target.wants/"
+  ln -s ../enzimos-keyring-revoke.socket "$pkgdir/usr/lib/systemd/system/sockets.target.wants/"
   install -Dm644 "$srcdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

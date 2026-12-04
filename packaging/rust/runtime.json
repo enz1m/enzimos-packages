@@ -19,7 +19,8 @@
     "enzimos-secret-validator": "usr/lib/enzimos-backend/enzimos-secret-validator",
     "enzimos-user-switch": "usr/lib/enzimos-native/enzimos-user-switch",
     "enzimos-media-rescue-init": "usr/lib/enzimos-native/enzimos-media-rescue-init",
-    "enzimos-history": "usr/lib/enzimos-native/enzimos-history"
+    "enzimos-history": "usr/lib/enzimos-native/enzimos-history",
+    "enzimos-keyring-unlock": "usr/lib/enzimos-native/enzimos-keyring-unlock"
   },
   "dependencies": [
     "glibc",
@@ -135,6 +136,30 @@
     },
     "packaging/rust/root/etc/dkms/framework.conf.d/65-enzimos-owner.conf": {
       "target": "etc/dkms/framework.conf.d/65-enzimos-owner.conf",
+      "mode": 420
+    },
+    "packaging/rust/root/etc/shadow-maint/userdel-pre.d/enzimos-keyring-unlock": {
+      "target": "etc/shadow-maint/userdel-pre.d/enzimos-keyring-unlock",
+      "mode": 493
+    },
+    "packaging/rust/root/usr/lib/systemd/system/enzimos-keyring-revoke.socket": {
+      "target": "usr/lib/systemd/system/enzimos-keyring-revoke.socket",
+      "mode": 420
+    },
+    "packaging/rust/root/usr/lib/systemd/system/enzimos-keyring-revoke@.service": {
+      "target": "usr/lib/systemd/system/enzimos-keyring-revoke@.service",
+      "mode": 420
+    },
+    "packaging/rust/root/usr/lib/systemd/system/enzimos-keyring-reconcile.path": {
+      "target": "usr/lib/systemd/system/enzimos-keyring-reconcile.path",
+      "mode": 420
+    },
+    "packaging/rust/root/usr/lib/systemd/system/enzimos-keyring-reconcile.service": {
+      "target": "usr/lib/systemd/system/enzimos-keyring-reconcile.service",
+      "mode": 420
+    },
+    "packaging/rust/root/usr/lib/systemd/system/enzimos-keyring-reconcile.timer": {
+      "target": "usr/lib/systemd/system/enzimos-keyring-reconcile.timer",
       "mode": 420
     },
     "packaging/rust/root/usr/lib/systemd/system/enzimos-recovery-console-request.service": {

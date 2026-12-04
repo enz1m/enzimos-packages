@@ -1,0 +1,9 @@
+[Unit]
+Description=Revoke an account's stale keyring credential
+
+[Service]
+Type=oneshot
+StandardInput=socket
+StandardOutput=null
+ExecStart=/usr/lib/enzimos-native/enzimos-keyring-unlock revoke-peer
+TimeoutStartSec=30s

@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch for account changes affecting keyring unlock
+
+[Path]
+PathChanged=/etc/passwd
+PathChanged=/etc/shadow
+
+[Install]
+WantedBy=multi-user.target

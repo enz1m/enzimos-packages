@@ -189,6 +189,7 @@ dependencies = [
  "openssl",
  "rusqlite",
  "serde_json",
+ "sha2",
  "tar",
  "tempfile",
  "unicode-general-category",

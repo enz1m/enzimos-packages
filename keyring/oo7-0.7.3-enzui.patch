@@ -1,8 +1,51 @@
+diff --git a/pam/src/ffi.rs b/pam/src/ffi.rs
+index 5a79822..1b0722c 100644
+--- a/pam/src/ffi.rs
++++ b/pam/src/ffi.rs
+@@ -3,7 +3,10 @@ use std::os::raw::{c_char, c_int, c_void};
+ // PAM return codes
+ pub const PAM_SUCCESS: c_int = 0;
+ pub const PAM_SYSTEM_ERR: c_int = 4;
+-pub const PAM_AUTHTOK_RECOVER_ERR: c_int = 20;
++pub const PAM_AUTHTOK_RECOVER_ERR: c_int = 21;
++pub const PAM_AUTHTOK_ERR: c_int = 20;
++pub const PAM_ERROR_MSG: c_int = 3;
++pub const PAM_CHANGE_EXPIRED_AUTHTOK: c_int = 0x20;
+ pub const PAM_IGNORE: c_int = 25;
+
+ // PAM item types
+@@ -31,6 +34,14 @@ pub struct pam_handle_t {
+ }
+
+ unsafe extern "C" {
++    pub fn pam_prompt(
++        pamh: *mut pam_handle_t,
++        style: c_int,
++        response: *mut *mut c_char,
++        format: *const c_char,
++        ...
++    ) -> c_int;
++
+     /// Get the username
+     pub fn pam_get_user(
+         pamh: *mut pam_handle_t,
 diff --git a/pam/src/lib.rs b/pam/src/lib.rs
-index 17ae797..d52d015 100644
+index 17ae797..10c3057 100644
 --- a/pam/src/lib.rs
 +++ b/pam/src/lib.rs
-@@ -24,6 +24,14 @@ use crate::{
+@@ -16,14 +16,23 @@ use zeroize::Zeroizing;
+
+ use crate::{
+     ffi::{
+-        PAM_AUTHTOK, PAM_AUTHTOK_RECOVER_ERR, PAM_IGNORE, PAM_OLDAUTHTOK, PAM_PRELIM_CHECK,
+-        PAM_SUCCESS, PAM_SYSTEM_ERR, PAM_UPDATE_AUTHTOK, pam_handle_t,
++        PAM_AUTHTOK, PAM_AUTHTOK_ERR, PAM_AUTHTOK_RECOVER_ERR, PAM_ERROR_MSG, PAM_IGNORE,
++        PAM_OLDAUTHTOK, PAM_PRELIM_CHECK, PAM_SUCCESS, PAM_SYSTEM_ERR, PAM_UPDATE_AUTHTOK,
++        pam_handle_t,
+     },
+     protocol::PamMessage,
+-    socket::send_secret_to_daemon,
++    socket::{SocketError, send_secret_to_daemon},
  };
  
  const STASHED_PASSWORD_KEY: &CStr = c"oo7_stashed_password";
@@ -17,7 +60,7 @@ index 17ae797..d52d015 100644
  
  /// Get the username
  unsafe fn get_user(pamh: *mut pam_handle_t) -> Result<String, c_int> {
-@@ -76,12 +84,6 @@ unsafe fn get_auth_token_internal(
+@@ -76,12 +85,6 @@ unsafe fn get_auth_token_internal(
      let password_cstr = unsafe { CStr::from_ptr(authtok_ptr as *const c_char) };
      let password_bytes = password_cstr.to_bytes().to_vec();
  
@@ -30,7 +73,7 @@ index 17ae797..d52d015 100644
      Ok(Zeroizing::new(password_bytes))
  }
  
-@@ -112,6 +114,57 @@ unsafe extern "C" fn cleanup_password(
+@@ -112,6 +115,57 @@ unsafe extern "C" fn cleanup_password(
      }
  }
  
@@ -88,7 +131,7 @@ index 17ae797..d52d015 100644
  /// PAM authentication entry point
  #[allow(clippy::missing_safety_doc)]
  #[unsafe(no_mangle)]
-@@ -152,30 +205,8 @@ pub unsafe extern "C" fn pam_sm_authenticate(
+@@ -152,30 +206,8 @@ pub unsafe extern "C" fn pam_sm_authenticate(
          return PAM_SUCCESS;
      }
  
@@ -120,7 +163,7 @@ index 17ae797..d52d015 100644
          return PAM_AUTHTOK_RECOVER_ERR;
      }
  
-@@ -252,12 +283,7 @@ pub unsafe extern "C" fn pam_sm_open_session(
+@@ -252,12 +284,7 @@ pub unsafe extern "C" fn pam_sm_open_session(
          let password_cstr = unsafe { CStr::from_ptr(password_ptr as *const c_char) };
          &Zeroizing::new(password_cstr.to_bytes().to_vec())
      } else {
@@ -134,7 +177,7 @@ index 17ae797..d52d015 100644
      };
  
      // Get username and UID
-@@ -277,7 +303,16 @@ pub unsafe extern "C" fn pam_sm_open_session(
+@@ -277,8 +304,18 @@ pub unsafe extern "C" fn pam_sm_open_session(
          }
      };
  
@@ -150,9 +193,36 @@ index 17ae797..d52d015 100644
 +        None => PamMessage::unlock(username.clone(), password.to_vec()),
 +    };
  
++    let rekey = message.is_password_change();
      // Complete delivery before the caller can exit or unload the PAM module.
      match send_secret_to_daemon(message, user_uid, user_gid, auto_start) {
-@@ -372,13 +407,6 @@ pub unsafe extern "C" fn pam_sm_chauthtok(
+         Ok(_) => {
+@@ -289,6 +326,9 @@ pub unsafe extern "C" fn pam_sm_open_session(
+         }
+         Err(e) => {
+             tracing::error!("Failed to send secret to oo7 daemon: {}", e);
++            if rekey {
++                return unsafe { report_rekey_failure(pamh) };
++            }
+         }
+     }
+
+@@ -306,6 +346,14 @@ pub extern "C" fn pam_sm_close_session(
+     PAM_SUCCESS
+ }
+
++unsafe fn report_rekey_failure(pamh: *mut pam_handle_t) -> c_int {
++    unsafe {
++        ffi::pam_prompt(pamh, PAM_ERROR_MSG, std::ptr::null_mut(),
++            c"Could not confirm the saved-password keyring password change. If prompted, try its previous password.".as_ptr());
++    }
++    PAM_AUTHTOK_ERR
++}
++
+ /// PAM password change entry point
+ #[unsafe(no_mangle)]
+ #[allow(clippy::missing_safety_doc)]
+@@ -372,13 +420,6 @@ pub unsafe extern "C" fn pam_sm_chauthtok(
              return PAM_SUCCESS;
          }
  
@@ -166,7 +236,7 @@ index 17ae797..d52d015 100644
          let message = PamMessage::change_password(
              username.clone(),
              old_password.to_vec(),
-@@ -393,9 +421,24 @@ pub unsafe extern "C" fn pam_sm_chauthtok(
+@@ -393,9 +434,29 @@ pub unsafe extern "C" fn pam_sm_chauthtok(
                      "Successfully sent password change request to oo7 daemon for user: {}",
                      username
                  );
@@ -175,9 +245,8 @@ index 17ae797..d52d015 100644
 +                if unsafe { stash_password(pamh, new_password) } != PAM_SUCCESS {
 +                    tracing::warn!("Failed to stash the new password for the session");
 +                }
-             }
-             Err(e) => {
--                tracing::error!("Failed to send password change to oo7 daemon: {}", e);
++            }
++            Err(e @ SocketError::Unavailable) if flags & ffi::PAM_CHANGE_EXPIRED_AUTHTOK != 0 => {
 +                // An expired password changed at login runs before the
 +                // session starts the daemon. A session opened by this PAM
 +                // handle delivers the change.
@@ -188,7 +257,14 @@ index 17ae797..d52d015 100644
 +                };
 +                if unsafe { stash_pending_change(pamh, change) } != PAM_SUCCESS {
 +                    tracing::error!("Failed to keep the password change for the session");
++                    return unsafe { report_rekey_failure(pamh) };
 +                }
+             }
+-            Err(e) => {
+-                tracing::error!("Failed to send password change to oo7 daemon: {}", e);
++            Err(error) => {
++                tracing::error!("Failed to confirm the keyring password change: {error}");
++                return unsafe { report_rekey_failure(pamh) };
              }
          }
  
@@ -216,10 +292,10 @@ index 687635e..de70775 100644
          let ctxt = Context::new(zgvariant::LE, 0);
          to_bytes(ctxt, self).map(|data| data.to_vec())
 diff --git a/pam/src/socket.rs b/pam/src/socket.rs
-index ba1e2be..93541fe 100644
+index ba1e2be..d787dcb 100644
 --- a/pam/src/socket.rs
 +++ b/pam/src/socket.rs
-@@ -4,9 +4,9 @@ use std::{
+@@ -4,12 +4,16 @@ use std::{
          fs::{FileTypeExt, MetadataExt},
          process::CommandExt,
      },
@@ -230,8 +306,16 @@ index ba1e2be..93541fe 100644
 +    time::{Duration, Instant},
  };
  
- use tokio::{io::AsyncWriteExt, net::UnixStream, time::timeout};
-@@ -17,6 +17,10 @@ use crate::protocol::PamMessage;
+-use tokio::{io::AsyncWriteExt, net::UnixStream, time::timeout};
++use tokio::{
++    io::{AsyncReadExt, AsyncWriteExt},
++    net::UnixStream,
++    time::timeout,
++};
+ use zeroize::Zeroizing;
+
+ use crate::protocol::PamMessage;
+@@ -17,6 +21,10 @@ use crate::protocol::PamMessage;
  /// Timeout for socket operations (in milliseconds)
  const SOCKET_TIMEOUT_MS: u64 = 5000;
  
@@ -242,7 +326,54 @@ index ba1e2be..93541fe 100644
  struct SavedSignals {
      sigpipe: libc::sigaction,
      sigchld: libc::sigaction,
-@@ -200,7 +204,7 @@ pub fn send_secret_to_daemon(
+@@ -59,6 +67,8 @@ pub enum SocketError {
+     Serialize(zgvariant::Error),
+     Timeout,
+     InvalidSocket(String),
++    Unavailable,
++    RekeyFailed,
+ }
+
+ impl std::fmt::Display for SocketError {
+@@ -68,6 +78,8 @@ impl std::fmt::Display for SocketError {
+             Self::Send(e) => write!(f, "Failed to send message: {e}"),
+             Self::Serialize(e) => write!(f, "Failed to serialize message: {e}"),
+             Self::Timeout => write!(f, "Operation timed out"),
++            Self::Unavailable => write!(f, "Keyring daemon is unavailable"),
++            Self::RekeyFailed => write!(f, "Keyring password change was not confirmed"),
+             Self::InvalidSocket(msg) => write!(f, "Invalid socket: {msg}"),
+         }
+     }
+@@ -78,7 +90,7 @@ impl std::error::Error for SocketError {
+         match self {
+             Self::Connect(e) | Self::Send(e) => Some(e),
+             Self::Serialize(e) => Some(e),
+-            Self::Timeout | Self::InvalidSocket(_) => None,
++            Self::Timeout | Self::InvalidSocket(_) | Self::Unavailable | Self::RekeyFailed => None,
+         }
+     }
+ }
+@@ -148,6 +160,8 @@ pub fn send_secret_to_daemon(
+
+             match result {
+                 Ok(_) => unsafe { libc::_exit(0) },
++                Err(SocketError::Unavailable) => unsafe { libc::_exit(2) },
++                Err(SocketError::RekeyFailed) => unsafe { libc::_exit(3) },
+                 Err(e) => {
+                     tracing::error!("Failed to send message in child process: {e}",);
+                     unsafe { libc::_exit(1) }
+@@ -180,6 +194,10 @@ pub fn send_secret_to_daemon(
+                 if exit_code == 0 {
+                     tracing::debug!("Child process completed successfully");
+                     Ok(())
++                } else if exit_code == 2 {
++                    Err(SocketError::Unavailable)
++                } else if exit_code == 3 {
++                    Err(SocketError::RekeyFailed)
+                 } else {
+                     tracing::error!("Child process exited with code {exit_code}");
+                     Err(SocketError::Connect(io::Error::other(format!(
+@@ -200,7 +218,7 @@ pub fn send_secret_to_daemon(
  ///
  /// The helper holds the secret on a socket until oo7-daemon connects and
  /// retrieves it via memfd.
@@ -251,7 +382,7 @@ index ba1e2be..93541fe 100644
      tracing::info!("Starting oo7-daemon-login helper");
  
      let (pipe_read, mut pipe_write) = io::pipe().map_err(SocketError::Connect)?;
-@@ -231,6 +235,22 @@ fn start_login_helper(secret: &[u8]) -> Result<(), SocketError> {
+@@ -231,6 +249,22 @@ fn start_login_helper(secret: &[u8]) -> Result<(), SocketError> {
      drop(pipe_write);
      drop(saved_signals);
      tracing::info!("Started oo7-daemon-login with PID {}", child.id());
@@ -274,7 +405,7 @@ index ba1e2be..93541fe 100644
      Ok(())
  }
  
-@@ -246,58 +266,95 @@ async fn send_secret_to_daemon_async(
+@@ -246,58 +280,95 @@ async fn send_secret_to_daemon_async(
  
      tracing::debug!("Connecting to daemon socket at: {}", socket_path.display());
  
@@ -305,7 +436,7 @@ index ba1e2be..93541fe 100644
 +impl From<ConnectError> for SocketError {
 +    fn from(error: ConnectError) -> Self {
 +        match error {
-+            ConnectError::Unavailable(e) => SocketError::Connect(e),
++            ConnectError::Unavailable(_) => SocketError::Unavailable,
 +            ConnectError::Other(e) => e,
 +        }
 +    }
@@ -397,7 +528,86 @@ index ba1e2be..93541fe 100644
      tracing::debug!("Connected to daemon socket");
  
      tracing::debug!("Sending message for user {}", message.username);
-@@ -364,4 +421,48 @@ mod tests {
+@@ -318,13 +389,78 @@ async fn send_secret_to_daemon_async(
+     .map_err(|_| SocketError::Timeout)?
+     .map_err(SocketError::Send)?;
+
++    if message.is_password_change() {
++        // Only rekey needs an acknowledgement. Password login keeps its
++        // existing asynchronous delivery through the PAM socket.
++        timeout(
++            Duration::from_millis(SOCKET_TIMEOUT_MS + 8_000),
++            read_rekey_response(&mut stream),
++        )
++        .await
++        .map_err(|_| SocketError::RekeyFailed)??;
++    }
+     tracing::debug!("Sent message to daemon");
+
+     Ok(())
+ }
+
++#[derive(Debug, serde::Serialize, serde::Deserialize, zgvariant::Type)]
++struct RekeyResponse {
++    success: bool,
++    error_message: String,
++}
++
++async fn read_rekey_response(stream: &mut UnixStream) -> Result<(), SocketError> {
++    let len = stream
++        .read_u32_le()
++        .await
++        .map_err(|_| SocketError::RekeyFailed)? as usize;
++    if !(1..=4096).contains(&len) {
++        return Err(SocketError::RekeyFailed);
++    }
++    let mut response = vec![0; len];
++    stream
++        .read_exact(&mut response)
++        .await
++        .map_err(|_| SocketError::RekeyFailed)?;
++    let context = zgvariant::serialized::Context::new(zgvariant::LE, 0);
++    let response = zgvariant::serialized::Data::new(response, context);
++    let (result, _): (RekeyResponse, _) = response
++        .deserialize()
++        .map_err(|_| SocketError::RekeyFailed)?;
++    if result.success {
++        Ok(())
++    } else {
++        Err(SocketError::RekeyFailed)
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
++    #[tokio::test]
++    async fn rekey_rejection_is_visible_to_pam() {
++        let (client, mut server) = UnixStream::pair().unwrap();
++        let request =
++            PamMessage::change_password("tester".into(), b"old".to_vec(), b"new".to_vec());
++        let worker = tokio::spawn(async move {
++            let len = server.read_u32_le().await.unwrap() as usize;
++            server.read_exact(&mut vec![0; len]).await.unwrap();
++            let response = RekeyResponse {
++                success: false,
++                error_message: "transaction busy".into(),
++            };
++            let context = zgvariant::serialized::Context::new(zgvariant::LE, 0);
++            let response = zgvariant::to_bytes(context, &response).unwrap();
++            server.write_u32_le(response.len() as u32).await.unwrap();
++            server.write_all(&response).await.unwrap();
++        });
++        assert!(matches!(
++            write_message(client, &request).await,
++            Err(SocketError::RekeyFailed)
++        ));
++        worker.await.unwrap();
++    }
++
+     use tokio::{io::AsyncReadExt, net::UnixListener};
+
+     use super::*;
+@@ -364,4 +500,56 @@ mod tests {
  
          Ok(())
      }
@@ -427,6 +637,14 @@ index ba1e2be..93541fe 100644
 +            stream.read_exact(&mut length_bytes).await.unwrap();
 +            let mut message_bytes = vec![0u8; u32::from_le_bytes(length_bytes) as usize];
 +            stream.read_exact(&mut message_bytes).await.unwrap();
++            let ack = RekeyResponse {
++                success: true,
++                error_message: String::new(),
++            };
++            let context = zgvariant::serialized::Context::new(zgvariant::LE, 0);
++            let ack = zgvariant::to_bytes(context, &ack).unwrap();
++            stream.write_u32_le(ack.len() as u32).await.unwrap();
++            stream.write_all(&ack).await.unwrap();
 +            PamMessage::from_bytes(&message_bytes).unwrap()
 +        });
 +
@@ -500,8 +718,156 @@ index 2111acb..9b3ad1c 100644
  #[test]
  fn missing_daemon_is_not_fatal() {
      let fixture = common::fixture();
+diff --git a/server/src/gnome/internal.rs b/server/src/gnome/internal.rs
+index f313d54..710fb49 100644
+--- a/server/src/gnome/internal.rs
++++ b/server/src/gnome/internal.rs
+@@ -122,6 +122,10 @@ impl InternalInterface {
+             .unlock_collection(&collection_obj, Some(original_secret))
+             .await?;
+
++        let _mutation =
++            crate::tpm_revoke::begin_rekey(&self.service, collection_obj.path().as_str())
++                .await
++                .map_err(|error| custom_service_error(&error.to_string()))?;
+         let keyring_guard = collection_obj.keyring.read().await;
+         if let Some(Keyring::Unlocked(unlocked)) = keyring_guard.as_ref() {
+             unlocked
+@@ -174,6 +178,10 @@ impl InternalInterface {
+                     .await
+                     .ok_or_else(|| ServiceError::NoSuchObject(collection_path.to_string()))?;
+
++                let _mutation =
++                    crate::tpm_revoke::begin_rekey(&service, collection.path().as_str())
++                        .await
++                        .map_err(|error| custom_service_error(&error.to_string()))?;
+                 let keyring_guard = collection.keyring.read().await;
+                 if let Some(Keyring::Unlocked(unlocked)) = keyring_guard.as_ref() {
+                     if let Some(new_secret) = new_secret {
+diff --git a/server/src/lib.rs b/server/src/lib.rs
+index fd508e5..6de2189 100644
+--- a/server/src/lib.rs
++++ b/server/src/lib.rs
+@@ -15,6 +15,7 @@ pub(crate) mod plasma;
+ pub(crate) mod prompt;
+ pub(crate) mod service;
+ pub(crate) mod session;
++mod tpm_revoke;
+
+ pub(crate) use service::Service;
+
+diff --git a/server/src/main.rs b/server/src/main.rs
+index b303a2f..0f42d58 100644
+--- a/server/src/main.rs
++++ b/server/src/main.rs
+@@ -15,6 +15,11 @@ mod service;
+ mod session;
+ #[cfg(test)]
+ mod tests;
++#[cfg(target_os = "linux")]
++mod tpm_login;
++mod tpm_revoke;
++#[cfg(target_os = "linux")]
++mod tpm_transport;
+
+ use std::{
+     io::{IoSliceMut, IsTerminal, Read},
+@@ -54,6 +59,12 @@ struct Args {
+         help = "Read a password from stdin, and use it to unlock the login keyring."
+     )]
+     login: bool,
++    #[cfg(target_os = "linux")]
++    #[arg(long, hide = true, conflicts_with_all = ["login", "replace"])]
++    system_daemon: bool,
++    #[cfg(target_os = "linux")]
++    #[arg(long, hide = true, conflicts_with_all = ["login", "replace", "system_daemon"])]
++    activate_system_service: bool,
+     #[arg(short, long, help = "Replace a running instance.")]
+     replace: bool,
+     #[arg(
+@@ -165,6 +176,17 @@ async fn read_secret_from_credentials_directory() -> Option<oo7::Secret> {
+ }
+
+ async fn inner_main(args: Args) -> Result<(), Error> {
++    #[cfg(target_os = "linux")]
++    if args.activate_system_service {
++        return Ok(tpm_transport::activate()?);
++    }
++
++    #[cfg(target_os = "linux")]
++    let listeners = args
++        .system_daemon
++        .then(tpm_transport::Listeners::from_systemd)
++        .transpose()?;
++
+     #[cfg(target_os = "linux")]
+     capability::drop_unnecessary_capabilities()?;
+
+@@ -189,14 +211,27 @@ async fn inner_main(args: Args) -> Result<(), Error> {
+     } else {
+         match read_secret_from_login_helper().await {
+             Some(secret) => Some(secret),
+-            None => read_secret_from_credentials_directory().await,
++            None => {
++                #[cfg(target_os = "linux")]
++                if let Some(listeners) = listeners.as_ref() {
++                    listeners.activation_secret().await
++                } else {
++                    read_secret_from_credentials_directory().await
++                }
++                #[cfg(not(target_os = "linux"))]
++                read_secret_from_credentials_directory().await
++            }
+         }
+     };
+
+     tracing::info!("Starting {BINARY_NAME}");
+
+-    let connection = match Service::run(secret, args.replace).await {
+-        Ok(connection) => connection,
++    #[cfg(target_os = "linux")]
++    let managed = args.system_daemon;
++    #[cfg(not(target_os = "linux"))]
++    let managed = false;
++    let (connection, service) = match Service::run(secret, args.replace, managed).await {
++        Ok(started) => started,
+         Err(Error::File(oo7::file::Error::IncorrectSecret)) if !args.login => {
+             tracing::warn!("Failed to unlock session keyring: credential contains wrong password");
+             return Ok(());
+@@ -210,6 +245,15 @@ async fn inner_main(args: Args) -> Result<(), Error> {
+         Err(err) => return Err(err),
+     };
+
++    #[cfg(target_os = "linux")]
++    if let Some(listeners) = listeners {
++        tokio::spawn(async move {
++            if let Err(error) = listeners.run(service).await {
++                tracing::error!("Protected login sockets stopped: {error}");
++            }
++        });
++    }
++
+     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+
+     tokio::select! {
+@@ -227,11 +271,14 @@ async fn main() -> Result<(), Error> {
+
+     if args.is_verbose {
+         tracing_subscriber::fmt()
++            .with_writer(std::io::stderr)
+             .with_max_level(tracing_subscriber::filter::LevelFilter::DEBUG)
+             .init();
+         tracing::debug!("Running in verbose mode");
+     } else {
+-        tracing_subscriber::fmt::init();
++        tracing_subscriber::fmt()
++            .with_writer(std::io::stderr)
++            .init();
+     }
+
+     inner_main(args).await.inspect_err(|err| {
 diff --git a/server/src/pam_listener/mod.rs b/server/src/pam_listener/mod.rs
-index e3090a0..6e05f5b 100644
+index e3090a0..bbaa0b9 100644
 --- a/server/src/pam_listener/mod.rs
 +++ b/server/src/pam_listener/mod.rs
 @@ -89,6 +89,15 @@ pub struct PamListener {
@@ -629,6 +995,32 @@ index e3090a0..6e05f5b 100644
          let secrets = self.user_secrets.read().await;
          if secrets.is_empty() {
              return;
+@@ -292,7 +330,7 @@ impl PamListener {
+         }
+     }
+
+-    async fn try_unlock_collections(&self, secret: &Secret) -> Result<(), Error> {
++    pub(crate) async fn try_unlock_collections(&self, secret: &Secret) -> Result<(), Error> {
+         // First, try to migrate any pending v0 keyrings
+         let migrated = self.service.migrate_pending_keyrings(secret).await;
+         if !migrated.is_empty() {
+@@ -392,6 +430,8 @@ impl PamListener {
+                 drop(keyring_guard);
+             }
+
++            let _mutation =
++                crate::tpm_revoke::begin_rekey(&self.service, collection.path().as_str()).await?;
+             // Re-acquire the lock to get the unlocked keyring
+             let keyring_guard = collection.keyring.read().await;
+             let Some(oo7::file::Keyring::Unlocked(uk)) = keyring_guard.as_ref() else {
+@@ -450,6 +490,7 @@ impl PamListener {
+                         collection.path(),
+                         e
+                     );
++                    return Err(e.into());
+                 }
+             }
+         }
 diff --git a/server/src/pam_listener/tests.rs b/server/src/pam_listener/tests.rs
 index 8febdad..7212433 100644
 --- a/server/src/pam_listener/tests.rs
@@ -1019,8 +1411,121 @@ index 394cc91..2e2afc9 100644
      }
  
      #[cfg(any(feature = "gnome_native_crypto", feature = "gnome_openssl_crypto"))]
+diff --git a/server/src/service/lifecycle.rs b/server/src/service/lifecycle.rs
+index 6b95d20..f96c756 100644
+--- a/server/src/service/lifecycle.rs
++++ b/server/src/service/lifecycle.rs
+@@ -19,9 +19,24 @@ impl Service {
+     pub async fn run(
+         secret: Option<Secret>,
+         request_replacement: bool,
+-    ) -> Result<zbus::Connection, Error> {
++        managed: bool,
++    ) -> Result<(zbus::Connection, Self), Error> {
+         // Compute data directory from environment variables
+-        let data_dir = std::env::var_os("XDG_DATA_HOME")
++        let environment = if managed {
++            managed_user_environment().await
++        } else {
++            Vec::new()
++        };
++        let variable = |key| {
++            environment
++                .iter()
++                .find_map(|value: &String| {
++                    let (name, value) = value.split_once('=')?;
++                    (name == key).then(|| std::ffi::OsString::from(value))
++                })
++                .or_else(|| std::env::var_os(key))
++        };
++        let data_dir = variable("XDG_DATA_HOME")
+             .filter(|h| !h.is_empty())
+             .map(std::path::PathBuf::from)
+             .filter(|p| p.is_absolute())
+@@ -39,20 +54,12 @@ impl Service {
+             })?;
+
+         // Compute PAM socket path from environment variable
+-        let pam_socket = std::env::var_os("OO7_PAM_SOCKET").map(std::path::PathBuf::from);
++        let pam_socket = variable("OO7_PAM_SOCKET").map(std::path::PathBuf::from);
+
+-        let service = Self::new(data_dir, pam_socket, true);
+-
+-        // Start PAM listener early so it can buffer secrets arriving before
+-        // D-Bus is ready (e.g. during PAM-initiated login startup).
+-        tracing::info!("Starting PAM listener");
+-        let pam_listener = crate::pam_listener::PamListener::new(service.clone());
+-        let pam_listener_replay = pam_listener.clone();
+-        tokio::spawn(async move {
+-            if let Err(e) = pam_listener.start().await {
+-                tracing::error!("PAM listener error: {}", e);
+-            }
+-        });
++        let mut service = Self::new(data_dir, pam_socket, true);
++        if managed {
++            service.managed_keyring = Some(std::sync::Arc::new(tokio::sync::Mutex::new(())));
++        }
+
+         // The name is requested only once the service is initialized
+         let connection = zbus::connection::Builder::session()
+@@ -80,7 +87,10 @@ impl Service {
+             .initialize(connection, discovered_keyrings, secret, true)
+             .await?;
+
+-        let mut flags = RequestNameFlags::ALLOW_REPLACEMENT | RequestNameFlags::DO_NOT_QUEUE;
++        let mut flags = RequestNameFlags::DO_NOT_QUEUE;
++        if !managed {
++            flags |= RequestNameFlags::ALLOW_REPLACEMENT;
++        }
+         if request_replacement {
+             flags |= RequestNameFlags::REPLACE_EXISTING;
+         }
+@@ -97,10 +107,17 @@ impl Service {
+             }
+         }
+
+-        // Replay any secrets that the PAM listener buffered during startup
+-        pam_listener_replay.replay_buffered_secrets().await;
++        // A process that failed to acquire the bus name must leave the owner's
++        // PAM listener in place.
++        let pam_listener = crate::pam_listener::PamListener::new(service.clone());
++        pam_listener.replay_buffered_secrets().await;
++        tokio::spawn(async move {
++            if let Err(error) = pam_listener.start().await {
++                tracing::error!("PAM listener error: {error}");
++            }
++        });
+
+-        Ok(connection_clone)
++        Ok((connection_clone, service))
+     }
+
+     #[cfg(any(test, feature = "test-util"))]
+@@ -383,3 +400,22 @@ impl Service {
+         }
+     }
+ }
++
++async fn managed_user_environment() -> Vec<String> {
++    let query = async {
++        let connection = zbus::Connection::session().await?;
++        let manager = zbus::Proxy::new(
++            &connection,
++            "org.freedesktop.systemd1",
++            "/org/freedesktop/systemd1",
++            "org.freedesktop.systemd1.Manager",
++        )
++        .await?;
++        manager.get_property::<Vec<String>>("Environment").await
++    };
++    tokio::time::timeout(std::time::Duration::from_secs(2), query)
++        .await
++        .ok()
++        .and_then(Result::ok)
++        .unwrap_or_default()
++}
 diff --git a/server/src/service/mod.rs b/server/src/service/mod.rs
-index e56bef0..b97a062 100644
+index e56bef0..3e87fc6 100644
 --- a/server/src/service/mod.rs
 +++ b/server/src/service/mod.rs
 @@ -30,7 +30,7 @@ use zbus::{
@@ -1040,7 +1545,17 @@ index e56bef0..b97a062 100644
      Cli,
  }
  
-@@ -463,6 +464,9 @@ impl Service {
+@@ -70,7 +71,8 @@ pub struct Service {
+     // pending keyring migrations: name -> migration
+     pub(crate) pending_migrations: Arc<Mutex<HashMap<String, PendingMigration>>>,
+     // Data directory for keyrings (e.g., ~/.local/share or test temp dir)
+-    data_dir: std::path::PathBuf,
++    pub(crate) managed_keyring: Option<Arc<Mutex<()>>>,
++    pub(crate) data_dir: std::path::PathBuf,
+     // PAM socket path (None for tests that don't need PAM listener)
+     pub(crate) pam_socket: Option<std::path::PathBuf>,
+     // Override for prompter type (mainly for tests)
+@@ -463,6 +465,9 @@ impl Service {
  
              #[cfg(any(feature = "plasma_native_crypto", feature = "plasma_openssl_crypto"))]
              {
@@ -1050,7 +1565,15 @@ index e56bef0..b97a062 100644
                  if in_plasma_environment(&self.connection()).await {
                      return PrompterType::Plasma;
                  }
-@@ -496,6 +500,10 @@ impl Service {
+@@ -489,6 +494,7 @@ impl Service {
+             pending_collections: Arc::new(Mutex::new(HashMap::new())),
+             pending_unlocks: Arc::new(Mutex::new(HashMap::new())),
+             pending_migrations: Arc::new(Mutex::new(HashMap::new())),
++            managed_keyring: None,
+             data_dir,
+             pam_socket,
+             prompter_type_override: Arc::new(Mutex::new(None)),
+@@ -496,6 +502,10 @@ impl Service {
          }
      }
  
@@ -1076,3 +1599,556 @@ index f7113e7..1f857a6 100644
  }
  
  impl fmt::Display for PeerInfo {
+diff --git a/server/src/tpm_login.rs b/server/src/tpm_login.rs
+new file mode 100644
+index 0000000..0b388c5
+--- /dev/null
++++ b/server/src/tpm_login.rs
+@@ -0,0 +1,100 @@
++use std::path::Path;
++
++use oo7::{
++    Key, Secret,
++    file::{LockedKeyring, UnlockedKeyring},
++};
++
++use crate::error::Error;
++
++pub const KEY_SIZE: usize = 16;
++
++async fn require_items(login: LockedKeyring) -> Result<LockedKeyring, Error> {
++    // An empty collection offers no authentication for a password or derived key.
++    if login.items().await?.is_empty() {
++        return Err(oo7::file::Error::IncorrectSecret.into());
++    }
++    Ok(login)
++}
++
++pub async fn derive(data: &Path, password: Secret) -> Result<std::sync::Arc<Key>, Error> {
++    derive_key(LockedKeyring::open_at(data, "login").await?, password).await
++}
++
++async fn derive_key(login: LockedKeyring, password: Secret) -> Result<std::sync::Arc<Key>, Error> {
++    require_items(login)
++        .await?
++        .unlock(password)
++        .await?
++        .key()
++        .await
++        .map_err(oo7::file::Error::from)?
++        .filter(|key| key.as_ref().as_ref().len() == KEY_SIZE)
++        .ok_or_else(|| oo7::file::Error::IncorrectSecret.into())
++}
++
++pub async fn unlock(data: &Path, key: &[u8]) -> Result<UnlockedKeyring, Error> {
++    unlock_keyring(LockedKeyring::open_at(data, "login").await?, key).await
++}
++
++async fn unlock_keyring(login: LockedKeyring, key: &[u8]) -> Result<UnlockedKeyring, Error> {
++    Ok(require_items(login)
++        .await?
++        .unlock_with_key(Key::new(key.to_vec()))
++        .await?)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[tokio::test]
++    async fn derived_key_preserves_password_unlock_and_cannot_open_a_rekeyed_collection() {
++        let temp = tempfile::tempdir().unwrap();
++        let path = temp.path().join("login.keyring");
++        let password = Secret::text("an initial test password");
++        let keyring = UnlockedKeyring::load(&path, Some(password.clone()))
++            .await
++            .unwrap();
++        keyring
++            .create_item(
++                "item",
++                &[("kind", "fixture")],
++                Secret::text("saved item"),
++                false,
++            )
++            .await
++            .unwrap();
++
++        let key = derive_key(LockedKeyring::load(&path).await.unwrap(), password.clone())
++            .await
++            .unwrap();
++        let derived = unlock_keyring(
++            LockedKeyring::load(&path).await.unwrap(),
++            key.as_ref().as_ref(),
++        )
++        .await
++        .unwrap();
++        assert_eq!(
++            derived.items().await.unwrap()[0].secret(),
++            Secret::text("saved item")
++        );
++        assert!(UnlockedKeyring::load(&path, Some(password)).await.is_ok());
++
++        let replacement = Secret::text("a replacement test password");
++        keyring.change_secret(replacement.clone()).await.unwrap();
++        assert!(
++            unlock_keyring(
++                LockedKeyring::load(&path).await.unwrap(),
++                key.as_ref().as_ref()
++            )
++            .await
++            .is_err()
++        );
++        assert!(
++            UnlockedKeyring::load(&path, Some(replacement))
++                .await
++                .is_ok()
++        );
++    }
++}
+diff --git a/server/src/tpm_revoke.rs b/server/src/tpm_revoke.rs
+new file mode 100644
+index 0000000..59af00d
+--- /dev/null
++++ b/server/src/tpm_revoke.rs
+@@ -0,0 +1,51 @@
++use std::io;
++use tokio::sync::MutexGuard;
++
++use crate::service::Service;
++
++pub async fn begin_rekey<'a>(
++    service: &'a Service,
++    path: &str,
++) -> io::Result<Option<MutexGuard<'a, ()>>> {
++    let Some(mutation) = service.managed_keyring.as_ref() else {
++        return Ok(None);
++    };
++    if path != "/org/freedesktop/secrets/collection/login" {
++        return Ok(None);
++    }
++    let guard = mutation.lock().await;
++    #[cfg(target_os = "linux")]
++    retire_credential().await?;
++    Ok(Some(guard))
++}
++
++#[cfg(target_os = "linux")]
++async fn retire_credential() -> io::Result<()> {
++    use std::{path::Path, time::Duration};
++    use tokio::{io::AsyncReadExt, net::UnixStream};
++
++    const SOCKET: &str = "/run/enzimos-keyring-revoke.sock";
++    let uid = rustix::process::getuid().as_raw();
++    let status = format!("/var/lib/enzimos-keyring-unlock/status/{uid}");
++
++    if !Path::new(SOCKET).exists() && !Path::new(&status).exists() {
++        // Installations without the native TPM helper have no sealed state.
++        return Ok(());
++    }
++
++    tokio::time::timeout(Duration::from_secs(8), async {
++        let mut stream = UnixStream::connect(SOCKET).await?;
++        let peer = stream.peer_cred()?;
++        if peer.uid() != 0 || peer.pid() != Some(1) {
++            return Err(io::Error::other("untrusted keyring revocation listener"));
++        }
++        let mut result = [0];
++        stream.read_exact(&mut result).await?;
++        if result != *b"y" {
++            return Err(io::Error::other("keyring credential was not retired"));
++        }
++        Ok(())
++    })
++    .await
++    .map_err(io::Error::other)?
++}
+diff --git a/server/src/tpm_transport.rs b/server/src/tpm_transport.rs
+new file mode 100644
+index 0000000..71e5130
+--- /dev/null
++++ b/server/src/tpm_transport.rs
+@@ -0,0 +1,384 @@
++use std::{
++    io::{self, IoSliceMut},
++    mem::MaybeUninit,
++    os::fd::{FromRawFd, OwnedFd},
++    time::Duration,
++};
++
++use oo7::file::Keyring;
++use rustix::net::{
++    self, AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendFlags,
++    SocketAddrUnix, SocketFlags, SocketType,
++};
++use tokio::io::unix::AsyncFd;
++use zeroize::Zeroizing;
++
++use crate::{service::Service, tpm_login};
++
++const TIMEOUT: Duration = Duration::from_secs(8);
++
++pub fn activate() -> io::Result<()> {
++    let uid = rustix::process::getuid().as_raw();
++    let socket = net::socket_with(
++        AddressFamily::UNIX,
++        SocketType::SEQPACKET,
++        SocketFlags::CLOEXEC,
++        None,
++    )?;
++    net::connect(
++        &socket,
++        &SocketAddrUnix::new(&format!("/run/enzimos-oo7/trigger/{uid}"))?,
++    )?;
++    let peer = net::sockopt::socket_peercred(&socket)?;
++    if !peer.uid.is_root() || peer.pid.as_raw_nonzero().get() != 1 {
++        return Err(io::Error::other("untrusted oo7 activation listener"));
++    }
++    if let Some(directory) = std::env::var_os("CREDENTIALS_DIRECTORY") {
++        let path = std::path::PathBuf::from(directory).join("oo7.keyring-encryption-password");
++        match std::fs::File::open(path) {
++            Ok(credential) => send_activation_credential(&socket, &credential)?,
++            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
++            Err(error) => return Err(error),
++        }
++    }
++    Ok(())
++}
++
++fn send_activation_credential(socket: &OwnedFd, file: &std::fs::File) -> io::Result<()> {
++    use std::{io::IoSlice, os::fd::AsFd};
++    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
++    let mut control = net::SendAncillaryBuffer::new(&mut space);
++    let descriptors = [file.as_fd()];
++    if !control.push(net::SendAncillaryMessage::ScmRights(&descriptors)) {
++        return Err(io::Error::other(
++            "could not attach the activation credential",
++        ));
++    }
++    net::sendmsg(
++        socket,
++        &[IoSlice::new(b"c")],
++        &mut control,
++        SendFlags::NOSIGNAL,
++    )?;
++    Ok(())
++}
++
++pub struct Listeners {
++    trigger: AsyncFd<OwnedFd>,
++    credential: Option<AsyncFd<OwnedFd>>,
++    protected: bool,
++}
++
++impl Listeners {
++    pub fn from_systemd() -> io::Result<Self> {
++        use rustix::process::{self, DumpableBehavior};
++        let pid = std::process::id().to_string();
++        if std::env::var("LISTEN_PID").ok().as_deref() != Some(&pid)
++            || std::env::var("LISTEN_FDS").ok().as_deref() != Some("2")
++        {
++            return Err(io::Error::other("systemd sockets required"));
++        }
++        let names = std::env::var("LISTEN_FDNAMES").unwrap_or_default();
++        let names: Vec<_> = names.split(':').collect();
++        if !matches!(
++            names.as_slice(),
++            ["trigger", "credential"] | ["credential", "trigger"]
++        ) {
++            return Err(io::Error::other("wrong systemd sockets"));
++        }
++        // Check the state left by exec, before explicitly disabling dumps.
++        // On unsupported hosts keep the regular Secret Service without TPM requests.
++        let protected = process::dumpable_behavior()? != DumpableBehavior::Dumpable;
++        process::set_dumpable_behavior(DumpableBehavior::NotDumpable)?;
++        let mut trigger = None;
++        let mut credential = None;
++        for (index, name) in names.into_iter().enumerate() {
++            let socket = adopt_listener(index as i32 + 3)?;
++            match name {
++                "trigger" => trigger = Some(register(socket)?),
++                "credential" if protected => credential = Some(register(socket)?),
++                _ => {}
++            }
++        }
++        Ok(Self {
++            trigger: trigger.ok_or_else(|| io::Error::other("activation socket missing"))?,
++            credential,
++            protected,
++        })
++    }
++
++    pub async fn activation_secret(&self) -> Option<oo7::Secret> {
++        if !self.protected {
++            return None;
++        }
++        tokio::time::timeout(Duration::from_millis(100), async {
++            let peer = accept(&self.trigger).await?;
++            read_activation_credential(peer).await
++        })
++        .await
++        .ok()
++        .and_then(Result::ok)
++        .flatten()
++    }
++
++    pub async fn run(self, service: Service) -> io::Result<()> {
++        loop {
++            let accept_credential = async {
++                if let Some(listener) = self.credential.as_ref() {
++                    accept(listener).await
++                } else {
++                    std::future::pending().await
++                }
++            };
++            tokio::select! {
++                trigger = accept(&self.trigger) => {
++                    let peer = trigger?;
++                    if self.protected {
++                        let service = service.clone();
++                        tokio::spawn(async move {
++                            if let Ok(Ok(Some(secret))) =
++                                tokio::time::timeout(TIMEOUT, read_activation_credential(peer)).await
++                            {
++                                let listener = crate::pam_listener::PamListener::new(service);
++                                let _ = listener.try_unlock_collections(&secret).await;
++                            }
++                        });
++                    }
++                },
++                credential = accept_credential => {
++                    let peer = credential?;
++                    if net::sockopt::socket_peercred(&peer)?.uid.is_root() {
++                        let service = service.clone();
++                        tokio::spawn(async move {
++                            if let Err(error) = credential_request(peer, service).await {
++                                tracing::warn!("Protected login request failed: {error}");
++                            }
++                        });
++                    }
++                }
++            }
++        }
++    }
++}
++
++#[allow(unsafe_code)]
++fn register(socket: OwnedFd) -> io::Result<AsyncFd<OwnedFd>> {
++    // SAFETY: AsyncFd owns the descriptor and keeps its open description
++    // stable until after registering and using it.
++    unsafe { AsyncFd::register(socket) }.map_err(io::Error::other)
++}
++
++#[allow(unsafe_code)]
++fn adopt_listener(fd: i32) -> io::Result<OwnedFd> {
++    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
++    use rustix::io::{FdFlags, fcntl_setfd};
++    // SAFETY: only invoked once for each systemd-inherited descriptor.
++    let socket = unsafe { OwnedFd::from_raw_fd(fd) };
++    fcntl_setfd(&socket, FdFlags::CLOEXEC)?;
++    fcntl_setfl(&socket, fcntl_getfl(&socket)? | OFlags::NONBLOCK)?;
++    Ok(socket)
++}
++
++async fn accept(listener: &AsyncFd<OwnedFd>) -> io::Result<OwnedFd> {
++    loop {
++        let mut ready = listener.readable().await?;
++        if let Ok(result) = ready.try_io(|source| {
++            net::accept_with(
++                source.get_ref(),
++                SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
++            )
++            .map_err(io::Error::from)
++        }) {
++            return result;
++        }
++    }
++}
++
++fn receive(socket: &OwnedFd) -> io::Result<(Zeroizing<Vec<u8>>, Option<OwnedFd>)> {
++    let mut body = Zeroizing::new(vec![0; 1025]);
++    let mut iov = [IoSliceMut::new(&mut body)];
++    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
++    let mut control = RecvAncillaryBuffer::new(&mut space);
++    let received = net::recvmsg(socket, &mut iov, &mut control, RecvFlags::CMSG_CLOEXEC)?;
++    let mut lease = None;
++    for message in control.drain() {
++        if let RecvAncillaryMessage::ScmRights(files) = message {
++            for file in files {
++                if lease.replace(file).is_some() {
++                    return Err(io::Error::other("multiple credential leases"));
++                }
++            }
++        }
++    }
++    if received
++        .flags
++        .intersects(net::ReturnFlags::TRUNC | net::ReturnFlags::CTRUNC)
++    {
++        return Err(io::Error::other("truncated login request"));
++    }
++    body.truncate(received.bytes);
++    Ok((body, lease))
++}
++
++async fn read_activation_credential(peer: OwnedFd) -> io::Result<Option<oo7::Secret>> {
++    use tokio::io::AsyncReadExt;
++    if net::sockopt::socket_peercred(&peer)?.uid != rustix::process::getuid() {
++        return Ok(None);
++    }
++    let peer = register(peer)?;
++    let (body, file) = loop {
++        let mut ready = peer.readable().await?;
++        if let Ok(result) = ready.try_io(|source| receive(source.get_ref())) {
++            break result?;
++        }
++    };
++    let (b"c", Some(file)) = (body.as_slice(), file) else {
++        return Ok(None);
++    };
++    let file = std::fs::File::from(file);
++    let meta = file.metadata()?;
++    const MAX_CREDENTIAL: u64 = 64 * 1024;
++    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_CREDENTIAL {
++        return Ok(None);
++    }
++    let mut bytes = Zeroizing::new(Vec::new());
++    tokio::fs::File::from_std(file)
++        .take(MAX_CREDENTIAL + 1)
++        .read_to_end(&mut bytes)
++        .await?;
++    if bytes.is_empty() || bytes.len() as u64 > MAX_CREDENTIAL {
++        return Ok(None);
++    }
++    Ok(Some(oo7::Secret::from(bytes.as_slice())))
++}
++
++async fn credential_request(peer: OwnedFd, service: Service) -> Result<(), crate::error::Error> {
++    // The root client takes the transaction lock only after this readiness
++    // packet. Rekey holds these locks in the same order.
++    let _mutation = service
++        .managed_keyring
++        .as_ref()
++        .expect("managed daemon")
++        .lock()
++        .await;
++    net::send(&peer, b"r", SendFlags::NOSIGNAL).map_err(io::Error::from)?;
++    let peer = register(peer)?;
++    let (body, lease) = tokio::time::timeout(TIMEOUT, async {
++        loop {
++            let mut ready = peer.readable().await?;
++            if let Ok(result) = ready.try_io(|socket| receive(socket.get_ref())) {
++                return result;
++            }
++        }
++    })
++    .await
++    .map_err(io::Error::other)??;
++    match (body.split_first(), lease) {
++        (Some((b'E', password)), None) if !password.is_empty() => {
++            if let Ok(key) = tpm_login::derive(&service.data_dir, oo7::Secret::from(password)).await
++            {
++                net::send(peer.get_ref(), key.as_ref().as_ref(), SendFlags::NOSIGNAL)
++                    .map_err(io::Error::from)?;
++            }
++        }
++        (Some((b'D', key)), Some(lease)) if key.len() == tpm_login::KEY_SIZE => {
++            let result = async {
++                let keyring = tpm_login::unlock(&service.data_dir, key).await?;
++                let collection = service
++                    .collection_from_path(
++                        &zbus::wire::ObjectPath::try_from(
++                            "/org/freedesktop/secrets/collection/login",
++                        )
++                        .expect("static collection object path"),
++                    )
++                    .await
++                    .ok_or(oo7::file::Error::IncorrectSecret)?;
++                if collection.is_locked().await {
++                    collection
++                        .apply_migrated_keyring(Keyring::Unlocked(keyring))
++                        .await?;
++                }
++                Ok::<_, crate::error::Error>(())
++            }
++            .await;
++            let response = match result {
++                Ok(()) => b"y",
++                Err(crate::error::Error::File(oo7::file::Error::IncorrectSecret)) => b"n",
++                Err(_) => b"e",
++            };
++            net::send(peer.get_ref(), response, SendFlags::NOSIGNAL).map_err(io::Error::from)?;
++            drop(lease);
++        }
++        _ => return Err(io::Error::other("invalid login request").into()),
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::{io::Write, sync::Arc};
++
++    fn packet_pair() -> (OwnedFd, OwnedFd) {
++        net::socketpair(
++            AddressFamily::UNIX,
++            SocketType::SEQPACKET,
++            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
++            None,
++        )
++        .unwrap()
++    }
++
++    #[tokio::test]
++    async fn activation_forwards_the_imported_credential_descriptor() {
++        let (sender, receiver) = packet_pair();
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("oo7.keyring-encryption-password");
++        let mut output = std::fs::File::create(&path).unwrap();
++        output.write_all(b"fixture credential").unwrap();
++        drop(output);
++        let file = std::fs::File::open(&path).unwrap();
++        send_activation_credential(&sender, &file).unwrap();
++        drop(file);
++        std::fs::remove_file(path).unwrap();
++        let received = read_activation_credential(receiver).await.unwrap();
++        assert_eq!(
++            received,
++            Some(oo7::Secret::from(b"fixture credential".as_slice()))
++        );
++    }
++
++    #[tokio::test]
++    async fn delivery_reserves_the_mutation_guard_before_requesting_the_root_lease() {
++        let (sender, receiver) = packet_pair();
++        let dir = tempfile::tempdir().unwrap();
++        let mut service = Service::new(dir.path().into(), None, true);
++        let mutation = Arc::new(tokio::sync::Mutex::new(()));
++        service.managed_keyring = Some(mutation.clone());
++        let rekey = mutation.lock().await;
++        let worker = tokio::spawn(credential_request(receiver, service));
++        let sender = register(sender).unwrap();
++        assert!(
++            tokio::time::timeout(Duration::from_millis(100), sender.readable())
++                .await
++                .is_err()
++        );
++        drop(rekey);
++        let mut ready = tokio::time::timeout(Duration::from_secs(2), sender.readable())
++            .await
++            .unwrap()
++            .unwrap();
++        let mut body = [0];
++        let length = ready
++            .try_io(|source| {
++                net::recv(source.get_ref(), &mut body[..], RecvFlags::empty())
++                    .map(|(_, length)| length)
++                    .map_err(io::Error::from)
++            })
++            .unwrap()
++            .unwrap();
++        assert_eq!(length, 1);
++        assert_eq!(body, *b"r");
++        worker.abort();
++    }
++}

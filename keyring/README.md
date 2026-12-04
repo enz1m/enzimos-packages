@@ -12,6 +12,16 @@ the Secret Service bus name. oo7 handles migration of existing keyrings and
 updates matching keyrings on password changes. A password reset without the
 previous password leaves the old keyring encrypted.
 
+With separate consent, a password sign-in derives the file encryption key for
+the existing Login collection. An enrolled fingerprint can release that key
+to a non-dumpable oo7 process in the registered graphical session through an
+inherited descriptor. The key unlocks only the Login collection and leaves
+the password-based file format intact. An empty collection offers no item
+with which to validate the key and stays eligible for password enrollment
+after it has an item. Secret Service remains shared by sessions of the same
+UID. A Login collection rekey asks the system socket to discard the sealed
+credential for the authenticated peer UID.
+
 An expired password is changed at login before the user's session exists, so
 the PAM module keeps that change on the PAM handle. When the session opens, the
 helper unlocks the keyrings with the old password and the module sends the
