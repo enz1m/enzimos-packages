@@ -95,6 +95,7 @@ mod boot_capture_member;
 pub mod boot_entries;
 pub mod boot_menu;
 pub mod boot_options;
+mod boot_management;
 pub mod boot_volume;
 pub mod catalog;
 pub mod control_record;

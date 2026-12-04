@@ -211,6 +211,10 @@ pub(crate) fn archive_retried_input(id: &str, manifest: &Value) -> Result<()> {
 /// Fails when `options` contains a recovery marker, a package transaction is running, or
 /// publication fails.
 pub fn publish_locked(options: &str, lock: &files::Lock) -> Result<Value> {
+    require(
+        crate::boot_management::observe()? != crate::boot_management::Management::Depthcharge,
+        "EFI recovery image publication is unavailable with depthcharge boot management",
+    )?;
     records::command_line(options)?;
     require(
         !options
