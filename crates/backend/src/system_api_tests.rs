@@ -435,11 +435,6 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
     let light_bar = Arc::new(light_bar::LightBar::for_bar(
         std::fs::File::open(&ec).unwrap(),
     ));
-    let watch = tokio::spawn({
-        let light_bar = Arc::clone(&light_bar);
-        let authority = approval_authority.clone();
-        async move { light_bar.watch(&authority).await }
-    });
     api.light_bar = Some(Arc::clone(&light_bar));
     let jobs = std::sync::Arc::clone(&api.jobs);
     let service = tokio::spawn(system_service::serve(stream, api, Duration::from_secs(60)));
@@ -464,13 +459,6 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
         .await
         .unwrap();
     let brightness = || std::fs::read_to_string(ec.join("brightness")).unwrap_or_default();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while brightness() != "255\n" {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("restore firmware white on start");
     let frame =
         r#"{"frame":{"brightness":64,"segments":[[0,0,255],[0,0,255],[0,0,255],[0,0,255]]}}"#;
     let bar_request = |body: String| {
@@ -492,6 +480,31 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
             .unwrap()
         }
     };
+    let response = bar_request(r#""dark""#.into()).await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&response).unwrap()["status"],
+        "applied"
+    );
+    assert!(light_bar.retained());
+    assert_eq!(brightness(), "");
+    let watch = tokio::spawn({
+        let light_bar = Arc::clone(&light_bar);
+        let authority = approval_authority.clone();
+        async move { light_bar.watch(&authority).await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while brightness() != "0\n" {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("honor Off selected during backend activation");
+    let response = bar_request(r#""restore""#.into()).await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&response).unwrap()["status"],
+        "applied"
+    );
+    assert_eq!(brightness(), "255\n");
     state.hold_light_bar.store(true, Ordering::SeqCst);
     let rejected = tokio::spawn(bar_request(frame.into()));
     tokio::time::timeout(Duration::from_secs(1), async {

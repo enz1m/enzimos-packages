@@ -294,6 +294,7 @@ impl LightBar {
             let _ = state.restore(true);
             state.paused = false;
         }
+        self.reconcile_dark(authority).await;
         loop {
             let next_expiry = {
                 let state = self.state.lock().map_err(unavailable)?;
