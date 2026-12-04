@@ -1609,6 +1609,38 @@ pub fn confirm_restore_point(id: &str) -> Result<Value> {
     restore::confirm(id)
 }
 
+/// Recover space for an exact, staged recovery publication.
+pub fn reserve_recovery_publication(needed: u64) -> Result<Value> {
+    operation::root_only()?;
+    if !enabled()? {
+        return Ok(value!({"status":"managed-updates-disabled"}));
+    }
+    require(
+        !storage_runtime::live_preview(),
+        "recovery publication is disabled in restore point previews",
+    )?;
+    let lock = operation::lock()?;
+    let guard = storage_runtime::Guard::observe()?;
+    let mut pacman_lock = crate::pacman_lock::PacmanLock::acquire()?;
+    let state = State::open(false)?;
+    crate::recovery_bootstrap::protect_credentials()?;
+    let esp = crate::boot_volume::Volume::observe()?;
+    let before = update_resources::available(&esp.directory)?;
+    if before < needed {
+        retention::make_room(
+            &state,
+            field(&guard.configuration, "control_subvol")?,
+            &lock,
+            needed,
+        )?;
+    }
+    guard.recheck()?;
+    lock.recheck()?;
+    let after = update_resources::available(&esp.directory)?;
+    pacman_lock.close()?;
+    Ok(value!({"status":"space-reserved","before":before,"after":after,"needed":needed}))
+}
+
 /// Remove older unpinned restore points while keeping at least the newest one.
 ///
 /// # Errors

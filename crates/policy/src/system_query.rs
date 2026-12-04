@@ -261,11 +261,16 @@ pub(crate) fn package_rows(bytes: &[u8]) -> Result<Value> {
             .split_whitespace()
             .next()
             .ok_or_else(|| Error("empty package status row".into()))?;
+        let package = if name == "enzimos-native-policy-v2" {
+            "enzimos-native-policy"
+        } else {
+            name
+        };
         require(
-            PACKAGES.contains(&name) && seen.insert(name),
+            PACKAGES.contains(&package) && seen.insert(package),
             "foreign or duplicate status package",
         )?;
-        result.insert(name.to_owned(), package_version(row.as_bytes(), name)?);
+        result.insert(package.to_owned(), package_version(row.as_bytes(), name)?);
     }
     Ok(Value::Object(result))
 }

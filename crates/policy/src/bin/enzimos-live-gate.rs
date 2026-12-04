@@ -25,6 +25,12 @@ fn run() -> Result<()> {
             );
             return Ok(());
         }
+        [action, needed] if action == "reserve-recovery-publication" => {
+            let needed = needed
+                .parse::<u64>()
+                .map_err(|_| Error("invalid recovery publication size".into()))?;
+            enzimos_policy::live_update::reserve_recovery_publication(needed)?
+        }
         [action] if action == "prune-restore-points" => {
             enzimos_policy::live_update::prune_restore_points()?
         }

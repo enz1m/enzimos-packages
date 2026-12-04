@@ -29,11 +29,15 @@ pub(super) fn republishes(package: &str) -> bool {
         package,
         "linux"
             | "enzimos-recovery-env"
+            | "enzimos-recovery-env-v2"
             | "enzimos-rust-recovery-ui"
             | "enzimos-rust-packages"
+            | "enzimos-rust-packages-v2"
             | "enzimos-native-policy"
+            | "enzimos-native-policy-v2"
             | "enzimos-rust-updates"
             | "enzimos-desktop-runtime"
+            | "enzimos-desktop-runtime-v2"
     )
 }
 
@@ -45,7 +49,7 @@ pub(super) fn recovery_reserve<'a>(
     let mut installs_publisher = false;
     for name in packages {
         scheduled |= republishes(name);
-        installs_publisher |= name == "enzimos-recovery-env";
+        installs_publisher |= matches!(name, "enzimos-recovery-env" | "enzimos-recovery-env-v2");
     }
     // The hook can install its own publisher. The service only runs with the
     // system manager present and on a volume with a loader entries directory.
