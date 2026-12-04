@@ -12,12 +12,17 @@ pub(super) const STOPPED: &str =
 pub(super) fn candidate(row: &Value) -> bool {
     let observation = &row["plan"]["observation"];
     row["state"] == "uncertain"
-        && row["operation"] == "update-apply"
+        && (row["operation"] == "update-apply" || depthcharge_live(row))
         && matches!(
             observation["source"].as_str(),
             Some("rolling" | "migration")
         )
         && observation["rolling_review"].is_object()
+}
+
+pub(super) fn depthcharge_live(row: &Value) -> bool {
+    row["operation"] == "live-update-apply"
+        && row["plan"]["observation"]["boot_management"] == "depthcharge-android-v4"
 }
 
 /// The completed record for `row` once its attempt has `settled`.
@@ -30,11 +35,14 @@ pub(super) fn resolved(row: &Value, settled: Settled) -> Result<Option<Value>> {
     let mut next = row.clone();
     next["state"] = value!("completed");
     next["progress"] = value!("completed");
-    next["result"] = match settled {
-        Settled::Prepared(status) => value!({
+    next["result"] = match (depthcharge_live(row), settled) {
+        (true, Settled::Prepared(_)) => value!({"id":generation,"status":"applied-restart"}),
+        (true, Settled::Stopped) => value!({"id":generation,"status":"failed",
+            "message":STOPPED,"interrupted":false}),
+        (false, Settled::Prepared(status)) => value!({
             "generation":generation,"status":status,"reboot_requested":false
         }),
-        Settled::Stopped => value!({
+        (false, Settled::Stopped) => value!({
             "generation":generation,"status":"failed-no-change","message":STOPPED,
             "reboot_requested":false
         }),
