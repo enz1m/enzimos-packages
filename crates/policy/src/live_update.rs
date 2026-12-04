@@ -1564,6 +1564,9 @@ pub fn try_restore_point(id: &str, flavor: &str) -> Result<Value> {
 ///
 /// Refuses unreadable or invalid local state.
 pub fn settings_view() -> Result<Value> {
+    if crate::boot_management::depthcharge()? {
+        return crate::rolling_apply::depthcharge_settings();
+    }
     view::settings()
 }
 
