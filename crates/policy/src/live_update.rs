@@ -168,6 +168,16 @@ fn component_prewrite(record: &Value) -> bool {
     )
 }
 
+fn receipt_owner_active(record: &Value) -> bool {
+    let owner = record["pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok());
+    let device = record["lock"]["device"].as_u64();
+    let inode = record["lock"]["inode"].as_u64();
+    matches!((owner, device, inode), (Some(pid), Some(dev), Some(ino))
+        if holds_lock(pid, dev, ino))
+}
+
 pub(crate) fn external_writer_idle(lock: &files::Lock) -> Result<()> {
     if !enabled()? {
         return Ok(());
@@ -179,6 +189,7 @@ pub(crate) fn external_writer_idle(lock: &files::Lock) -> Result<()> {
         retention::idle(&state)?;
         let current = state.read(CURRENT, LIMIT)?;
         if let Some(record) = current.as_ref().filter(|r| pending(r)) {
+            require(!receipt_owner_active(record), operation::BUSY)?;
             if component_prewrite(record) && !storage_runtime::live_preview() {
                 reconcile_locked(lock)?;
             } else {
@@ -194,14 +205,21 @@ pub(crate) fn external_writer_idle(lock: &files::Lock) -> Result<()> {
     )
 }
 
-pub(crate) fn component_failure() -> Result<&'static str> {
-    let lock = operation::lock_for_live_update()?;
+pub(crate) fn component_failure(digest: &str) -> Result<&'static str> {
+    let lock = match operation::lock_for_live_update() {
+        Ok(lock) => lock,
+        Err(error) if error.0 == operation::BUSY => return Ok("busy"),
+        Err(error) => return Err(error),
+    };
     let Some(state) = State::optional()? else {
         return Ok("failed");
     };
     let Some(record) = state.read(CURRENT, LIMIT)?.filter(pending) else {
         return Ok("failed");
     };
+    if record["review_sha256"] != digest {
+        return Ok("failed");
+    }
     if component_prewrite(&record) {
         reconcile_locked(&lock)?;
         Ok("failed")
@@ -1702,11 +1720,7 @@ pub fn status() -> Result<Value> {
     let Some(r) = state.read(CURRENT, LIMIT)? else {
         return Ok(value!({"schema":1,"phase":"idle","pacman_lock":active_lock,"job":job}));
     };
-    let owner = r["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok());
-    let device = r["lock"]["device"].as_u64();
-    let inode = r["lock"]["inode"].as_u64();
-    let owner_active = matches!((owner, device, inode), (Some(pid), Some(dev), Some(ino))
-        if holds_lock(pid, dev, ino));
+    let owner_active = receipt_owner_active(&r);
     let interrupted =
         pending(&r) && (r["boot_id"] != operation::boot_id()? || !active_lock || !owner_active);
     Ok(

@@ -395,14 +395,9 @@ fn install_or_remove(selection: &Value, expected: Option<&Value>, origin: &str) 
             return Err(Error(code.into()));
         }
     }
-    let active = value!({"plan":plan,"sync":check.db.join("sync")});
-    files::atomic(
-        Path::new(ACTIVE),
-        &json::canonical(&active)?,
-        0o600,
-        Some(0),
-        true,
-    )?;
+    let active = json::canonical(&value!({"plan":plan,"sync":check.db.join("sync")}))?;
+    let digest = json::sha256(&active);
+    files::atomic(Path::new(ACTIVE), &active, 0o600, Some(0), true)?;
     let output = process::run(
         rolling_update::TRANSACTION,
         &["ai-component", path_string(&check.configuration)?, ACTIVE],
@@ -411,14 +406,17 @@ fn install_or_remove(selection: &Value, expected: Option<&Value>, origin: &str) 
         LIMIT,
     );
     fs::remove_file(ACTIVE)?;
-    let output = output?;
-    if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr);
+    let error = match output {
+        Ok(output) if output.status.success() => None,
+        Ok(output) => Some(String::from_utf8_lossy(&output.stderr).into_owned()),
+        Err(error) => Some(error.0),
+    };
+    if let Some(detail) = error {
         eprintln!(
             "optional component commit: {}",
             crate::diagnostic::bounded(&detail)
         );
-        let status = live_update::component_failure().unwrap_or("repair-required");
+        let status = live_update::component_failure(&digest).unwrap_or("repair-required");
         if status == "repair-required" {
             return Err(Error(status.into()));
         }
@@ -502,7 +500,7 @@ pub fn change(selection: &Value, expected: &Value) -> Result<Value> {
             );
             match error.0.as_str() {
                 "ai-update-required" => "update-required",
-                operation::BUSY => "busy",
+                operation::BUSY | "busy" => "busy",
                 "job-plan-changed" => "changed",
                 "repair-required" | "ai-component-repair-required" => "repair-required",
                 "ai-component-trust-refused" => "trust-refused",
