@@ -266,3 +266,46 @@ fn settles_an_interrupted_rolling_update_once_with_its_known_outcome() {
         assert!(!interrupted_update::candidate(&other));
     }
 }
+
+#[test]
+fn settles_a_depthcharge_settings_job_with_the_live_restart_result() {
+    use enzimos_policy::update_interruption::Settled;
+    let _fork_guard = crate::LOCK_FIXTURE_GUARD.lock().unwrap();
+    let temp = protected_temp();
+    let owner = enzimos_platform::process_identity::effective_uid();
+    let mut store = Store::open_owned(temp.path(), owner, || Ok(())).unwrap();
+    let planned = store
+        .plan(ID, owner, "live-update-apply", || {
+            Ok(
+                value!({"schema":1,"operation":"live-update-apply","request_id":ID,
+            "selection":{"review_sha256":"c".repeat(64)},
+            "observation":{"schema":1,"source":"rolling",
+                "boot_id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                "boot_management":"depthcharge-android-v4",
+                "rolling_review":{"status":"available","sha256":"c".repeat(64)},
+                "storage":{"root_subvol":"enzimos-root"}}}),
+            )
+        })
+        .unwrap();
+    let digest = planned["plan_sha256"].as_str().unwrap();
+    store
+        .advance(ID, owner, digest, "queued", "queued", Value::Null)
+        .unwrap();
+    assert!(store.update_in_progress().unwrap());
+    store
+        .advance(ID, owner, digest, "running", "finishing", Value::Null)
+        .unwrap();
+    store
+        .advance(ID, owner, digest, "uncertain", "finishing", Value::Null)
+        .unwrap();
+    assert!(interrupted_update::candidate(
+        &store.status(ID, owner).unwrap()
+    ));
+    store
+        .settle_interrupted_update(ID, Settled::Prepared("prepared-not-rebooted"))
+        .unwrap();
+    assert_eq!(
+        store.status(ID, owner).unwrap()["result"],
+        value!({"status":"applied-restart","id":format!("api-{ID}")})
+    );
+}
