@@ -137,6 +137,11 @@ impl Observed {
             }
         }
         let esp_copies = names(ESP_IMAGES, ".copy-")?;
+        if crate::boot_management::observe()? == crate::boot_management::Management::Depthcharge
+            && (!publications.is_empty() || !esp_copies.is_empty())
+        {
+            unrecognized.push("depthcharge:unexpected-efi-publication".into());
+        }
         for (id, row) in &publications {
             if !recognized(id)
                 || !(row["rolling_trial"] == true || row["retained_snapshot"] == true)
@@ -345,6 +350,21 @@ pub fn settle_locked(
         generation.starts_with("api-") && recognized(generation),
         "rolling update generation name",
     )?;
+    if crate::boot_management::observe()? == crate::boot_management::Management::Depthcharge {
+        if operation::boot_id()? != boot_id {
+            return Ok(None);
+        }
+        let publication = crate::boot_management::publisher(&["status"], &mut || lock.recheck())?;
+        return Ok(Some(
+            if publication["generation"].as_str() == generation.strip_prefix("api-")
+                && publication["activation"]["action"] == "restart"
+            {
+                Settled::Prepared("prepared-not-rebooted")
+            } else {
+                Settled::Stopped
+            },
+        ));
+    }
     let observed = Observed::read()?;
     if !observed.unrecognized.is_empty() {
         return Ok(None);
