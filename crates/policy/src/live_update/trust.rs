@@ -21,9 +21,13 @@ pub(super) fn digest(path: &Path) -> Result<String> {
 }
 
 pub(super) fn databases(repos: &[String]) -> Result<Value> {
+    databases_at(Path::new("/var/lib/pacman/sync"), repos)
+}
+
+pub(super) fn databases_at(sync: &Path, repos: &[String]) -> Result<Value> {
     let mut census = serde_json::Map::new();
     for repo in repos {
-        let path = Path::new("/var/lib/pacman/sync").join(format!("{repo}.db"));
+        let path = sync.join(format!("{repo}.db"));
         let signature = path.with_extension("db.sig");
         let signature = match std::fs::symlink_metadata(&signature) {
             Ok(_) => value!(digest(&signature)?),

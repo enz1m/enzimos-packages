@@ -157,25 +157,57 @@ fn pending(record: &Value) -> bool {
     )
 }
 
-pub(crate) fn external_writer_idle() -> Result<()> {
+fn component_prewrite(record: &Value) -> bool {
+    record["component"].as_str().is_some_and(|name| {
+        enzimos_platform::ai_components::COMPONENTS
+            .iter()
+            .any(|row| row.package == name)
+    }) && matches!(
+        record["phase"].as_str(),
+        Some("intent" | "snapshot-verified" | "boot-ready" | "boot-selected")
+    )
+}
+
+pub(crate) fn external_writer_idle(lock: &files::Lock) -> Result<()> {
     if !enabled()? {
         return Ok(());
     }
-    require(
-        !lock_present()?,
-        "managed Pacman transaction is active or its lock requires review",
-    )?;
     if let Some(state) = State::optional()? {
         if !restore::trial_running(&state)? {
             restore::idle(&state)?;
         }
         retention::idle(&state)?;
-        require(
-            !state.read(CURRENT, LIMIT)?.is_some_and(|r| pending(&r)),
-            "unfinished managed live update requires review",
-        )?;
+        let current = state.read(CURRENT, LIMIT)?;
+        if let Some(record) = current.as_ref().filter(|r| pending(r)) {
+            if component_prewrite(record) && !storage_runtime::live_preview() {
+                reconcile_locked(lock)?;
+            } else {
+                return Err(Error(
+                    "unfinished managed live update requires review".into(),
+                ));
+            }
+        }
     }
-    Ok(())
+    require(
+        !lock_present()?,
+        "managed Pacman transaction is active or its lock requires review",
+    )
+}
+
+pub(crate) fn component_failure() -> Result<&'static str> {
+    let lock = operation::lock_for_live_update()?;
+    let Some(state) = State::optional()? else {
+        return Ok("failed");
+    };
+    let Some(record) = state.read(CURRENT, LIMIT)?.filter(pending) else {
+        return Ok("failed");
+    };
+    if component_prewrite(&record) {
+        reconcile_locked(&lock)?;
+        Ok("failed")
+    } else {
+        Ok("repair-required")
+    }
 }
 
 #[allow(
@@ -504,9 +536,14 @@ fn wire_affected(t: &Transaction) -> u64 {
         .fold(0, |previous, next| previous | u64::from(next))
 }
 
-fn component_change(t: &Transaction, live: &BTreeMap<String, String>) -> Result<bool> {
+pub(crate) fn component_trust(review: &Value) -> Result<()> {
+    trust::epoch(&State::open(false)?, &worker::recorded_databases(review)?)?;
+    Ok(())
+}
+
+fn component_change(t: &Transaction, live: &BTreeMap<String, String>) -> Result<Option<Value>> {
     let Some(name) = t.component.as_ref() else {
-        return Ok(false);
+        return Ok(None);
     };
     use enzimos_platform::ai_components::{COMPONENTS, detect};
     let path = Path::new(crate::rolling_update::TRANSACTION);
@@ -517,19 +554,27 @@ fn component_change(t: &Transaction, live: &BTreeMap<String, String>) -> Result<
             && installed.uid() == 0
             && installed.mode() & 0o022 == 0
             && files::identity(&installed) == files::identity(&writer)
-            && t.review.is_none()
+            && t.review.is_some()
             && COMPONENTS.iter().any(|row| row.package == name.as_str()),
         "AI component request does not match the installed package writer",
     )?;
+    let active = crate::ai_components::active_review()?;
+    require(
+        t.review.as_deref() == Some(&json::sha256(&json::canonical(&active)?))
+            && active["plan"]["package"] == *name,
+        "AI package review changed before admission",
+    )?;
+    let plan = &active["plan"];
     if t.add.is_empty() {
         require(
-            t.remove.iter().any(|removed| &removed.name == name),
+            plan["change"] == "remove" && t.remove.iter().any(|removed| &removed.name == name),
             "AI component removal does not include its selected package",
         )?;
-        return Ok(true);
+        return Ok(Some(active));
     }
     require(
-        t.remove.is_empty()
+        plan["change"] == "install"
+            && t.remove.is_empty()
             && t.add.iter().all(|pkg| !live.contains_key(&pkg.name))
             && t.add
                 .iter()
@@ -537,7 +582,32 @@ fn component_change(t: &Transaction, live: &BTreeMap<String, String>) -> Result<
             && detect().iter().any(|row| row.package == name.as_str()),
         "AI installation must add a matching component without changing installed packages",
     )?;
-    Ok(false)
+    Ok(Some(active))
+}
+
+fn effect_rows_match(review: &Value, additions: &[Value], removals: &[Value]) -> bool {
+    let set =
+        |rows: &[Value], fields: &[&str]| -> Option<std::collections::BTreeSet<Vec<String>>> {
+            rows.iter()
+                .map(|row| {
+                    fields
+                        .iter()
+                        .map(|field| row[*field].as_str().map(str::to_owned))
+                        .collect()
+                })
+                .collect()
+        };
+    let matches = |expected: &Value, actual: &[Value], fields: &[&str]| {
+        expected.as_array().is_some_and(|expected| {
+            expected.len() == actual.len()
+                && set(actual, fields).is_some_and(|actual| set(expected, fields) == Some(actual))
+        })
+    };
+    matches(
+        &review["packages"],
+        additions,
+        &["name", "version", "repo", "sha256"],
+    ) && matches(&review["removals"], removals, &["name", "version"])
 }
 
 fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
@@ -564,10 +634,40 @@ fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
     require_layout(&guard, installed_bytes)?;
     let live = inventory(root)?;
     let expected = transaction_state(t, &live)?;
-    let component_removal = component_change(t, &live)?;
+    let component = component_change(t, &live)?;
     // Removal-only plans consume the installed inventory and no repository artifacts.
-    let (databases, epoch) = if component_removal {
-        (value!({}), value!({"manifest":null,"manifest_sha256":null}))
+    let (databases, epoch) = if let Some(component) = &component {
+        let inputs = &component["plan"]["inputs"];
+        require(
+            inputs["inventory_sha256"]
+                == json::sha256(generation_stage::inventory(root)?.as_bytes()),
+            "installed inventory differs from the AI review",
+        )?;
+        let (configuration, _) = crate::rolling_update::config()?;
+        require(
+            inputs["config_sha256"] == json::sha256(&configuration)
+                && inputs["keyring_sha256"]
+                    == crate::rolling_update::keyring(Path::new("/etc/pacman.d/gnupg"), None)?,
+            "Pacman configuration or keyring changed after the AI review",
+        )?;
+        if t.add.is_empty() {
+            (value!({}), value!({"manifest":null,"manifest_sha256":null}))
+        } else {
+            let sync = Path::new(field(component, "sync")?);
+            let held = files::directory(sync, Some(0))?.metadata()?;
+            let writer = fs::metadata(format!("/proc/{}/root/var/lib/pacman/sync", t.pid))?;
+            require(
+                files::identity(&held) == files::identity(&writer),
+                "AI writer did not use the reviewed staging directory",
+            )?;
+            let databases = trust::databases_at(sync, &t.repositories)?;
+            require(
+                databases == worker::recorded_databases(inputs)?,
+                "AI repository bytes differ from the review",
+            )?;
+            let epoch = trust::epoch(state, &databases)?;
+            (databases, epoch)
+        }
     } else {
         let databases = trust::databases(&t.repositories)?;
         let epoch = trust::epoch(state, &databases)?;
@@ -596,6 +696,12 @@ fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
         .iter()
         .map(|r| value!({"name":r.name,"version":r.version,"affected":r.affected}))
         .collect::<Vec<_>>();
+    if let Some(component) = &component {
+        require(
+            effect_rows_match(&component["plan"], &additions, &removals),
+            "AI transaction effects differ from the approved packages",
+        )?;
+    }
     let id = operation::boot_id()?;
     let timestamp = clock()?;
     let nonce = files::read_kernel(Path::new("/proc/sys/kernel/random/uuid"), 64)?;
@@ -617,7 +723,7 @@ fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
     let mut record = value!({"schema":1,"id":point,"phase":"intent","utc_seconds":timestamp,
         "boot_id":id,"capture_time_source":"system-clock","reason":"before-system-update",
         "root":binding["root"],"wire_sha256":t.digest,"lock":{"device":t.device,"inode":t.inode},
-        "pid":t.pid,"review_sha256":t.review,"old_sha256":json::sha256(&json::canonical(&value!(live))?),
+        "pid":t.pid,"component":t.component,"review_sha256":t.review,"old_sha256":json::sha256(&json::canonical(&value!(live))?),
         "expected":expected,"databases":databases,"epoch":epoch["manifest_sha256"],
         "packages":additions,"removals":removals,"log":log_identity()?,
         "control":{"device":state.dir.metadata()?.dev(),"inode":state.dir.metadata()?.ino()},
@@ -627,7 +733,9 @@ fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
     let anchors = boot::live_intent(&record["boot"])?;
     let members = boot::initramfs_members(&record["boot"], &anchors)?;
     let impact = impact::projected(root, &transaction_names(t), &archives, &members)?;
-    if let Some(review) = t.review.as_deref() {
+    if let Some(review) = t.review.as_deref()
+        && component.is_none()
+    {
         worker::verify_prediction(state, review, &impact.prediction())?;
     }
     let boot_guard = impact.boot_candidates || wire_affected(t) & 4 != 0;
@@ -1245,7 +1353,14 @@ fn release_interrupted_lock(guard: &storage_runtime::Guard) -> Result<()> {
         return Ok(());
     };
     let held = fs::symlink_metadata(LOCK)?;
-    if record["boot_id"] != operation::boot_id()?
+    let interrupted = record["boot_id"] != operation::boot_id()?
+        || (component_prewrite(&record)
+            && record["pid"].as_u64().is_some_and(|pid| {
+                pid > 1
+                    && fs::metadata(format!("/proc/{pid}"))
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            }));
+    if interrupted
         && record["root"]["uuid"] == guard.backup_root_binding()?["root"]["uuid"]
         && record["lock"]["inode"] == held.ino()
         && held.is_file()
@@ -1688,6 +1803,42 @@ mod tests {
         assert!(gate_lock("begin", busy, || Ok("waited")).is_err());
         for action in ["enter", "complete", "uncertain"] {
             assert_eq!(gate_lock(action, busy, || Ok("waited")).unwrap(), "waited");
+        }
+    }
+}
+
+#[cfg(test)]
+mod component_admission_tests {
+    use super::*;
+
+    #[test]
+    fn admission_requires_the_exact_archive_and_removal_census() {
+        let review = value!({"packages":[{"name":"ai","version":"1","repo":"enzimos-os","sha256":"signed"}],"removals":[]});
+        let good = review["packages"].as_array().unwrap().clone();
+        assert!(effect_rows_match(&review, &good, &[]));
+        let bad = [value!({"name":"ai","version":"1","repo":"enzimos-os","sha256":"changed"})];
+        assert!(!effect_rows_match(&review, &bad, &[]));
+        assert!(!effect_rows_match(
+            &review,
+            &good,
+            &[value!({"name":"existing","version":"1"})]
+        ));
+    }
+
+    #[test]
+    fn only_optional_prewrite_receipts_are_reconciled_automatically() {
+        for phase in ["intent", "snapshot-verified", "boot-ready", "boot-selected"] {
+            assert!(component_prewrite(
+                &value!({"phase":phase,"component":"enzimos-openvino"})
+            ));
+            assert!(!component_prewrite(
+                &value!({"phase":phase,"component":null})
+            ));
+        }
+        for phase in ["commit-entered", "packages-observed", "applied"] {
+            assert!(!component_prewrite(
+                &value!({"phase":phase,"component":"enzimos-openvino"})
+            ));
         }
     }
 }

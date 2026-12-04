@@ -3,7 +3,9 @@
 Description=Install AI acceleration for the hardware selected during setup
 Wants=network-online.target enzimos-live-adopt.service
 After=network-online.target enzimos-live-adopt.service enzimos-recovery-env-publish.service
-ConditionPathExists=/etc/enzimos/ai-components-first-boot.json
+RequiresMountsFor=/var/lib/enzimos-control
+ConditionPathExists=|/etc/enzimos/ai-components-first-boot.json
+ConditionPathExists=|/var/lib/enzimos-control/ai-components-first-boot.json
 
 [Service]
 Type=oneshot

@@ -820,6 +820,26 @@ impl Provider for Native {
             .as_str()
             .filter(|s| super::system_wire::hex(s, 32))
             .ok_or_else(|| Error("job-request-invalid".into()))?;
+        if role == "ai-component-change" {
+            let schema = super::system_wire::OPERATIONS
+                .iter()
+                .position(|operation| *operation == role)
+                .ok_or_else(|| Error("operation-unavailable".into()))?
+                as u64
+                + 3;
+            super::system_selection::validate(schema, &plan["selection"])?;
+            require(
+                plan["schema"] == 1
+                    && plan["boot_id"] == enzimos_policy::operation::boot_id()?
+                    && plan["implementation_sha256"] == self.sha
+                    && plan["record_sha256"] == json::fingerprint(&plan["observation"])?,
+                "job-plan-changed",
+            )?;
+            return enzimos_policy::ai_components::recheck(
+                &plan["selection"],
+                &plan["observation"],
+            );
+        }
         require(
             self.plan(
                 role,

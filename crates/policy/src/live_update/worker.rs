@@ -18,7 +18,7 @@ fn review_digest(v: &Value) -> Result<String> {
     Ok(json::sha256(&json::canonical(v)?))
 }
 
-fn recorded_databases(review: &Value) -> Result<Value> {
+pub(super) fn recorded_databases(review: &Value) -> Result<Value> {
     let rows = review["databases"]
         .as_object()
         .ok_or_else(|| Error("reviewed sync repositories missing".into()))?;

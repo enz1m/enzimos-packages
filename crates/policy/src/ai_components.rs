@@ -4,25 +4,102 @@ use crate::{live_update, operation, rolling_update};
 use enzimos_platform::{
     Error, Result,
     ai_components::{COMPONENTS, Component, detect},
-    files, json, process, require,
+    alpm_sections, files, json, process, require,
 };
 use serde_json::{Value, json as value};
 use std::{collections::BTreeMap, fs, path::Path, time::Duration};
 
 const FIRST_BOOT: &str = "/etc/enzimos/ai-components-first-boot.json";
+const FIRST_BOOT_STATE: &str = "/var/lib/enzimos-control/ai-components-first-boot.json";
 const ORIGINS: &str = "/var/lib/enzimos/ai-components.json";
+const OWNED: &str = "/var/lib/enzimos/ai-component-dependencies.json";
+pub(crate) const ACTIVE: &str = "/run/enzimos/ai-component-active.json";
 const LIMIT: usize = 2 * 1024 * 1024;
 
 fn optional(path: &str) -> Result<Value> {
     let path = Path::new(path);
+    let parent = path.parent().expect("fixed path has a parent");
+    if fs::symlink_metadata(parent).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(Value::Null);
+    }
     let Some(file) = files::optional_relative(
-        &files::directory(path.parent().expect("fixed path has a parent"), Some(0))?,
+        &files::directory(parent, Some(0))?,
         Path::new(path.file_name().expect("fixed path has a name")),
     )?
     else {
         return Ok(Value::Null);
     };
-    json::decode(&files::read_file(&file, 4096, Some(0), false)?, 4096)
+    json::decode(&files::read_file(&file, LIMIT, Some(0), false)?, LIMIT)
+}
+
+pub(crate) fn active_review() -> Result<Value> {
+    optional(ACTIVE)
+}
+
+fn first_boot_record(record: Value, request: &Value) -> Result<Value> {
+    if !record.is_null() {
+        json::fields(&record, "schema pending")?;
+        require(record["schema"] == 1, "invalid AI setup record")?;
+        let pending = record["pending"]
+            .as_object()
+            .ok_or_else(|| Error("invalid AI setup entries".into()))?;
+        for (name, state) in pending {
+            component(name)?;
+            require(
+                matches!(state.as_str(), Some("pending" | "failed")),
+                "invalid AI setup state",
+            )?;
+        }
+        return Ok(record);
+    }
+    let mut pending = BTreeMap::new();
+    if !request.is_null() {
+        for name in json::array(request)? {
+            pending.insert(component(json::string(name)?)?.package, "pending");
+        }
+    }
+    Ok(value!({"schema":1,"pending":pending}))
+}
+
+fn write_first_boot(record: &Value) -> Result<()> {
+    files::atomic(
+        Path::new(FIRST_BOOT_STATE),
+        &json::canonical(record)?,
+        0o600,
+        Some(0),
+        true,
+    )
+}
+
+fn pending_setup() -> Result<Value> {
+    first_boot_record(optional(FIRST_BOOT_STATE)?, &optional(FIRST_BOOT)?)
+}
+
+fn import_first_boot() -> Result<Value> {
+    let saved = optional(FIRST_BOOT_STATE)?;
+    let record = first_boot_record(saved.clone(), &optional(FIRST_BOOT)?)?;
+    if saved.is_null() {
+        write_first_boot(&record)?;
+    }
+    // A restore point can carry the old marker. The control record takes precedence.
+    match fs::remove_file(FIRST_BOOT) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(record)
+}
+
+fn advance_setup(record: &mut Value, package: &str, satisfied: bool) {
+    if let Some(pending) = record["pending"].as_object_mut()
+        && let Some(state) = pending.get_mut(package)
+    {
+        if satisfied {
+            pending.remove(package);
+        } else {
+            *state = value!("failed");
+        }
+    }
 }
 
 fn installed() -> Result<BTreeMap<String, String>> {
@@ -61,7 +138,7 @@ pub fn status() -> Result<Value> {
     let detected = detect();
     let installed = installed()?;
     let origins = optional(ORIGINS)?;
-    let pending = optional(FIRST_BOOT)?;
+    let pending = pending_setup()?;
     let rows = COMPONENTS
         .into_iter()
         .filter_map(|component| {
@@ -77,7 +154,8 @@ pub fn status() -> Result<Value> {
                 value!({"package":component.package,"unit":component.unit,
                     "installed_mib":installed_mib,"detected":present,"version":version,
                     "origin":version.and_then(|_| origins.get(component.package)),
-                    "automatic":pending.as_array().is_some_and(|rows| rows.iter().any(|name| name == component.package)),
+                    "automatic":pending["pending"][component.package],
+                    "driver_ready":(component.unit == "npu").then(enzimos_platform::ai_components::npu_driver_ready),
                     "dismissed":origins[component.package] == "user-removed",
                     "removable":version.is_some()
                         && (component.unit != "cpu" || installed.len() == 1)})
@@ -94,12 +172,7 @@ fn component(package: &str) -> Result<Component> {
         .ok_or_else(|| Error("job-plan-invalid".into()))
 }
 
-/// Bind a requested change to the matching hardware and installed version.
-///
-/// # Errors
-///
-/// Refuses unknown packages, unmatched hardware, dependencies, and inactive live-update mode.
-pub fn observation(selection: &Value) -> Result<Value> {
+fn selection_state(selection: &Value) -> Result<Value> {
     let package = component(json::string(&selection["package"])?)?.package;
     let snapshot = status()?;
     require(snapshot["available"] == true, "operation-unavailable")?;
@@ -125,88 +198,279 @@ fn lock() -> Result<files::Lock> {
         .ok_or_else(|| Error(operation::BUSY.into()))
 }
 
-fn install_or_remove(package: &str, action: &str, origin: &str) -> Result<()> {
-    // The gate takes the global lock after libalpm has taken the package database lock.
-    drop(operation::lock()?);
-    let workspace = tempfile::Builder::new()
-        .prefix("enzimos-ai-packages-")
-        .tempdir_in("/run")?;
-    let config = workspace.path().join("pacman.conf");
-    fs::write(&config, rolling_update::config()?.0)?;
-    let config = config
-        .to_str()
-        .ok_or_else(|| Error("package configuration path encoding".into()))?;
-    if action == "install" {
-        let output = process::run(
-            "/usr/bin/bash",
-            &[
-                "-c",
-                rolling_update::PACMAN_CHILD,
-                "pacman",
-                "/usr/bin/pacman",
-                "--config",
-                config,
-                "--noconfirm",
-                "-Sy",
-            ],
-            &[],
-            Duration::from_secs(120),
-            LIMIT,
-        )?;
-        require(
-            output.status.success(),
-            &process::refusal("Pacman sync refresh", &output),
-        )?;
+fn path_string(path: &Path) -> Result<&str> {
+    path.to_str()
+        .ok_or_else(|| Error("AI package workspace path encoding".into()))
+}
+
+fn dependency_identity(db: &Path, name: &str, version: &str) -> Result<Option<String>> {
+    require(
+        !name.contains('/') && !version.contains('/'),
+        "invalid dependency package identity",
+    )?;
+    let db = files::directory(db, Some(0))?;
+    let member = format!("{name}-{version}");
+    let Some(package) = files::optional_directory_relative(&db, Path::new(&member), Some(0))?
+    else {
+        return Ok(None);
+    };
+    let Some(desc) = files::optional_relative(&package, Path::new("desc"))? else {
+        return Ok(None);
+    };
+    let bytes = files::read_file(&desc, LIMIT, Some(0), false)?;
+    let fields = alpm_sections::parse(&bytes)?;
+    require(
+        fields.get("NAME").is_some_and(|row| row == &[name])
+            && fields.get("VERSION").is_some_and(|row| row == &[version]),
+        "installed dependency identity changed",
+    )?;
+    Ok(fields
+        .get("REASON")
+        .filter(|row| *row == &["1"])
+        .map(|_| json::sha256(&bytes)))
+}
+
+fn owned_dependencies(db: &Path, recorded: &Value) -> Result<Value> {
+    let mut owned = serde_json::Map::new();
+    if let Some(recorded) = recorded.as_object() {
+        for (name, row) in recorded {
+            let version = json::string(&row["version"])?;
+            if let Some(digest) = dependency_identity(db, name, version)?
+                && row["identity"] == digest
+            {
+                owned.insert(name.clone(), value!(digest));
+            }
+        }
     }
-    let before = installed()?;
-    let mut origins = optional(ORIGINS)?.as_object().cloned().unwrap_or_default();
-    if action == "install" {
-        origins.insert(package.into(), value!(origin));
-        files::atomic(
-            Path::new(ORIGINS),
-            &json::canonical(&value!(&origins))?,
-            0o600,
-            Some(0),
-            true,
-        )?;
-    }
+    Ok(Value::Object(owned))
+}
+
+fn resolve(selection: &Value) -> Result<(rolling_update::Check, Value)> {
+    let current = selection_state(selection)?;
+    let action = json::string(&selection["change"])?;
+    let package = json::string(&selection["package"])?;
+    drop(operation::lock().map_err(|error| {
+        if error.0 == operation::BUSY {
+            error
+        } else {
+            Error("ai-component-repair-required".into())
+        }
+    })?);
+    let check = rolling_update::Check::ai_component(action == "install").map_err(|error| {
+        eprintln!(
+            "optional component repository check: {}",
+            crate::diagnostic::bounded(&error.0)
+        );
+        Error("ai-component-repository-unavailable".into())
+    })?;
+    let db = check.db.join("local");
+    let owned = if action == "remove" {
+        owned_dependencies(&db, &optional(OWNED)?)?
+    } else {
+        Value::Null
+    };
+    let request = check.db.join("component-request.json");
+    fs::write(
+        &request,
+        json::canonical(&value!({"package":package,"change":action,"owned":owned}))?,
+    )?;
     let output = process::run(
         rolling_update::TRANSACTION,
-        &["ai-component", config, action, package],
+        &[
+            "ai-resolve",
+            path_string(&check.configuration)?,
+            path_string(&check.db)?,
+            path_string(&check.gpg)?,
+            path_string(&request)?,
+        ],
+        &[],
+        Duration::from_secs(30),
+        LIMIT,
+    )?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        for code in [
+            "ai-update-required",
+            "ai-component-unpublished",
+            "job-plan-changed",
+        ] {
+            if detail.contains(code) {
+                return Err(Error(code.into()));
+            }
+        }
+        return Err(Error(process::refusal("AI package resolution", &output)));
+    }
+    let effects = json::decode(&output.stdout, LIMIT)?;
+    let packages = json::array(&effects["packages"])?;
+    let removals = json::array(&effects["removals"])?;
+    require(
+        packages.len() + removals.len() <= 24,
+        "AI component package plan is too large",
+    )?;
+    let review = value!({
+        "package":package,"change":action,"component":reviewed_state(&current),
+        "inputs":check.review,"packages":packages,"removals":removals
+    });
+    require(
+        json::canonical(&review)?.len() <= 6000,
+        "AI component review exceeds the job record bound",
+    )?;
+    if action == "install" {
+        live_update::component_trust(&review["inputs"]).map_err(|error| {
+            eprintln!(
+                "optional component trust: {}",
+                crate::diagnostic::bounded(&error.0)
+            );
+            Error("ai-component-trust-refused".into())
+        })?;
+    }
+    Ok((check, review))
+}
+
+fn reviewed_state(row: &Value) -> Value {
+    value!({"detected":row["detected"],"version":row["version"]})
+}
+
+/// Resolve the exact changes using disposable package databases.
+///
+/// # Errors
+/// Fails when the package is unavailable, the repository cannot be trusted, or the state has changed.
+pub fn observation(selection: &Value) -> Result<Value> {
+    Ok(resolve(selection)?.1)
+}
+
+/// Recheck package state without downloading repositories during consent polling.
+///
+/// # Errors
+/// Refuses a changed inventory, hardware, or selected package.
+pub fn recheck(selection: &Value, review: &Value) -> Result<()> {
+    require(
+        review["component"] == reviewed_state(&selection_state(selection)?)
+            && review["package"] == selection["package"]
+            && review["change"] == selection["change"]
+            && review["inputs"]["inventory_sha256"]
+                == json::sha256(rolling_update::inventory()?.as_bytes()),
+        "job-plan-changed",
+    )
+}
+
+fn install_or_remove(selection: &Value, expected: Option<&Value>, origin: &str) -> Result<()> {
+    let (check, plan) = resolve(selection)?;
+    require(
+        expected.is_none_or(|review| review == &plan),
+        "job-plan-changed",
+    )?;
+    let package = json::string(&plan["package"])?;
+    let installing = plan["change"] == "install";
+    if installing {
+        let review = check.db.join("component-review.json");
+        fs::write(&review, json::canonical(&plan)?)?;
+        let download = process::run(
+            rolling_update::TRANSACTION,
+            &[
+                "ai-download",
+                path_string(&check.configuration)?,
+                path_string(&check.db)?,
+                path_string(&check.gpg)?,
+                path_string(&review)?,
+            ],
+            &[],
+            Duration::from_secs(600),
+            LIMIT,
+        )?;
+        if !download.status.success() {
+            let detail = String::from_utf8_lossy(&download.stderr);
+            eprintln!(
+                "optional component download: {}",
+                crate::diagnostic::bounded(&detail)
+            );
+            let code = if detail.contains("PGP")
+                || detail.contains("signature")
+                || detail.contains("corrupted package")
+            {
+                "ai-component-trust-refused"
+            } else {
+                "ai-component-repository-unavailable"
+            };
+            return Err(Error(code.into()));
+        }
+    }
+    let active = value!({"plan":plan,"sync":check.db.join("sync")});
+    files::atomic(
+        Path::new(ACTIVE),
+        &json::canonical(&active)?,
+        0o600,
+        Some(0),
+        true,
+    )?;
+    let output = process::run(
+        rolling_update::TRANSACTION,
+        &["ai-component", path_string(&check.configuration)?, ACTIVE],
         &[],
         Duration::from_secs(900),
         LIMIT,
-    )?;
-    let after = installed()?;
-    if !after.contains_key(package) || action == "remove" {
-        origins.retain(|name, state| after.contains_key(name) || state == "user-removed");
-        if action == "remove"
-            && before.contains_key(package)
-            && !after.contains_key(package)
-            && detect().iter().any(|row| row.package == package)
-        {
-            origins.insert(package.into(), value!("user-removed"));
+    );
+    fs::remove_file(ACTIVE)?;
+    let output = output?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        eprintln!(
+            "optional component commit: {}",
+            crate::diagnostic::bounded(&detail)
+        );
+        let status = live_update::component_failure().unwrap_or("repair-required");
+        if status == "repair-required" {
+            return Err(Error(status.into()));
         }
-        files::atomic(
-            Path::new(ORIGINS),
-            &json::canonical(&value!(&origins))?,
-            0o600,
-            Some(0),
-            true,
-        )?;
-    }
-    if !output.status.success()
-        && String::from_utf8_lossy(&output.stderr).contains("ai-update-required")
-    {
-        return Err(Error("ai-update-required".into()));
+        for code in ["ai-update-required", "job-plan-changed"] {
+            if detail.contains(code) {
+                return Err(Error(code.into()));
+            }
+        }
+        return Err(Error(status.into()));
     }
     require(
-        output.status.success(),
-        &process::refusal("AI component transaction", &output),
-    )?;
-    require(
-        after.contains_key(package) == (action == "install"),
+        installed()?.contains_key(package) == installing,
         "AI package state differs from the requested change",
+    )?;
+    let mut owned = optional(OWNED)?.as_object().cloned().unwrap_or_default();
+    if installing {
+        for row in json::array(&plan["packages"])? {
+            let name = json::string(&row["name"])?;
+            let version = json::string(&row["version"])?;
+            if !COMPONENTS.iter().any(|component| component.package == name)
+                && let Some(identity) =
+                    dependency_identity(Path::new("/var/lib/pacman/local"), name, version)?
+            {
+                owned.insert(name.into(), value!({"version":version,"identity":identity}));
+            }
+        }
+    } else {
+        for row in json::array(&plan["removals"])? {
+            owned.remove(json::string(&row["name"])?);
+        }
+    }
+    files::atomic(
+        Path::new(OWNED),
+        &json::canonical(&value!(owned))?,
+        0o600,
+        Some(0),
+        true,
+    )?;
+    let mut origins = optional(ORIGINS)?.as_object().cloned().unwrap_or_default();
+    if installing {
+        origins.insert(package.into(), value!(origin));
+    } else if detect().iter().any(|row| row.package == package) {
+        origins.insert(package.into(), value!("user-removed"));
+    } else {
+        origins.remove(package);
+    }
+    files::atomic(
+        Path::new(ORIGINS),
+        &json::canonical(&value!(origins))?,
+        0o600,
+        Some(0),
+        true,
     )
 }
 
@@ -217,24 +481,14 @@ fn install_or_remove(package: &str, action: &str, origin: &str) -> Result<()> {
 /// Refuses stale observations, concurrent package changes, and untrusted or incompatible packages.
 pub fn change(selection: &Value, expected: &Value) -> Result<Value> {
     let _lock = lock()?;
-    require(&observation(selection)? == expected, "job-plan-changed")?;
+    recheck(selection, expected)?;
     let package = json::string(&selection["package"])?;
     let action = json::string(&selection["change"])?;
-    if action == "remove"
-        && let Some(mut pending) = optional(FIRST_BOOT)?.as_array().cloned()
-        && pending.iter().any(|name| name == package)
-    {
-        pending.retain(|name| name != package);
-        files::atomic(
-            Path::new(FIRST_BOOT),
-            &json::canonical(&value!(pending))?,
-            0o644,
-            Some(0),
-            true,
-        )?;
-    }
-    let result = match install_or_remove(package, action, "user") {
+    let result = match install_or_remove(selection, Some(expected), "user") {
         Ok(()) => {
+            let mut record = import_first_boot()?;
+            advance_setup(&mut record, package, true);
+            write_first_boot(&record)?;
             if action == "install" {
                 "installed"
             } else {
@@ -249,6 +503,10 @@ pub fn change(selection: &Value, expected: &Value) -> Result<Value> {
             match error.0.as_str() {
                 "ai-update-required" => "update-required",
                 operation::BUSY => "busy",
+                "job-plan-changed" => "changed",
+                "repair-required" | "ai-component-repair-required" => "repair-required",
+                "ai-component-trust-refused" => "trust-refused",
+                "ai-component-repository-unavailable" | "ai-component-unpublished" => "unavailable",
                 _ => "failed",
             }
         }
@@ -264,37 +522,51 @@ pub fn change(selection: &Value, expected: &Value) -> Result<Value> {
 pub fn first_boot() -> Result<Value> {
     operation::root_only()?;
     let _lock = lock()?;
-    let request = optional(FIRST_BOOT)?;
-    if request.is_null() || request == value!([]) {
-        return Ok(value!({"status":"nothing-to-do"}));
-    }
     require(enabled()?, "managed live updates are unavailable")?;
-    let requested = json::array(&request)?;
-    let detected = detect();
-    // Restore points must not reactivate the installer's first-boot request.
-    fs::remove_file(FIRST_BOOT)?;
-    let mut pending = Vec::new();
+    let mut record = import_first_boot()?;
     let mut failure = None;
-    for component in detected {
-        if !requested.iter().any(|name| name == component.package)
-            || installed()?.contains_key(component.package)
-        {
+    for component in COMPONENTS {
+        let package = component.package;
+        if record["pending"][package].is_null() {
             continue;
         }
-        if let Err(error) = install_or_remove(component.package, "install", "hardware") {
-            pending.push(component.package);
-            failure = Some(error);
+        if !detect().contains(&component) || installed()?.contains_key(package) {
+            advance_setup(&mut record, package, true);
+        } else {
+            let result = install_or_remove(
+                &value!({"package":package,"change":"install"}),
+                None,
+                "hardware",
+            );
+            advance_setup(&mut record, package, result.is_ok());
+            if let Err(error) = result {
+                failure = Some(error);
+            }
         }
+        write_first_boot(&record)?;
     }
-    if let Some(error) = failure {
-        files::atomic(
-            Path::new(FIRST_BOOT),
-            &json::canonical(&value!(&pending))?,
-            0o644,
-            Some(0),
-            false,
-        )?;
-        return Err(error);
+    failure.map_or_else(|| Ok(value!({"status":"completed"})), Err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_and_failed_setup_preserve_remaining_requests() {
+        let manifest = value!(["enzimos-openvino", "enzimos-openvino-npu"]);
+        let imported = first_boot_record(Value::Null, &manifest).unwrap();
+        let mut resumed = first_boot_record(imported, &Value::Null).unwrap();
+        assert_eq!(resumed["pending"]["enzimos-openvino"], "pending");
+        advance_setup(&mut resumed, "enzimos-openvino", true);
+        advance_setup(&mut resumed, "enzimos-openvino-npu", false);
+        let mut retry = first_boot_record(resumed, &manifest).unwrap();
+        assert!(retry["pending"]["enzimos-openvino"].is_null());
+        assert_eq!(retry["pending"]["enzimos-openvino-npu"], "failed");
+        advance_setup(&mut retry, "enzimos-openvino-npu", true);
+        assert_eq!(
+            first_boot_record(retry, &manifest).unwrap()["pending"],
+            value!({})
+        );
     }
-    Ok(value!({"status":"completed"}))
 }

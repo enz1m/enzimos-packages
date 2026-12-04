@@ -23,10 +23,11 @@ pub fn resume_at_boot() -> Result<Value> {
         return Ok(Value::Null);
     };
     let Some(record) = state.read(CURRENT, LIMIT)?.filter(|record| {
-        matches!(
-            record["phase"].as_str(),
-            Some("packages-observed" | "live-boot-ready")
-        )
+        (super::component_prewrite(record) && !storage_runtime::live_preview())
+            || matches!(
+                record["phase"].as_str(),
+                Some("packages-observed" | "live-boot-ready")
+            )
     }) else {
         return Ok(Value::Null);
     };

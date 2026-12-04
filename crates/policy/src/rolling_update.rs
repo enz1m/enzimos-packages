@@ -305,7 +305,7 @@ pub(crate) struct Check {
     _workspace: tempfile::TempDir,
     pub(crate) db: PathBuf,
     pub(crate) configuration: PathBuf,
-    gpg: PathBuf,
+    pub(crate) gpg: PathBuf,
     pub(crate) migration: Option<migration::Config>,
     pub(crate) review: Value,
 }
@@ -374,6 +374,14 @@ impl Check {
     }
 
     pub(crate) fn observe() -> Result<Self> {
+        Self::prepare(true, true)
+    }
+
+    pub(crate) fn ai_component(installing: bool) -> Result<Self> {
+        Self::prepare(installing, false)
+    }
+
+    fn prepare(refresh_sync: bool, rolling: bool) -> Result<Self> {
         let source = source()?;
         require(
             source != Source::Tuf,
@@ -422,11 +430,13 @@ impl Check {
             review: value!({"schema":1,"source":source.name(),"inventory_sha256":json::sha256(installed.as_bytes()),
                 "config_sha256":json::sha256(&configuration),"keyring_sha256":keyring_sha256}),
         };
-        success(this.run(&["-Sy"])?)?;
+        if refresh_sync {
+            success(this.run(&["-Sy"])?)?;
+        }
         let mut databases = BTreeMap::new();
         let mut signatures = BTreeMap::new();
         let sync = files::directory(&this.db.join("sync"), Some(0))?;
-        for repo in repos {
+        for repo in repos.into_iter().filter(|_| refresh_sync) {
             let archive = files::open_relative(&sync, Path::new(&format!("{repo}.db")))?;
             databases.insert(
                 repo.clone(),
@@ -448,52 +458,8 @@ impl Check {
         }
         this.review["databases"] = value!(databases);
         this.review["signatures"] = value!(signatures);
-        let output = this.transaction(
-            "resolve",
-            Path::new("/var/cache/pacman/pkg"),
-            Path::new("/dev/null"),
-        )?;
-        match output.status.code() {
-            Some(0) => {
-                let plan = json::decode(&output.stdout, MAX)?;
-                let packages = json::array(&plan["packages"])?;
-                let removals = json::array(&plan["removals"])?;
-                this.review["status"] = value!(if packages.is_empty() && removals.is_empty() {
-                    "up-to-date"
-                } else {
-                    "available"
-                });
-                this.review["packages"] = plan["packages"].clone();
-                this.review["removals"] = plan["removals"].clone();
-                if plan["download_bytes"].is_u64() {
-                    this.review["download_bytes"] = plan["download_bytes"].clone();
-                }
-                if let Some(migration) = &this.migration {
-                    let desktop = packages
-                        .iter()
-                        .find(|row| row["name"] == DESKTOP)
-                        .ok_or_else(|| {
-                            Error("migration requires installation of the desktop runtime".into())
-                        })?;
-                    this.review["adoption"] = migration::live_plan(desktop)?;
-                    this.review["migration_config"] = migration.binding();
-                }
-            }
-            Some(3) => {
-                let diagnostic = this.run(&["-Su", "--print"])?;
-                let conflicts = this.holds(
-                    text(&diagnostic.stderr)?,
-                    text(&diagnostic.stdout)?,
-                    &installed,
-                )?;
-                if let Some(conflicts) = conflicts {
-                    this.review["status"] = value!("postponed");
-                    this.review["conflicts"] = value!(conflicts);
-                } else {
-                    return Err(Error(process::refusal(this.transaction_path(), &output)));
-                }
-            }
-            _ => return Err(Error(process::refusal(this.transaction_path(), &output))),
+        if rolling {
+            this.resolve_rolling(&installed)?;
         }
         let config_current = if let Some(migration) = &this.migration {
             migration::Config::observe(Path::new("/"))?.binding() == migration.binding()
@@ -510,6 +476,57 @@ impl Check {
             "installed package inventory or configuration changed during rolling check",
         )?;
         Ok(this)
+    }
+
+    fn resolve_rolling(&mut self, installed: &str) -> Result<()> {
+        let output = self.transaction(
+            "resolve",
+            Path::new("/var/cache/pacman/pkg"),
+            Path::new("/dev/null"),
+        )?;
+        match output.status.code() {
+            Some(0) => {
+                let plan = json::decode(&output.stdout, MAX)?;
+                let packages = json::array(&plan["packages"])?;
+                let removals = json::array(&plan["removals"])?;
+                self.review["status"] = value!(if packages.is_empty() && removals.is_empty() {
+                    "up-to-date"
+                } else {
+                    "available"
+                });
+                self.review["packages"] = plan["packages"].clone();
+                self.review["removals"] = plan["removals"].clone();
+                if plan["download_bytes"].is_u64() {
+                    self.review["download_bytes"] = plan["download_bytes"].clone();
+                }
+                if let Some(migration) = &self.migration {
+                    let desktop = packages
+                        .iter()
+                        .find(|row| row["name"] == DESKTOP)
+                        .ok_or_else(|| {
+                            Error("migration requires installation of the desktop runtime".into())
+                        })?;
+                    self.review["adoption"] = migration::live_plan(desktop)?;
+                    self.review["migration_config"] = migration.binding();
+                }
+            }
+            Some(3) => {
+                let diagnostic = self.run(&["-Su", "--print"])?;
+                let conflicts = self.holds(
+                    text(&diagnostic.stderr)?,
+                    text(&diagnostic.stdout)?,
+                    installed,
+                )?;
+                if let Some(conflicts) = conflicts {
+                    self.review["status"] = value!("postponed");
+                    self.review["conflicts"] = value!(conflicts);
+                } else {
+                    return Err(Error(process::refusal(self.transaction_path(), &output)));
+                }
+            }
+            _ => return Err(Error(process::refusal(self.transaction_path(), &output))),
+        }
+        Ok(())
     }
 
     fn holds(&self, errors: &str, details: &str, installed: &str) -> Result<Option<Vec<Value>>> {

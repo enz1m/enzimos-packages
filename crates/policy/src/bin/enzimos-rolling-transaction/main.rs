@@ -333,11 +333,29 @@ fn same_transaction(plan: &Value, review: &Value) -> bool {
 
 fn run() -> Result<ExitCode> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    if let [mode, config, action, package] = args.as_slice()
+    if let [mode, config, db, gpg, request] = args.as_slice()
+        && mode == "ai-resolve"
+    {
+        let request = json::decode(&fs::read(request)?, MAX)?;
+        let plan = ai_component::resolve(&fs::read_to_string(config)?, db, gpg, &request)?;
+        serde_json::to_writer(io::stdout().lock(), &plan)
+            .map_err(|error| Error(error.to_string()))?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let [mode, config, db, gpg, review] = args.as_slice()
+        && mode == "ai-download"
+    {
+        unsafe { libc::umask(0o022) };
+        let review = json::decode(&fs::read(review)?, MAX)?;
+        ai_component::download(&fs::read_to_string(config)?, db, gpg, &review)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let [mode, config, active] = args.as_slice()
         && mode == "ai-component"
     {
         unsafe { libc::umask(0o022) };
-        ai_component::commit(&fs::read_to_string(config)?, action, package)?;
+        let active = json::decode(&fs::read(active)?, MAX)?;
+        ai_component::commit(&fs::read_to_string(config)?, &active)?;
         return Ok(ExitCode::SUCCESS);
     }
     let (args, live_review) = match args.as_slice() {

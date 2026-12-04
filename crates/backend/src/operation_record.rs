@@ -186,5 +186,11 @@ pub(crate) fn public(body: &Value) -> Result<Value> {
             )?),
         );
     }
+    if body["operation"] == "ai-component-change" {
+        result.insert(
+            "ai_component_review".into(),
+            value!({"packages":observation["packages"],"removals":observation["removals"]}),
+        );
+    }
     Ok(Value::Object(result))
 }

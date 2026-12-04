@@ -49,8 +49,8 @@ pub fn lock_wait(timeout: std::time::Duration) -> Result<files::Lock> {
 /// Fails when the lock file is unsafe or an unfinished operation needs review first.
 pub fn try_lock() -> Result<Option<files::Lock>> {
     let lock = raw_lock()?;
-    if lock.is_some() {
-        crate::live_update::external_writer_idle()?;
+    if let Some(lock) = &lock {
+        crate::live_update::external_writer_idle(lock)?;
         crate::update_apply_pending::entry()?;
         crate::signed_entry::enable::pending_entry()?;
     }

@@ -331,7 +331,10 @@ pub(crate) fn validate(record: &Value) -> Result<()> {
                 && match r["status"].as_str() {
                     Some("installed") => s["change"] == "install",
                     Some("removed") => s["change"] == "remove",
-                    Some("busy" | "failed" | "update-required") => true,
+                    Some(
+                        "busy" | "changed" | "failed" | "update-required" | "repair-required"
+                        | "trust-refused" | "unavailable",
+                    ) => true,
                     _ => false,
                 }
         }
