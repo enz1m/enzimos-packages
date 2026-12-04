@@ -51,6 +51,14 @@ pub(crate) fn observe() -> Result<Management> {
     )
 }
 
+/// Whether this installation explicitly delegates boot publication to depthcharge.
+///
+/// # Errors
+/// Refuses a malformed record or hardware inconsistent with the capability.
+pub fn depthcharge() -> Result<bool> {
+    Ok(observe()? == Management::Depthcharge)
+}
+
 pub(crate) fn publisher(
     args: &[&str],
     checkpoint: &mut dyn FnMut() -> Result<()>,
