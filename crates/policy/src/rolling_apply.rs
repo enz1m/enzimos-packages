@@ -73,6 +73,43 @@ pub fn status() -> Result<Value> {
     rolling_update::status()
 }
 
+pub(crate) fn depthcharge_settings() -> Result<Value> {
+    let update = status()?;
+    let published = boot_management::publisher(&["status"], &mut || Ok(()))?;
+    let pending = published["activation"]["action"] == "restart";
+    let rows = |key| {
+        update[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(64)
+            .map(|row| value!({"name":row["name"],"version":row["version"]}))
+            .collect::<Vec<_>>()
+    };
+    let reason = if update["packages"]
+        .as_array()
+        .is_some_and(|packages| packages.iter().any(|row| row["name"] == "linux"))
+    {
+        "kernel"
+    } else {
+        "boot-files"
+    };
+    let review = if pending {
+        value!({"status":"installed"})
+    } else {
+        value!({"status":update["status"],"checked_seconds":update["checked_at"],
+            "review_sha256":review_digest(&update)?,
+            "count":update["packages"].as_array().map_or(0, Vec::len),
+            "removal_count":update["removals"].as_array().map_or(0, Vec::len),
+            "download_bytes":update["download_bytes"],"packages":rows("packages"),
+            "removals":rows("removals"),"predicted":{"action":"restart","reasons":[reason]}})
+    };
+    Ok(
+        value!({"schema":1,"mode":"managed","boot_management":"depthcharge-android-v4",
+        "preview":false,"review":review,"points":[],"keep":0,"activation":published["activation"]}),
+    )
+}
+
 fn publication(guard: &Guard, generation: &str) -> Result<Option<Value>> {
     crate::identity::safe_id(generation)?;
     let Some(publications) = files::optional_directory_relative(
