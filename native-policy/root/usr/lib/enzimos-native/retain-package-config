@@ -1,0 +1,101 @@
+#!/usr/bin/python
+# SPDX-License-Identifier: MIT
+"""Keep administrator backups across the package identity replacement."""
+
+from hashlib import file_digest, md5
+import os
+from pathlib import Path
+import re
+import stat
+
+REPLACEMENTS = {
+    'enzimos-desktop-runtime': 'enzimos-desktop-runtime-v2',
+    'enzimos-native-policy': 'enzimos-native-policy-v2',
+}
+PACKAGE = re.compile(r'(removed|installed) ([\w.-]+) \(([\w.+:-]+)\)')
+SAVED = re.compile(r'warning: (/[^\n]+) saved as (/[^\n]+)')
+
+
+def latest_transaction(log):
+    current = latest = None
+    for line in log:
+        _, separator, message = line.rstrip('\n').partition(' [ALPM] ')
+        if not separator:
+            continue
+        if message == 'transaction started':
+            current = (set(), {}, {})
+        elif message == 'transaction completed':
+            latest, current = current, None
+        elif current is not None:
+            removed, installed, backups = current
+            if (package := PACKAGE.fullmatch(message)) is not None:
+                action, name, version = package.groups()
+                if action == 'removed' and name in REPLACEMENTS:
+                    removed.add(name)
+                elif action == 'installed' and name in REPLACEMENTS.values():
+                    installed[name] = version
+            elif (saved := SAVED.fullmatch(message)) is not None:
+                path, backup = saved.groups()
+                if re.fullmatch(re.escape(path) + r'\.pacsave(?:\.\d+)?', backup):
+                    backups[path] = backup
+    return latest
+
+
+def default_digests(files):
+    for section in files.read_text().split('\n\n'):
+        if section.startswith('%BACKUP%\n'):
+            for line in section.splitlines()[1:]:
+                path, digest = line.split('\t', 1)
+                yield '/' + path, digest
+
+
+def regular_root_file(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_uid == 0
+
+
+def keep_default(path):
+    for suffix in ('', *(f'.{n}' for n in range(1, 100))):
+        next_default = path.with_name(path.name + '.pacnew' + suffix)
+        try:
+            os.link(path, next_default)
+        except FileExistsError:
+            continue
+        return next_default
+    raise FileExistsError(f'no unused .pacnew name for {path}')
+
+
+def retain(root):
+    with (root/'var/log/pacman.log').open() as log:
+        transaction = latest_transaction(log)
+    if transaction is None:
+        return
+    removed, installed, backups = transaction
+    for old in sorted(removed):
+        new = REPLACEMENTS[old]
+        if new not in installed:
+            continue
+        files = root/'var/lib/pacman/local'/f'{new}-{installed[new]}'/'files'
+        for name, digest in default_digests(files):
+            if name not in backups or not name.startswith('/etc/'):
+                continue
+            path = root/name[1:]
+            backup = root/backups[name][1:]
+            if path.parent.resolve() != path.parent:
+                continue
+            if not regular_root_file(path) or not regular_root_file(backup):
+                continue
+            with path.open('rb') as current:
+                if file_digest(current, lambda: md5(usedforsecurity=False)).hexdigest() != digest:
+                    print(f'Keeping both files because {name} has already changed.', flush=True)
+                    continue
+            next_default = keep_default(path)
+            os.replace(backup, path)
+            print(f'Kept {name} and saved the package default as {next_default}.', flush=True)
+
+
+if __name__ == '__main__':
+    retain(Path('/'))

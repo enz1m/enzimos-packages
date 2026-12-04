@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: MIT
 post_install() {
+  if [[ -d /var/lib/enzimos-control/live-update-v1 ]]; then
+    post_upgrade "$1" "$1"
+    return
+  fi
   systemd-tmpfiles --create enzimos.conf
   systemctl preset earlyoom.service NetworkManager.service systemd-resolved.service chronyd.service firewalld.service apparmor.service linux-modules-cleanup.service snapper-cleanup.timer enzimos-home-history.timer enzimos-history-measure.timer enzimos-scrub.timer enzimos-trim.timer enzimos-deferred.timer enzimos-generation-retention.timer systemd-networkd.service systemd-timesyncd.service dnsmasq.service snapper-timeline.timer fstrim.timer enzimos-backup.service enzimos-backup.timer
 }
