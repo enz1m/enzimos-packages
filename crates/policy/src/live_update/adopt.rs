@@ -401,6 +401,13 @@ pub fn close_interrupted_switch() -> Result<Value> {
     if storage_runtime::live_preview() || crate::graphical_recovery::requested()? {
         return Ok(value!({"schema":1,"closed":false}));
     }
+    if crate::boot_management::observe()? == crate::boot_management::Management::Depthcharge {
+        require(
+            !super::enabled()?,
+            "depthcharge cannot close a legacy EFI live-update adoption",
+        )?;
+        return Ok(value!({"schema":1,"closed":false,"skipped":"depthcharge-android-v4"}));
+    }
     crate::recovery_bootstrap::protect_credentials()?;
     let lock = operation::lock_for_live_update()?;
     crate::rolling_apply::repair_loader_config(&lock)?;

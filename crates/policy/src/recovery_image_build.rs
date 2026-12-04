@@ -360,6 +360,9 @@ pub fn retry_preparation(
 /// Fails when the first-boot image cannot be built.
 pub fn first_boot_locked(release: &str, options: &str, lock: &files::Lock) -> Result<Value> {
     operation::root_only()?;
+    if crate::boot_management::observe()? == crate::boot_management::Management::Depthcharge {
+        return Ok(value!({"status":"recovery-image-skipped","reason":"depthcharge-android-v4"}));
+    }
     identity::safe_id(release)?;
     let idle = Snapshot::online()?;
     let parent = idle.guard.control();
@@ -386,6 +389,10 @@ pub fn first_boot_locked(release: &str, options: &str, lock: &files::Lock) -> Re
 /// Fails when a package transaction is running, inputs are stale, or the build fails.
 #[allow(unsafe_code, reason = "Linux syscall ABI (fstatvfs).")]
 pub fn build_locked(release: &str, options: &str, lock: &files::Lock) -> Result<Value> {
+    require(
+        crate::boot_management::observe()? != crate::boot_management::Management::Depthcharge,
+        "EFI recovery image publication is unavailable with depthcharge boot management",
+    )?;
     identity::safe_id(release)?;
     let idle = Snapshot::online()?;
     require(
