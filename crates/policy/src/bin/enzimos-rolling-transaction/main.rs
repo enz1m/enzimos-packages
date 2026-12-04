@@ -5,6 +5,7 @@
     reason = "Narrow bindings to the system libalpm transaction API."
 )]
 
+mod ai_component;
 mod alpm;
 
 use alpm::*;
@@ -92,6 +93,7 @@ impl Session {
         cache: &str,
         mode: &str,
         live: bool,
+        sync: bool,
     ) -> Result<Self> {
         let mut err = 0;
         // SAFETY: Initialize copies the paths; callbacks are static and use no context.
@@ -108,7 +110,7 @@ impl Session {
             if mode != "commit" {
                 s.check(alpm_option_set_logfile(handle, c"/dev/null".as_ptr()))?;
             }
-            s.configure(configuration, mode == "commit")?;
+            s.configure(configuration, mode == "commit", sync)?;
             if mode == "commit" && !live {
                 s.check(alpm_option_add_hookdir(
                     handle,
@@ -167,7 +169,7 @@ impl Session {
         Ok(())
     }
 
-    fn configure(&mut self, configuration: &str, commit: bool) -> Result<()> {
+    fn configure(&mut self, configuration: &str, commit: bool, sync: bool) -> Result<()> {
         let handle = self.0.as_ptr();
         let mut global = Repo::default();
         let mut repos = Vec::<Repo<'_>>::new();
@@ -253,7 +255,7 @@ impl Session {
                 }
             }
         }
-        for repo in repos {
+        for repo in repos.into_iter().filter(|_| sync) {
             let mut siglevel = SIG_PACKAGE | SIG_DATABASE;
             if repo
                 .database_optional
@@ -331,6 +333,13 @@ fn same_transaction(plan: &Value, review: &Value) -> bool {
 
 fn run() -> Result<ExitCode> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if let [mode, config, action, package] = args.as_slice()
+        && mode == "ai-component"
+    {
+        unsafe { libc::umask(0o022) };
+        ai_component::commit(&fs::read_to_string(config)?, action, package)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let (args, live_review) = match args.as_slice() {
         [common @ .., digest] if common.len() == 6 && common[0] == "live-commit" => {
             (common, Some(digest))
@@ -358,7 +367,15 @@ fn run() -> Result<ExitCode> {
     // Private service umasks otherwise prevent Pacman's configured download user from traversing its output directory.
     unsafe { libc::umask(0o022) };
     let configuration = fs::read_to_string(conf)?;
-    let session = Session::setup(&configuration, db, gpg, cache, mode, live_review.is_some())?;
+    let session = Session::setup(
+        &configuration,
+        db,
+        gpg,
+        cache,
+        mode,
+        live_review.is_some(),
+        true,
+    )?;
     let handle = session.0.as_ptr();
     let flags = if mode == "download" { DOWNLOAD_ONLY } else { 0 };
     // SAFETY: The transaction is prepared, compared and committed on the same open handle.

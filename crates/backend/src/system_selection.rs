@@ -226,6 +226,14 @@ pub(crate) fn validate(schema: u64, v: &Value) -> Result<()> {
                 .and_then(|s| s.strip_prefix("restored-"))
                 .is_some_and(|s| hex(s, 24))
         }
+        44 => {
+            fields(v, "package change")?;
+            let package = text(v, "package")?;
+            matches!(text(v, "change")?, "install" | "remove")
+                && enzimos_platform::ai_components::COMPONENTS
+                    .iter()
+                    .any(|row| row.package == package)
+        }
         _ => false,
     };
     require(valid, "job-plan-invalid")

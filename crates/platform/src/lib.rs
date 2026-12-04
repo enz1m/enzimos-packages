@@ -2,6 +2,7 @@
 //! Linux system primitives for enzimOS services: descriptor-relative files, bounded processes,
 //! retained identities, and Restic execution.
 pub mod accounts;
+pub mod ai_components;
 pub mod alpm_sections;
 pub mod backup_rules;
 pub mod backup_worker_scope;

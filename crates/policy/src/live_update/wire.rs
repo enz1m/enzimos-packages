@@ -26,6 +26,7 @@ pub(super) struct Transaction {
     pub device: u64,
     pub inode: u64,
     pub review: Option<String>,
+    pub component: Option<String>,
     pub repositories: Vec<String>,
     pub add: Vec<Add>,
     pub remove: Vec<Remove>,
@@ -79,6 +80,7 @@ pub(super) fn read(input: impl Read) -> Result<Transaction> {
         } else {
             Some(crate::identity::sha(review)?.into())
         },
+        component: None,
         repositories: Vec::new(),
         add: Vec::new(),
         remove: Vec::new(),
@@ -86,6 +88,7 @@ pub(super) fn read(input: impl Read) -> Result<Transaction> {
     for line in lines {
         let fields = line.split('\t').collect::<Vec<_>>();
         match fields.as_slice() {
+            ["component", name] if t.component.is_none() => t.component = Some(word(name)?),
             ["repo", repo] => t.repositories.push(word(repo)?),
             ["add", repo, name, version, filename, pin, affected, bytes] => {
                 let tag = pin
@@ -155,6 +158,14 @@ mod tests {
         let transaction = read(wire.as_bytes()).unwrap();
         assert_eq!(transaction.add[0].name, "package");
         assert_eq!(transaction.remove[0].name, "old");
+        let component = "component\tenzimos-openvino\n";
+        let requested = format!("{HEADER}{component}{ADD}");
+        assert_eq!(
+            read(requested.as_bytes()).unwrap().component.as_deref(),
+            Some("enzimos-openvino")
+        );
+        assert!(read(format!("{HEADER}{component}{component}{ADD}").as_bytes()).is_err());
+
         for bad in [
             format!("{HEADER}{ADD}{ADD}"),
             wire.replace("/var/cache/pacman/", "/tmp/"),

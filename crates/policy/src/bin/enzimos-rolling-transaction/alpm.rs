@@ -35,6 +35,7 @@ pub(super) const LOG_ERROR: c_uint = 1;
 pub(super) const SIG_PACKAGE: c_int = 1;
 pub(super) const SIG_DATABASE: c_int = 1 << 10;
 pub(super) const SIG_DATABASE_OPTIONAL: c_int = 1 << 11;
+pub(super) const RECURSE: c_int = 1 << 5;
 pub(super) const DOWNLOAD_ONLY: c_int = 1 << 9;
 
 #[link(name = "alpm")]

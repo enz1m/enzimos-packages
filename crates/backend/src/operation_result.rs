@@ -325,6 +325,16 @@ pub(crate) fn validate(record: &Value) -> Result<()> {
             fields(r, "status phase interrupted")?;
             r["status"] == "repaired" && r["interrupted"].is_boolean()
         }
+        Some("ai-component-change") => {
+            fields(r, "status package")?;
+            r["package"] == s["package"]
+                && match r["status"].as_str() {
+                    Some("installed") => s["change"] == "install",
+                    Some("removed") => s["change"] == "remove",
+                    Some("busy" | "failed" | "update-required") => true,
+                    _ => false,
+                }
+        }
         Some("live-adopt") => {
             fields(r, "status reason")?;
             matches!(

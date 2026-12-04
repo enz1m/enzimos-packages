@@ -504,6 +504,42 @@ fn wire_affected(t: &Transaction) -> u64 {
         .fold(0, |previous, next| previous | u64::from(next))
 }
 
+fn component_change(t: &Transaction, live: &BTreeMap<String, String>) -> Result<bool> {
+    let Some(name) = t.component.as_ref() else {
+        return Ok(false);
+    };
+    use enzimos_platform::ai_components::{COMPONENTS, detect};
+    let path = Path::new(crate::rolling_update::TRANSACTION);
+    let installed = fs::symlink_metadata(path)?;
+    let writer = fs::metadata(format!("/proc/{}/exe", t.pid))?;
+    require(
+        installed.is_file()
+            && installed.uid() == 0
+            && installed.mode() & 0o022 == 0
+            && files::identity(&installed) == files::identity(&writer)
+            && t.review.is_none()
+            && COMPONENTS.iter().any(|row| row.package == name.as_str()),
+        "AI component request does not match the installed package writer",
+    )?;
+    if t.add.is_empty() {
+        require(
+            t.remove.iter().any(|removed| &removed.name == name),
+            "AI component removal does not include its selected package",
+        )?;
+        return Ok(true);
+    }
+    require(
+        t.remove.is_empty()
+            && t.add.iter().all(|pkg| !live.contains_key(&pkg.name))
+            && t.add
+                .iter()
+                .any(|pkg| &pkg.name == name && pkg.repo == "enzimos-os")
+            && detect().iter().any(|row| row.package == name.as_str()),
+        "AI installation must add a matching component without changing installed packages",
+    )?;
+    Ok(false)
+}
+
 fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
     restore::idle(state)?;
     // Pacman's lock keeps publishers that start later from copying to the ESP.
@@ -528,8 +564,15 @@ fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
     require_layout(&guard, installed_bytes)?;
     let live = inventory(root)?;
     let expected = transaction_state(t, &live)?;
-    let databases = trust::databases(&t.repositories)?;
-    let epoch = trust::epoch(state, &databases)?;
+    let component_removal = component_change(t, &live)?;
+    // Removal-only plans consume the installed inventory and no repository artifacts.
+    let (databases, epoch) = if component_removal {
+        (value!({}), value!({"manifest":null,"manifest_sha256":null}))
+    } else {
+        let databases = trust::databases(&t.repositories)?;
+        let epoch = trust::epoch(state, &databases)?;
+        (databases, epoch)
+    };
     let additions = t
         .add
         .iter()

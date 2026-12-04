@@ -50,6 +50,7 @@ pub(crate) fn continues_without_session(operation: &str) -> bool {
             | "update-recovery"
             | "live-update-apply"
             | "live-restore-keep"
+            | "ai-component-change"
     )
 }
 /// Session boundary of one admitted job. Returns `Ok(true)` exactly once, on
@@ -212,6 +213,9 @@ impl<P: Provider> Api<P> {
             "backups",
             "backup-points",
         ];
+        if operations.contains(&"ai-component-change") {
+            queries.push("ai-components");
+        }
         let offered = live["operations"].as_array().cloned().unwrap_or_default();
         operations.retain(|operation| {
             !operation.starts_with("live-") || offered.iter().any(|name| name == *operation)

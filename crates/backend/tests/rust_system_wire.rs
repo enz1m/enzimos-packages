@@ -36,6 +36,7 @@ fn selection(schema: u64) -> Value {
         30 => v!({"hourly":1,"daily":2,"weekly":3,"monthly":4,"yearly":5,"manual":1}),
         31 => v!({"automatic":true,"last":3,"daily":14,"weekly":8,"monthly":12,"yearly":2}),
         32 => v!({"mode":"balanced","risk_acknowledged":false}),
+        44 => v!({"package":"enzimos-openvino-npu","change":"install"}),
         _ => Value::Null,
     }
 }
@@ -153,4 +154,23 @@ fn malformed_wire_and_restore_or_risk_boundary_inputs_never_become_operations() 
     let mut body = request(31, "plan");
     body["selection"]["last"] = v!(0);
     assert!(!admitted(&body));
+}
+
+#[test]
+fn ai_changes_accept_only_catalog_packages_and_require_submit_authority() {
+    let mut plan = request(44, "plan");
+    assert!(admitted(&plan));
+    plan["selection"]["change"] = v!("remove");
+    assert!(admitted(&plan));
+    plan["selection"]["package"] = v!("intel-npu-driver");
+    assert!(!admitted(&plan));
+    plan["selection"]["package"] = v!("/tmp/enzimos-openvino-npu.pkg.tar.zst");
+    assert!(!admitted(&plan));
+
+    let submit = request(44, "submit");
+    let operation = wire::Operation::decode(&json::canonical(&submit).unwrap()).unwrap();
+    assert_eq!(
+        operation.authorization(),
+        ("org.enzimos.system.ai-component-change".into(), true),
+    );
 }

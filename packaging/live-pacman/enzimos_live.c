@@ -283,6 +283,10 @@ static int describe(alpm_handle_t *handle, FILE *file)
 				handle->trans->live_review[0] ? handle->trans->live_review : "-") < 0) {
 		return -1;
 	}
+	if(handle->trans->live_component[0]
+			&& fprintf(file, "component\t%s\n", handle->trans->live_component) < 0) {
+		return -1;
+	}
 	for(alpm_list_t *i = handle->dbs_sync; i; i = i->next) {
 		alpm_db_t *db = i->data;
 		int level = alpm_db_get_siglevel(db);
@@ -305,7 +309,8 @@ static int describe(alpm_handle_t *handle, FILE *file)
 		alpm_pkg_t *pkg = i->data;
 		struct pin *pin = pkg->origin == ALPM_PKG_FROM_FILE
 			? find_archive(handle, pkg->origin_data.file) : NULL;
-		if(!pin || (strcmp(pin->repository, "-") != 0 && !handle->trans->live_full_upgrade)
+		if(!pin || (strcmp(pin->repository, "-") != 0 && !handle->trans->live_full_upgrade
+				&& !handle->trans->live_component[0])
 				|| !(alpm_pkg_get_validation(pkg) & ALPM_PKG_VALIDATION_SIGNATURE)
 				|| !safe_field(pin->repository) || !safe_field(pin->filename)
 				|| !safe_field(pkg->name) || !safe_field(pkg->version)
@@ -349,6 +354,16 @@ static int gate(alpm_trans_t *trans, const char *action)
 	}
 	posix_spawn_file_actions_destroy(&actions);
 	return result;
+}
+
+int SYMEXPORT alpm_enzimos_live_component(alpm_handle_t *handle, const char *name)
+{
+	if(!handle || !handle->trans || !_alpm_live_enabled(handle) || !safe_field(name)
+			|| !name[0] || strlen(name) >= sizeof(handle->trans->live_component)) {
+		return -1;
+	}
+	strcpy(handle->trans->live_component, name);
+	return 0;
 }
 
 int SYMEXPORT alpm_enzimos_live_review(alpm_handle_t *handle, const char *digest)

@@ -4,6 +4,7 @@
 
 #include "alpm.h"
 
+int alpm_enzimos_live_component(alpm_handle_t *handle, const char *name);
 int alpm_enzimos_live_review(alpm_handle_t *handle, const char *digest);
 int _alpm_live_enabled(alpm_handle_t *handle);
 const char *_alpm_live_pin(alpm_handle_t *handle, alpm_pkg_t *pkg, const char *path);

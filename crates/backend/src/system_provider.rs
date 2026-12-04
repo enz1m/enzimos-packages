@@ -382,6 +382,7 @@ impl Native {
                 enzimos_policy::recovery_image_build::retry_observation()?
             }
             "update-recovery" => enzimos_policy::update_interruption::observation()?,
+            "ai-component-change" => enzimos_policy::ai_components::observation(selection)?,
             "live-update-check" => {
                 require(
                     enzimos_policy::live_update::managed()?,
@@ -602,6 +603,7 @@ impl Provider for Native {
             "live-update-repair",
             "live-restore-prune",
             "live-adopt",
+            "ai-component-change",
             "file-restore-deliver",
             "file-restore-grant",
             "delivery-cancel",
@@ -1064,6 +1066,11 @@ impl Provider for Native {
             return Ok(value!({"generation":result["generation"], "status":status,
                 "reboot_requested":false}));
         }
+        if plan["operation"] == "ai-component-change" {
+            progress("validating")?;
+            commit()?;
+            return enzimos_policy::ai_components::change(&plan["selection"], &plan["observation"]);
+        }
         if let Some(live) = plan["operation"]
             .as_str()
             .filter(|role| role.starts_with("live-"))
@@ -1179,6 +1186,7 @@ impl Provider for Native {
         let result = match query {
             "system" => enzimos_policy::system_query::system()?,
             "live-updates" => enzimos_policy::live_update::settings_view()?,
+            "ai-components" => enzimos_policy::ai_components::status()?,
             "backups" => crate::backup_status_query::query(&self.guard)?,
             "backup-points" => self.backup_points()?,
             "network-trust" => enzimos_policy::network_trust::connections()?,

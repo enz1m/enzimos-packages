@@ -9,6 +9,11 @@ use std::{
 fn run() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let status = match args.as_slice() {
+        [action] if action == "ai-hardware" => {
+            serde_json::to_value(enzimos_platform::ai_components::detect())
+                .map_err(|error| Error(error.to_string()))?
+        }
+        [action] if action == "ai-first-boot" => enzimos_policy::ai_components::first_boot()?,
         [action] if action == "reconcile" => enzimos_policy::live_update::reconcile()?,
         [action] if action == "resume-at-boot" => enzimos_policy::live_update::resume_at_boot()?,
         [action] if action == "status" => enzimos_policy::live_update::status()?,

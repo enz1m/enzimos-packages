@@ -148,10 +148,11 @@ index 5f110907..51225d94 100644
 @@ -25,0 +26,2 @@
 +#include <stdio.h>
 +
-@@ -45,0 +48,7 @@ typedef struct _alpm_trans_t {
+@@ -45,0 +48,8 @@ typedef struct _alpm_trans_t {
 +	alpm_list_t *live_pins;
 +	FILE *live_input;
 +	char live_review[65];
++	char live_component[64];
 +	int live_full_upgrade;
 +	int live_gatefd;
 +	int live_entered;
