@@ -77,6 +77,12 @@ pub fn source() -> Result<Source> {
     let configured = bytes.map_or(Ok(Source::Tuf), |bytes| {
         decode_source(&json::decode(&bytes, 128 * 1024)?)
     })?;
+    if crate::boot_management::observe()? == crate::boot_management::Management::Depthcharge {
+        require(
+            configured == Source::Rolling,
+            "depthcharge requires the reviewed rolling source",
+        )?;
+    }
     if configured == Source::Tuf && migration::enabled()? {
         Ok(Source::Migration)
     } else {
