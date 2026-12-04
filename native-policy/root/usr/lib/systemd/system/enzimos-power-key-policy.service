@@ -1,0 +1,7 @@
+[Unit]
+Description=Configure the power key on suspend-capable portable systems
+After=systemd-logind.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/enzimos/apply-power-key-policy

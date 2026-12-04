@@ -1,0 +1,35 @@
+#!/usr/bin/bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+
+apply_power_key_policy() {
+    local chassis=$1 directory=$2 file temporary action
+    file="$directory/20-enzimos-power-key.conf"
+
+    case "$chassis" in
+        8|9|10|14|31|32)
+            action=$(busctl --system --timeout=2s call org.freedesktop.login1 \
+                /org/freedesktop/login1 org.freedesktop.login1.Manager CanSuspend) || action=
+            ;;
+        *) action= ;;
+    esac
+    if [[ $action != 's "yes"' ]]; then
+        if [[ -f $file ]]; then
+            unlink "$file"
+            systemctl reload systemd-logind.service
+        fi
+        return
+    fi
+
+    install -d -m 0755 "$directory"
+    temporary=$(mktemp "$directory/.enzimos-power-key.XXXXXXXX")
+    printf '[Login]\nHandlePowerKey=suspend\nHandlePowerKeyLongPress=poweroff\n' > "$temporary"
+    chmod 0644 "$temporary"
+    mv -T "$temporary" "$file"
+    systemctl reload systemd-logind.service
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    chassis=$(cat /sys/class/dmi/id/chassis_type 2>/dev/null) || chassis=
+    apply_power_key_policy "$chassis" /run/systemd/logind.conf.d
+fi
