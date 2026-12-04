@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 polkit.addRule(function(action, subject) {
     if (action.id === "net.reactivated.fprint.device.enroll" && subject.local && subject.active) {
         return polkit.Result.AUTH_SELF;
