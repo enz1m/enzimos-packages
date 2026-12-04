@@ -1,18 +1,23 @@
 // SPDX-License-Identifier: MIT
 use super::{Api, Call, Reply};
 use crate::system_wire;
-use crate::{authority::Authority, system_provider::Provider};
+use crate::{
+    authority::{Authority, Peer},
+    system_provider::Provider,
+};
 use enzimos_platform::{Error, Result, require};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::json;
 use std::{
-    fs,
-    path::{Path, PathBuf},
+    fs::{self, File, OpenOptions},
+    io::Write,
+    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    path::Path,
     sync::Mutex,
     time::{Duration, Instant},
 };
-use zbus::zvariant::OwnedFd;
+use zbus::{MatchRule, MessageStream, message::Type, zvariant::OwnedFd};
 
 const DMI: &str = "/sys/class/dmi/id";
 const EC: &str = "/sys/class/chromeos/cros_ec/lightbar";
@@ -41,6 +46,11 @@ struct Frame {
     segments: [[u8; 3]; 4],
 }
 
+const DARK: Frame = Frame {
+    brightness: 0,
+    segments: [[0; 3]; 4],
+};
+
 const WHITE: Frame = Frame {
     brightness: 255,
     segments: [[255; 3]; 4],
@@ -49,6 +59,8 @@ const WHITE: Frame = Frame {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 enum Request {
+    #[serde(rename = "dark")]
+    Dark,
     #[serde(rename = "restore")]
     Restore,
     #[serde(rename = "frame")]
@@ -60,8 +72,18 @@ fn parse(body: &str) -> Result<Request> {
         .map_err(|_| Error("light-bar-invalid".into()))
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct DarkOwner {
+    sender: String,
+    peer: Peer,
+}
+
 struct State {
-    ec: PathBuf,
+    ec: File,
+    dark: Option<DarkOwner>,
+    next_write: Instant,
+    #[cfg(test)]
+    write_delay: Duration,
     frame: Option<Frame>,
     dirty: bool,
     updated: Option<Instant>,
@@ -72,8 +94,23 @@ struct State {
 }
 
 impl State {
+    fn next_expiry(&self) -> Option<Instant> {
+        self.updated.map(|updated| updated + LEASE).or_else(|| {
+            (self.dirty && self.frame.is_none()).then(|| Instant::now() + Duration::from_secs(1))
+        })
+    }
+
     fn write(&self, name: &str, value: &str) -> Result<()> {
-        fs::write(self.ec.join(name), value).map_err(|error| {
+        #[cfg(test)]
+        std::thread::sleep(self.write_delay);
+        let path = format!("/proc/self/fd/{}/{name}", self.ec.as_raw_fd());
+        let result = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .and_then(|mut file| file.write_all(value.as_bytes()));
+        result.map_err(|error| {
             eprintln!("enzimos-system-backend: light bar {name}: {error}");
             Error("light-bar-write-failed".into())
         })
@@ -81,11 +118,12 @@ impl State {
 
     fn set(&self, frame: Frame) -> Result<()> {
         let [[r0, g0, b0], [r1, g1, b1], [r2, g2, b2], [r3, g3, b3]] = frame.segments;
-        self.write(
+        let rgb = self.write(
             "led_rgb",
             &format!("0 {r0} {g0} {b0} 1 {r1} {g1} {b1} 2 {r2} {g2} {b2} 3 {r3} {g3} {b3}\n"),
-        )?;
-        self.write("brightness", &format!("{}\n", frame.brightness))
+        );
+        let brightness = self.write("brightness", &format!("{}\n", frame.brightness));
+        rgb.and(brightness)
     }
 
     fn restore(&mut self, force: bool) -> Result<()> {
@@ -99,6 +137,7 @@ impl State {
             let claim = self.write("userspace_control", "1\n");
             let white = self.set(WHITE);
             let release = self.write("userspace_control", "0\n");
+            self.next_write = Instant::now() + MIN_FRAME_INTERVAL;
             claim.and(white).and(release)?;
             self.dirty = false;
         }
@@ -118,6 +157,7 @@ impl State {
                 Ok(())
             }
             .and_then(|()| self.set(frame));
+            self.next_write = Instant::now() + MIN_FRAME_INTERVAL;
             if let Err(error) = result {
                 let _ = self.restore(false);
                 return Err(error);
@@ -133,18 +173,28 @@ pub(crate) struct LightBar {
     state: Mutex<State>,
     request: tokio::sync::Semaphore,
     renewed: tokio::sync::Notify,
+    retention: tokio::sync::Notify,
 }
 
 impl LightBar {
     pub(crate) fn detect() -> Option<Self> {
         let ec = Path::new(EC);
-        supported(Path::new(DMI), ec).then(|| Self::for_bar(ec))
+        if !supported(Path::new(DMI), ec) {
+            return None;
+        }
+        let path = fs::canonicalize(ec).ok()?;
+        let directory = enzimos_platform::files::directory(&path, Some(0)).ok()?;
+        Some(Self::for_bar(directory))
     }
 
-    pub(super) fn for_bar(ec: &Path) -> Self {
+    pub(super) fn for_bar(ec: File) -> Self {
         Self {
             state: Mutex::new(State {
-                ec: ec.into(),
+                ec,
+                dark: None,
+                next_write: Instant::now(),
+                #[cfg(test)]
+                write_delay: Duration::ZERO,
                 dirty: false,
                 frame: None,
                 updated: None,
@@ -155,7 +205,26 @@ impl LightBar {
             }),
             request: tokio::sync::Semaphore::new(1),
             renewed: tokio::sync::Notify::new(),
+            retention: tokio::sync::Notify::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn expiry_scheduled(&self) -> bool {
+        self.state.lock().unwrap().next_expiry().is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn simulate_ec_interval(&self, interval: Duration) {
+        self.state.lock().unwrap().write_delay = interval;
+    }
+
+    pub(super) fn retained(&self) -> bool {
+        self.state.lock().is_ok_and(|state| state.dark.is_some())
+    }
+
+    pub(super) async fn retention_changed(&self) {
+        self.retention.notified().await;
     }
 
     pub(crate) fn stop(&self) {
@@ -164,7 +233,11 @@ impl LightBar {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.stopped = true;
-        let _ = state.restore(false);
+        state.dark = None;
+        if let Err(error) = state.restore(false) {
+            eprintln!("enzimos-system-backend: light bar shutdown restore: {error}");
+        }
+        self.retention.notify_one();
     }
 
     pub(crate) fn expire(&self) {
@@ -188,6 +261,34 @@ impl LightBar {
             .await
             .map_err(unavailable)?;
         let mut lid = manager.receive_property_changed::<bool>("LidClosed").await;
+        let owner_rule = MatchRule::builder()
+            .msg_type(Type::Signal)
+            .sender("org.freedesktop.DBus")
+            .map_err(unavailable)?
+            .interface("org.freedesktop.DBus")
+            .map_err(unavailable)?
+            .member("NameOwnerChanged")
+            .map_err(unavailable)?
+            .build();
+        let session_rule = MatchRule::builder()
+            .msg_type(Type::Signal)
+            .sender(manager.destination().clone())
+            .map_err(unavailable)?
+            .interface("org.freedesktop.DBus.Properties")
+            .map_err(unavailable)?
+            .member("PropertiesChanged")
+            .map_err(unavailable)?
+            .path_namespace("/org/freedesktop/login1/session")
+            .map_err(unavailable)?
+            .build();
+        let mut owners =
+            MessageStream::for_match_rule(owner_rule, authority.connection(), Some(16))
+                .await
+                .map_err(unavailable)?;
+        let mut sessions =
+            MessageStream::for_match_rule(session_rule, authority.connection(), Some(16))
+                .await
+                .map_err(unavailable)?;
         {
             let mut state = self.state.lock().map_err(unavailable)?;
             let _ = state.restore(true);
@@ -196,10 +297,7 @@ impl LightBar {
         loop {
             let next_expiry = {
                 let state = self.state.lock().map_err(unavailable)?;
-                state
-                    .updated
-                    .map(|updated| updated + LEASE)
-                    .or_else(|| state.dirty.then(|| Instant::now() + Duration::from_secs(1)))
+                state.next_expiry()
             };
             let expiry = async {
                 if let Some(deadline) = next_expiry {
@@ -214,54 +312,94 @@ impl LightBar {
                 signal = sleep.next() => {
                     let Some(signal) = signal else { break };
                     let Ok(starting) = signal.body().deserialize::<bool>() else { continue };
-                    let mut state = self.state.lock().map_err(unavailable)?;
-                    state.paused = starting;
-                    let _ = state.restore(false);
+                    {
+                        let mut state = self.state.lock().map_err(unavailable)?;
+                        state.paused = starting;
+                        if starting { let _ = state.restore(false); }
+                    }
+                    if !starting { self.reconcile_dark(authority).await; }
                 }
                 event = lid.next() => {
                     let Some(event) = event else { break };
-                    if tokio::time::timeout(Duration::from_secs(1), event.get()).await.ok().and_then(std::result::Result::ok) == Some(true) {
+                    let closed = tokio::time::timeout(Duration::from_secs(1), event.get()).await.ok().and_then(std::result::Result::ok);
+                    if closed == Some(true) {
                         let _ = self.state.lock().map_err(unavailable)?.restore(false);
+                    } else if closed == Some(false) {
+                        self.reconcile_dark(authority).await;
                     }
+                }
+                event = owners.next() => {
+                    let Some(Ok(message)) = event else { break };
+                    let Ok((name, _, new)) = message.body().deserialize::<(String, String, String)>() else { continue };
+                    if !new.is_empty() { continue; }
+                    let mut state = self.state.lock().map_err(unavailable)?;
+                    if state.dark.as_ref().is_some_and(|owner| owner.sender == name) {
+                        state.dark = None;
+                        let _ = state.restore(false);
+                        self.retention.notify_one();
+                    }
+                }
+                event = sessions.next() => {
+                    let Some(Ok(message)) = event else { break };
+                    let relevant = self.state.lock().map_err(unavailable)?.dark.as_ref().is_some_and(|owner| {
+                        message.header().path().is_some_and(|path| path.as_str() == owner.peer.session)
+                    });
+                    if relevant { self.reconcile_dark(authority).await; }
                 }
             }
         }
         Err(unavailable(()))
     }
 
-    async fn apply(&self, authority: &Authority, call: Call) -> Result<Reply> {
-        let request = parse(call.body.as_deref().unwrap_or_default())?;
-        let _permit = self
-            .request
-            .try_acquire()
-            .map_err(|_| Error("service-busy".into()))?;
-        let (generation, need_inhibitor) = {
-            let state = self.state.lock().map_err(unavailable)?;
-            require(!state.stopped, "light-bar-unavailable")?;
-            if matches!(request, Request::Frame(_)) {
-                if state.paused {
-                    return Ok(json!({"status":"paused"}).into());
-                }
-                require(
-                    state
-                        .updated
-                        .is_none_or(|updated| updated.elapsed() >= MIN_FRAME_INTERVAL),
-                    "service-busy",
-                )?;
+    async fn reconcile_dark(&self, authority: &Authority) {
+        let (owner, generation, paused, needs_inhibitor) = {
+            let Ok(state) = self.state.lock() else { return };
+            let Some(owner) = state.dark.clone() else {
+                return;
+            };
+            (
+                owner,
+                state.generation,
+                state.paused,
+                state.inhibit.is_none(),
+            )
+        };
+        if paused {
+            return;
+        }
+        let admissible = tokio::time::timeout(Duration::from_secs(2), async {
+            let peer = authority.peer(&owner.sender).await?;
+            require(peer == owner.peer, "not-authorized")?;
+            self.ready(authority, needs_inhibitor).await
+        })
+        .await
+        .ok()
+        .and_then(std::result::Result::ok);
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if state.stopped || state.generation != generation || state.dark.as_ref() != Some(&owner) {
+            return;
+        }
+        match admissible {
+            Some((inhibit, false)) => {
+                let _ = state.apply(DARK, inhibit);
+                state.updated = None;
             }
-            (state.generation, state.inhibit.is_none())
-        };
-        let grant = authority
-            .authorize(&call.sender, ACTION, false, call.arrived, 4_000)
-            .await?;
-        let Request::Frame(frame) = request else {
-            self.state.lock().map_err(unavailable)?.restore(false)?;
-            return Ok(json!({"status":"applied"}).into());
-        };
+            _ => {
+                let _ = state.restore(false);
+            }
+        }
+    }
 
-        let manager = authority.logind_manager().await?;
-        let delay = tokio::time::timeout(Duration::from_secs(2), async {
+    async fn ready(
+        &self,
+        authority: &Authority,
+        need_inhibitor: bool,
+    ) -> Result<(Option<OwnedFd>, bool)> {
+        tokio::time::timeout(Duration::from_secs(2), async {
             let inhibit = if need_inhibitor {
+                let manager = authority.logind_manager().await?;
                 Some(
                     manager
                         .call::<_, _, OwnedFd>(
@@ -283,25 +421,70 @@ impl LightBar {
             let sleeping = authority
                 .logind_manager_property("PreparingForSleep")
                 .await?;
-            Ok::<_, Error>((inhibit, closed || sleeping))
+            Ok((inhibit, closed || sleeping))
         })
         .await
         .map_err(unavailable)?
-        .map_err(unavailable)?;
+    }
+
+    async fn apply(&self, authority: &Authority, call: Call) -> Result<Reply> {
+        let request = parse(call.body.as_deref().unwrap_or_default())?;
+        let _permit = self
+            .request
+            .try_acquire()
+            .map_err(|_| Error("service-busy".into()))?;
+        let grant = authority
+            .authorize(&call.sender, ACTION, false, call.arrived, 4_000)
+            .await?;
+        let (generation, need_inhibitor, next_write) = {
+            let state = self.state.lock().map_err(unavailable)?;
+            require(!state.stopped, "light-bar-unavailable")?;
+            if state.paused && matches!(request, Request::Frame(_)) {
+                return Ok(json!({"status":"paused"}).into());
+            }
+            (state.generation, state.inhibit.is_none(), state.next_write)
+        };
+        let ready = if matches!(request, Request::Restore) {
+            None
+        } else {
+            Some(self.ready(authority, need_inhibitor).await?)
+        };
+        tokio::time::sleep_until(next_write.into()).await;
         authority.recheck(&grant).await?;
         let mut state = self.state.lock().map_err(unavailable)?;
         require(!state.stopped, "light-bar-unavailable")?;
-        if state.generation != generation || state.paused || delay.1 {
-            if delay.1 {
-                state.restore(false)?;
+        if state.generation != generation || Instant::now() < state.next_write {
+            return Ok(json!({"status":"busy"}).into());
+        }
+        let result = match (request, ready) {
+            (Request::Restore, _) => {
+                state.dark = None;
+                state.restore(false)
             }
-            return Ok(json!({"status":"paused"}).into());
-        }
-        let new_lease = state.updated.is_none();
-        let result = state.apply(frame, delay.0);
-        if new_lease {
-            self.renewed.notify_one();
-        }
+            (Request::Dark, Some((inhibit, closed))) => {
+                state.dark = Some(DarkOwner {
+                    sender: call.sender,
+                    peer: grant.peer,
+                });
+                if closed || state.paused {
+                    state.restore(false)
+                } else {
+                    let result = state.apply(DARK, inhibit);
+                    state.updated = None;
+                    if result.is_err() {
+                        state.dark = None;
+                    }
+                    result
+                }
+            }
+            (Request::Frame(frame), Some((inhibit, false))) if !state.paused => {
+                state.dark = None;
+                state.apply(frame, inhibit)
+            }
+            _ => return Ok(json!({"status":"paused"}).into()),
+        };
+        self.renewed.notify_one();
+        self.retention.notify_one();
         result?;
         Ok(json!({"status":"applied"}).into())
     }
@@ -336,8 +519,7 @@ mod tests {
         let fixture = tempfile::tempdir().unwrap();
         let path = fixture.path();
         for (name, value) in [
-            ("sys_vendor", "Google\n"),
-            ("board_name", "Lapis\n"),
+            ("product_name", "Vendor Googlebook\n"),
             ("num_segments", "4\n"),
             ("userspace_control", "0\n"),
             ("brightness", "255\n"),
@@ -346,19 +528,11 @@ mod tests {
             fs::write(path.join(name), value).unwrap();
         }
         assert!(supported(path, path));
-        fs::write(path.join("board_name"), "Nami\n").unwrap();
+        fs::write(path.join("product_name"), "Generic device\n").unwrap();
         assert!(!supported(path, path));
 
-        let mut state = State {
-            ec: path.into(),
-            frame: None,
-            dirty: false,
-            updated: None,
-            inhibit: None,
-            paused: false,
-            stopped: false,
-            generation: 0,
-        };
+        let bar = LightBar::for_bar(File::open(path).unwrap());
+        let mut state = bar.state.lock().unwrap();
         let body =
             r#"{"frame":{"brightness":64,"segments":[[255,0,0],[0,255,0],[0,0,255],[0,0,0]]}}"#;
         for invalid in [
@@ -384,5 +558,29 @@ mod tests {
         );
         assert_eq!(read("brightness"), "255\n");
         assert_eq!(read("userspace_control"), "0\n");
+    }
+    #[test]
+    fn stop_recovers_brightness_and_releases_control_when_rgb_is_missing() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path();
+        for name in ["led_rgb", "brightness", "userspace_control"] {
+            fs::write(path.join(name), "").unwrap();
+        }
+        let bar = LightBar::for_bar(File::open(path).unwrap());
+        bar.state.lock().unwrap().apply(DARK, None).unwrap();
+        assert_eq!(fs::read_to_string(path.join("brightness")).unwrap(), "0\n");
+        fs::remove_file(path.join("led_rgb")).unwrap();
+        bar.stop();
+        assert!(!path.join("led_rgb").exists());
+        assert_eq!(
+            fs::read_to_string(path.join("brightness")).unwrap(),
+            "255\n"
+        );
+        assert_eq!(
+            fs::read_to_string(path.join("userspace_control")).unwrap(),
+            "0\n"
+        );
+        let state = bar.state.lock().unwrap();
+        assert!(state.stopped && state.dirty && state.next_write > Instant::now());
     }
 }

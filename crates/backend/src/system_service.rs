@@ -79,7 +79,11 @@ pub(crate) fn validate(message: &Message) -> Result<Call> {
         if member == "BackupRemoteShareSetup" {
             matches!(descriptors, 1 | 2)
         } else {
-            descriptors == usize::from(matches!(member, "BackupSetupInput" | "LoginAppearance" | "DiskUnlock"))
+            descriptors
+                == usize::from(matches!(
+                    member,
+                    "BackupSetupInput" | "LoginAppearance" | "DiskUnlock"
+                ))
         },
         "wire-signature",
     )?;
@@ -90,7 +94,10 @@ pub(crate) fn validate(message: &Message) -> Result<Call> {
             .deserialize::<()>()
             .map_err(|_| Error("wire-signature".into()))?;
         (None, None)
-    } else if matches!(member, "BackupSetupInput" | "LoginAppearance" | "DiskUnlock") {
+    } else if matches!(
+        member,
+        "BackupSetupInput" | "LoginAppearance" | "DiskUnlock"
+    ) {
         let (body, fd): (String, zbus::zvariant::OwnedFd) = message
             .body()
             .deserialize()
@@ -138,6 +145,14 @@ pub trait Handler: Send + Sync + 'static {
     fn handle(&self, call: Call) -> impl Future<Output = Result<Reply>> + Send;
     /// Whether any request is in progress, which keeps the service from idling out.
     fn active(&self) -> bool;
+    /// Whether a session-owned hardware setting must outlive the ordinary idle timeout.
+    fn retained(&self) -> bool {
+        false
+    }
+    /// Wait for that hardware setting's ownership to change.
+    fn retention_changed(&self) -> impl Future<Output = ()> + Send {
+        std::future::pending()
+    }
     /// The pinned logind/polkit owner was replaced; this process can never
     /// authorize again and should exit once idle so activation restarts it.
     fn stale(&self) -> bool {
@@ -187,7 +202,7 @@ async fn reply(connection: &Connection, message: &Message, result: Result<Reply>
         }
     }
 }
-/// Serve calls from `stream` with at most eight in flight, returning once idle for `idle` or when
+/// Serve up to eight ordinary calls and one light bar call, returning once idle for `idle` or when
 /// the handler goes stale.
 ///
 /// # Errors
@@ -208,48 +223,90 @@ pub async fn serve<H: Handler>(
     )?;
     let handler = std::sync::Arc::new(handler);
     let mut tasks = JoinSet::new();
-    let mut last = tokio::time::Instant::now();
-    let mut was_active = handler.active();
-    // Poll only service-owned activity. No system service is activated to idle.
-    let mut activity = tokio::time::interval(Duration::from_millis(250));
-    activity.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut light_bar = JoinSet::new();
+    let mut light_bar_refusal = JoinSet::new();
+    let mut next_light_bar = tokio::time::Instant::now();
+    let mut next_light_bar_refusal = next_light_bar;
+    let mut last = next_light_bar;
     loop {
+        let active = handler.active();
+        let pending = !tasks.is_empty() || !light_bar.is_empty();
+        let retained = handler.retained();
+        if !active && !pending && (handler.stale() || (!retained && last.elapsed() >= idle)) {
+            break;
+        }
+        let wake = if active {
+            Some(tokio::time::Instant::now() + Duration::from_millis(250))
+        } else if !pending && !retained {
+            Some(last + idle)
+        } else {
+            None
+        };
         tokio::select! {
+            biased;
+            () = handler.retention_changed() => last = tokio::time::Instant::now(),
+            _ = light_bar_refusal.join_next(), if !light_bar_refusal.is_empty() => {},
+            finished = light_bar.join_next(), if !light_bar.is_empty() => {
+                log_reply(finished);
+                last = tokio::time::Instant::now();
+            }
+            finished = tasks.join_next(), if !tasks.is_empty() => {
+                log_reply(finished);
+                last = tokio::time::Instant::now();
+            }
+            () = async {
+                if let Some(wake) = wake { tokio::time::sleep_until(wake).await }
+                else { std::future::pending().await }
+            } => {
+                if active { last = tokio::time::Instant::now(); }
+            }
             next = stream.next() => {
                 let message = next.ok_or_else(|| Error("backend-service-bus-disconnected".into()))?.map_err(|_| Error("backend-service-bus-disconnected".into()))?;
                 if message.header().primary().msg_type() != Type::MethodCall { continue; }
-                let call = match validate(&message) {
-                    Ok(call) if tasks.len() < 8 => call,
+                let is_light_bar = message.header().member().is_some_and(|member| member.as_str() == "LightBar");
+                let lane = if is_light_bar { &mut light_bar } else { &mut tasks };
+                let now = tokio::time::Instant::now();
+                let available = if is_light_bar { lane.is_empty() && now >= next_light_bar } else { lane.len() < 8 };
+                if is_light_bar && available {
+                    next_light_bar = now + Duration::from_millis(50);
+                }
+                let call = match available.then(|| validate(&message)) {
+                    Some(Ok(call)) => call,
                     refused => {
-                        let _ = reply(&connection, &message, Err(refused.err().unwrap_or_else(|| Error("service-busy".into())))).await;
-                        last = tokio::time::Instant::now();
+                        let error = refused.and_then(std::result::Result::err).unwrap_or_else(|| Error("service-busy".into()));
+                        if is_light_bar {
+                            // A stalled reply to excess traffic must not block other callers.
+                            if light_bar_refusal.is_empty() && now >= next_light_bar_refusal {
+                                next_light_bar_refusal = now + Duration::from_millis(10);
+                                let connection = connection.clone();
+                                light_bar_refusal.spawn(async move { reply(&connection, &message, Err(error)).await });
+                            }
+                        } else {
+                            let _ = reply(&connection, &message, Err(error)).await;
+                            last = now;
+                        }
                         continue;
                     }
                 };
                 let connection = connection.clone();
                 let handler = std::sync::Arc::clone(&handler);
-                tasks.spawn(async move {
+                lane.spawn(async move {
                     let result = tokio::time::timeout(Duration::from_secs(180), handler.handle(call)).await.unwrap_or_else(|_| Err(Error("backend-result-unknown-do-not-retry-automatically".into())));
                     reply(&connection, &message, result).await
                 });
             },
-            finished = tasks.join_next(), if !tasks.is_empty() => {
-                // An oversized or timed-out reply concerns one caller; never let it
-                // end the service (and any detached job worker) for everyone.
-                if let Some(Ok(Err(error))) = finished {
-                    eprintln!("enzimos-system-backend: reply failed: {}", wire::public_failure(&error));
-                }
-                last = tokio::time::Instant::now();
-            },
-            _ = activity.tick() => {
-                let active = handler.active();
-                if active || was_active { last = tokio::time::Instant::now(); }
-                was_active = active;
-                if tasks.is_empty() && !active && (last.elapsed() >= idle || handler.stale()) { break; }
-            }
         }
     }
     bounded(connection.release_name(wire::BUS)).await?;
     stream.async_drop().await;
     Ok(())
+}
+
+fn log_reply(finished: Option<std::result::Result<Result<()>, tokio::task::JoinError>>) {
+    if let Some(Ok(Err(error))) = finished {
+        eprintln!(
+            "enzimos-system-backend: reply failed: {}",
+            wire::public_failure(&error)
+        );
+    }
 }

@@ -25,6 +25,8 @@ struct State {
     allowed: Arc<AtomicBool>,
     actions: Arc<Mutex<Vec<(String, u32)>>>,
     hold_setup: Arc<AtomicBool>,
+    hold_light_bar: Arc<AtomicBool>,
+    light_bar_entered: Arc<AtomicBool>,
     setup_approval_entered: Arc<AtomicBool>,
 }
 struct Login;
@@ -122,6 +124,18 @@ impl Policy {
         ));
         assert!(details.is_empty() && flags <= 1 && !id.is_empty());
         self.0.actions.lock().unwrap().push((action.into(), flags));
+        if action == "org.enzimos.system.light-bar" && self.0.hold_light_bar.load(Ordering::SeqCst)
+        {
+            self.0.light_bar_entered.store(true, Ordering::SeqCst);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while self.0.hold_light_bar.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            return (false, false, HashMap::new());
+        }
         if action == "org.enzimos.system.backup-setup" {
             self.0.setup_approval_entered.store(true, Ordering::SeqCst);
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -343,6 +357,8 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
         locked: Arc::new(AtomicBool::new(false)),
         allowed: Arc::new(AtomicBool::new(true)),
         actions: Arc::new(Mutex::new(Vec::new())),
+        hold_light_bar: Arc::new(AtomicBool::new(false)),
+        light_bar_entered: Arc::new(AtomicBool::new(false)),
         hold_setup: Arc::new(AtomicBool::new(false)),
         setup_approval_entered: Arc::new(AtomicBool::new(false)),
     };
@@ -413,7 +429,12 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
         .with_setup(setup);
     let ec = temp.path().join("ec");
     std::fs::create_dir(&ec).unwrap();
-    let light_bar = Arc::new(light_bar::LightBar::for_bar(&ec));
+    for name in ["led_rgb", "brightness", "userspace_control"] {
+        std::fs::write(ec.join(name), "").unwrap();
+    }
+    let light_bar = Arc::new(light_bar::LightBar::for_bar(
+        std::fs::File::open(&ec).unwrap(),
+    ));
     let watch = tokio::spawn({
         let light_bar = Arc::clone(&light_bar);
         let authority = approval_authority.clone();
@@ -452,21 +473,78 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
     .expect("restore firmware white on start");
     let frame =
         r#"{"frame":{"brightness":64,"segments":[[0,0,255],[0,0,255],[0,0,255],[0,0,255]]}}"#;
-    state.locked.store(true, Ordering::SeqCst);
-    assert!(
-        proxy
-            .call::<_, _, String>("LightBar", &frame)
+    let bar_request = |body: String| {
+        let proxy = proxy.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    match proxy.call::<_, _, String>("LightBar", &body).await {
+                        Err(zbus::Error::MethodError(_, Some(reason), _))
+                            if reason == "service-busy" =>
+                        {
+                            tokio::time::sleep(Duration::from_millis(55)).await;
+                        }
+                        result => break result,
+                    }
+                }
+            })
             .await
-            .is_err()
+            .unwrap()
+        }
+    };
+    state.hold_light_bar.store(true, Ordering::SeqCst);
+    let rejected = tokio::spawn(bar_request(frame.into()));
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !state.light_bar_entered.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let flood = tokio::spawn({
+        let proxy = proxy.clone();
+        async move {
+            let refused = futures_util::future::join_all((0..32).map(|_| {
+                tokio::time::timeout(
+                    Duration::from_millis(100),
+                    proxy.call::<_, _, String>("LightBar", &frame),
+                )
+            }))
+            .await;
+            assert!(
+                refused
+                    .into_iter()
+                    .all(|result| !matches!(result, Ok(Ok(_))))
+            );
+        }
+    });
+    let unrelated: String = proxy
+        .call("Query", &r#"{"schema":1,"query":"network-trust"}"#)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&unrelated).unwrap()["result"]["read_only"],
+        true
     );
+    flood.await.unwrap();
+    state.hold_light_bar.store(false, Ordering::SeqCst);
+    assert!(rejected.await.unwrap().is_err());
+
+    state.locked.store(true, Ordering::SeqCst);
+    assert!(bar_request(frame.into()).await.is_err());
     assert_eq!(brightness(), "255\n");
     state.locked.store(false, Ordering::SeqCst);
-    let response: String = proxy.call("LightBar", &frame).await.unwrap();
-    assert_eq!(
-        serde_json::from_str::<Value>(&response).unwrap()["status"],
-        "applied"
-    );
-    assert_eq!(brightness(), "64\n");
+    light_bar.simulate_ec_interval(Duration::from_millis(50));
+    for level in [61, 62, 63, 64] {
+        let response = bar_request(frame.replace("64", &level.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&response).unwrap()["status"],
+            "applied"
+        );
+        assert_eq!(brightness(), format!("{level}\n"));
+    }
     login
         .emit_signal(
             None::<&str>,
@@ -484,7 +562,7 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
     })
     .await
     .expect("restore firmware white before sleep");
-    let response: String = proxy.call("LightBar", &frame).await.unwrap();
+    let response = bar_request(frame.into()).await.unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(&response).unwrap()["status"],
         "paused"
@@ -493,6 +571,47 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
         std::fs::read_to_string(ec.join("userspace_control")).unwrap(),
         "0\n"
     );
+    login
+        .emit_signal(
+            None::<&str>,
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+            "PrepareForSleep",
+            &false,
+        )
+        .await
+        .unwrap();
+    let dark_connection = Builder::address(address.as_str())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let dark_proxy = Proxy::new(&dark_connection, wire::BUS, wire::PATH, wire::BUS)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while brightness() != "0\n" {
+            let _ = dark_proxy
+                .call::<_, _, String>("LightBar", &r#""dark""#)
+                .await;
+            tokio::time::sleep(Duration::from_millis(55)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(light_bar.retained());
+    assert!(!light_bar.expiry_scheduled());
+    light_bar.expire();
+    assert_eq!(brightness(), "0\n");
+    drop(dark_proxy);
+    dark_connection.close().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while brightness() != "255\n" || light_bar.retained() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("restore the bar when the Off owner disconnects");
     watch.abort();
     light_bar.stop();
     let sender = caller.unique_name().unwrap().as_str();

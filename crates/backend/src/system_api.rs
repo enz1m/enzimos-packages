@@ -479,6 +479,18 @@ impl<P: Provider> Handler for Api<P> {
     fn active(&self) -> bool {
         self.jobs.active() || self.calls.available_permits() < 8
     }
+    fn retained(&self) -> bool {
+        self.light_bar.as_ref().is_some_and(|bar| bar.retained())
+    }
+
+    async fn retention_changed(&self) {
+        if let Some(bar) = &self.light_bar {
+            bar.retention_changed().await;
+        } else {
+            std::future::pending().await
+        }
+    }
+
     fn stale(&self) -> bool {
         self.authority.stale()
     }
