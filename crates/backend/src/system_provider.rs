@@ -398,6 +398,11 @@ impl Native {
                 "kernel": selection["kernel"],
             }),
             "live-update-check" => {
+                if enzimos_policy::boot_management::depthcharge()? {
+                    drop(enzimos_policy::operation::lock()?);
+                    self.recheck()?;
+                    return Ok(value!({"mode":"depthcharge-android-v4"}));
+                }
                 require(
                     enzimos_policy::live_update::managed()?,
                     "operation-unavailable",
@@ -407,6 +412,17 @@ impl Native {
                 value!({"mode":"managed"})
             }
             "live-update-apply" => {
+                if enzimos_policy::boot_management::depthcharge()? {
+                    let lock = enzimos_policy::operation::lock()?;
+                    let review = enzimos_policy::rolling_apply::review_for_job(&lock)?;
+                    require(
+                        enzimos_policy::rolling_apply::plan_review_digest(&review)?
+                            == selection["review_sha256"],
+                        "job-plan-changed",
+                    )?;
+                    self.recheck()?;
+                    return Ok(review);
+                }
                 drop(enzimos_policy::operation::lock()?);
                 enzimos_policy::live_update::reviewed(enzimos_platform::json::string(
                     &selection["review_sha256"],
@@ -494,6 +510,18 @@ impl Provider for Native {
         true
     }
     fn live_updates(&self) -> Value {
+        match enzimos_policy::boot_management::depthcharge() {
+            Ok(true) => {
+                return value!({"schema":1,"provider":"managed","query":"live-updates",
+                "operations":["live-update-check","live-update-apply"],
+                "boot_management":"depthcharge-android-v4"});
+            }
+            Err(error) => {
+                eprintln!("boot management capability: {error}");
+                return Value::Null;
+            }
+            Ok(false) => (),
+        }
         match enzimos_policy::live_update::managed() {
             Ok(true)
                 if enzimos_policy::live_update::adoption_retry_needed()
@@ -1134,6 +1162,46 @@ impl Provider for Native {
             .filter(|role| role.starts_with("live-"))
         {
             commit()?;
+            if enzimos_policy::boot_management::depthcharge()? {
+                let expected = &plan["observation"];
+                if live == "live-update-check" && expected["mode"] == "depthcharge-android-v4" {
+                    let review = enzimos_policy::rolling_update::check()?;
+                    self.recheck()?;
+                    return Ok(value!({"status":review["status"],
+                        "review_sha256":enzimos_policy::rolling_apply::review_digest(&review)?}));
+                }
+                require(
+                    live == "live-update-apply"
+                        && expected["boot_management"] == "depthcharge-android-v4",
+                    "operation-unavailable",
+                )?;
+                let lock = enzimos_policy::operation::lock()?;
+                let request = json::string(&plan["request_id"])?;
+                let update = enzimos_policy::rolling_apply::apply(
+                    &lock,
+                    expected,
+                    &format!("api-{request}"),
+                    progress,
+                    &mut || {
+                        self.recheck()?;
+                        commit()
+                    },
+                )?;
+                self.recheck()?;
+                commit()?;
+                return match update["status"].as_str() {
+                    Some("prepared-not-rebooted") => {
+                        Ok(value!({"status":"applied-restart","id":update["generation"]}))
+                    }
+                    Some("up-to-date-no-new-generation") => Ok(value!({"status":"nothing-to-do"})),
+                    Some("postponed" | "review-changed") => Err(Error("job-plan-changed".into())),
+                    Some("failed-no-change") => {
+                        Ok(value!({"status":"failed","id":update["generation"],
+                        "interrupted":false,"message":update["message"]}))
+                    }
+                    _ => Err(Error("unknown depthcharge update result".into())),
+                };
+            }
             let result = self.run_live(
                 live,
                 json::string(&plan["request_id"])?,
