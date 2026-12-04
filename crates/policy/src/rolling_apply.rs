@@ -626,7 +626,9 @@ fn run_worker(
         "/",
     ];
     let stage = work.with_file_name("boot");
-    if stage.join("request.json").is_file() {
+    if boot_management::observe()? == Management::Depthcharge
+        && stage.join("request.json").is_file()
+    {
         args.extend(["--bind", path(&stage)?, "/run/enzimos-lapis-stage"]);
     }
     // Pacman changes file ownership, sets file capabilities and chroots for
