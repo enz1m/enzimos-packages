@@ -35,8 +35,8 @@
   <action id="org.enzimos.system.home-history-create">
     <description>Create a local home-history snapshot</description>
     <description xml:lang="es">Crear una instantánea del historial de la carpeta personal</description>
-    <message>Administrator authentication is required to create a system-managed home-history snapshot.</message>
-    <message xml:lang="es">Se requiere autenticación de administrador para crear una instantánea del historial personal gestionada por el sistema.</message>
+    <message>The active local session can create a home-history snapshot.</message>
+    <message xml:lang="es">La sesión local activa puede crear una instantánea del historial de la carpeta personal.</message>
     <defaults>
       <allow_any>no</allow_any>
       <allow_inactive>no</allow_inactive>
@@ -46,8 +46,8 @@
   <action id="org.enzimos.system.backup-create">
     <description>Create an encrypted backup at the configured destination</description>
     <description xml:lang="es">Crear una copia cifrada en el destino configurado</description>
-    <message>Administrator authentication is required to manage this backup job.</message>
-    <message xml:lang="es">Se requiere autenticación de administrador para gestionar esta copia de seguridad.</message>
+    <message>The active local session can start an encrypted backup at the configured destination.</message>
+    <message xml:lang="es">La sesión local activa puede iniciar una copia cifrada en el destino configurado.</message>
     <defaults>
       <allow_any>no</allow_any>
       <allow_inactive>no</allow_inactive>
