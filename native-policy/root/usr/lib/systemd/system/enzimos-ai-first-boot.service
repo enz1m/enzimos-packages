@@ -12,3 +12,6 @@ Type=oneshot
 ExecStart=/usr/lib/enzimos-native/enzimos-live-gate ai-first-boot
 TimeoutStartSec=30min
 Nice=10
+# Retry while recovery publication or an update is running.
+RestartForceExitStatus=75
+RestartSec=60s

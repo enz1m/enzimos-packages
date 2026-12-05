@@ -45,6 +45,7 @@ pub fn check() -> Result<Value> {
         !crate::storage_runtime::live_preview(),
         "updates are disabled in restore point previews",
     )?;
+    drop(super::space::recovery_lock()?);
     let lock = operation::lock()?;
     let guard = crate::storage_runtime::Guard::observe()?;
     require(
@@ -232,6 +233,7 @@ pub fn enqueue(expected: &str) -> Result<Value> {
         !crate::storage_runtime::live_preview(),
         "updates are disabled in restore point previews",
     )?;
+    drop(super::space::recovery_lock()?);
     let review = approved(expected)?;
     if review["status"] == "up-to-date" {
         require(

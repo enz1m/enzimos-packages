@@ -270,6 +270,7 @@ fn adopt_inner(authorized: bool, authorize: &mut dyn FnMut() -> Result<()>) -> R
     if done["state"] == "complete" && super::enabled()? && !authorized {
         return Ok(done);
     }
+    let _recovery = super::space::recovery_lock()?;
     crate::recovery_bootstrap::protect_credentials()?;
     let lock = operation::lock_for_live_update()?;
     let guard = storage_runtime::Guard::observe()?;
