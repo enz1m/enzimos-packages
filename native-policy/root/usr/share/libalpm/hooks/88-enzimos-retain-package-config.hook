@@ -7,4 +7,4 @@ Target = enzimos-native-policy-v2
 [Action]
 Description = Keeping administrator configuration across the package replacement...
 When = PostTransaction
-Exec = /usr/bin/python /usr/lib/enzimos-native/retain-package-config
+Exec = /usr/bin/python /usr/share/libalpm/scripts/enzimos-retain-package-config

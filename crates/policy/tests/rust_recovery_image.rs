@@ -68,6 +68,14 @@ fn packaged_resources_keep_the_measured_native_directory_executable_only() {
 }
 
 #[test]
+fn native_policy_package_leaves_the_measured_native_directory_alone() {
+    // The policy package must not add members beside the measured runtime files.
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../native-policy/root/usr/lib/enzimos-native");
+    assert!(!directory.exists(), "{}", directory.display());
+}
+
+#[test]
 fn every_packaged_root_file_is_registered() {
     // The runtime package carries only registered resources, so an unlisted
     // file under the packaged root never reaches an installed system.
