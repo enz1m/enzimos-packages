@@ -14,10 +14,10 @@ written in Rust. Package hooks and boot integration also use shell scripts.
 - `crates/backend` — `enzimos-system-backend` (org.enzimos.System1),
   `enzimos-backup-worker`, `enzimos-secret-validator`, `enzimos-user-switch` and
   `enzimos-history`.
-- `packaging/rust/` — the `enzimos-rust-packages` runtime package that carries
+- `packaging/rust/` — the `enzimos-rust-packages-v2` runtime package that carries
   the binaries listed in `packaging/rust/runtime.json`, the recovery initramfs
   hook and its configuration.
-- [`native-policy/`](native-policy/README.md) — the `enzimos-native-policy` package: systemd units, timers,
+- [`native-policy/`](native-policy/README.md) — the `enzimos-native-policy-v2` package: systemd units, timers,
   pacman hooks, sysctl/udev/network/firewall defaults. Units call
   `/usr/lib/enzimos-native/enzimos-policy`.
 - [`system-backend/`](system-backend/README.md) — package recipe, D-Bus

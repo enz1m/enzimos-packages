@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "component": "packages",
-  "package_name": "enzimos-rust-packages",
+  "package_name": "enzimos-rust-packages-v2",
   "version": "0.2.1",
   "architecture": "x86_64",
   "profile": "rust-candidate",

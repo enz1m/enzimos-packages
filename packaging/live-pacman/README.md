@@ -7,7 +7,7 @@ The adapter targets Pacman revision
 it verifies the signed upstream tag, applies `adapter.patch` with
 `git apply --unidiff-zero`, copies `enzimos_live.c` and `enzimos_live.h` into
 `lib/libalpm/` and releases `7.1.0.r9.g54d9411-4.1`. The package provides
-`enzimos-live-alpm`, which `enzimos-rust-packages` requires, so a stock
+`enzimos-live-alpm`, which `enzimos-rust-packages-v2` requires, so a stock
 pacman cannot replace it. The `enzimos-os` repository precedes core, which
 keeps this package selected; rebuild it for each new Arch pacman release.
 
