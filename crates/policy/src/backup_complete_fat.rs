@@ -120,6 +120,8 @@ pub(super) fn write(
         } == 0,
         "owned FAT publication rename failed; temporary retained for review",
     )?;
+    // FAT writes the renamed file's directory entry with its inode.
+    writer.sync_all()?;
     parent.sync_all()?;
     let result = files::open_relative(parent, Path::new(name))?;
     let after = result.metadata()?;

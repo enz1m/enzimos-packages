@@ -801,10 +801,11 @@ pub(super) fn restore_selector(
     let from = super::field(ready, "from")?;
     let safe = super::field(ready, "safe")?;
     let actual = text(&volume, selector)?;
-    if allow_original && actual == from {
-        return Ok(());
+    if !(allow_original && actual == from) {
+        write(&volume, selector, Some(safe), from, lock)?;
     }
-    write(&volume, selector, Some(safe), from, lock)
+    // The applied receipt follows; every boot file it names must be durable.
+    volume.sync()
 }
 
 pub(super) fn try_once(record: &Value, flavor: &str, lock: &files::Lock) -> Result<Value> {

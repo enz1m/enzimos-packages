@@ -324,6 +324,7 @@ pub fn publish_locked(options: &str, lock: &files::Lock) -> Result<Value> {
     target.sync_all()?;
     parent.sync_all()?;
     volume.directory.sync_all()?;
+    volume.sync()?;
     images::verify_artifacts(&record)?;
     idle.recheck()?;
     let intent = record.clone();
@@ -371,6 +372,7 @@ pub fn publish_locked(options: &str, lock: &files::Lock) -> Result<Value> {
     )?;
     idle.recheck()?;
     publications.unchanged()?;
+    volume.sync()?;
     let artifacts = record.clone();
     record["phase"] = value!("ready");
     registry.save(&id, record.clone(), Some(&artifacts), lock)?;

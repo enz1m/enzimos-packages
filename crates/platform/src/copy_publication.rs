@@ -445,6 +445,8 @@ impl Copy {
             } == 0,
             "copy publication uncertain; no retry",
         )?;
+        // FAT writes the renamed file's directory entry with its inode.
+        self.written.sync_all()?;
         self.parent.sync_all()?;
         let after = file(&self.written, self.owner, self.mount, self.bytes)?;
         require(

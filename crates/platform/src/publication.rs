@@ -388,6 +388,9 @@ impl Prepared {
             } == 0,
             "publication changed or incomplete; no replay",
         )?;
+        // FAT stores a renamed file's size and first cluster in its new
+        // directory entry only when the file's own inode is written back.
+        self.written.sync_all()?;
         self.parent.sync_all()?;
         let epoch = member(&self.written, self.owner, self.mount)?;
         require(

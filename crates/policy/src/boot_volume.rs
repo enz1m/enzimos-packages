@@ -55,6 +55,15 @@ impl Volume {
             "boot mount is read-only",
         )
     }
+    /// Write back every pending ESP change, including the directory entries
+    /// of renamed files, before a receipt relies on them.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the ESP reports a writeback error.
+    pub fn sync(&self) -> Result<()> {
+        files::sync_filesystem(&self.directory)
+    }
     /// Observe the vfat filesystem mounted at `/boot`.
     ///
     /// # Errors

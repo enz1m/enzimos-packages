@@ -166,6 +166,8 @@ pub(crate) fn detach(p: &Parameters) -> Result<String> {
     for folder in ["loader", "loader/entries", "limine"] {
         volume.directory(Path::new(folder))?.sync_all()?;
     }
+    // The caller's receipt follows; renamed FAT entries must be on the device first.
+    volume.sync()?;
     let next_defaults = Text::observe(&volume, "loader/loader.conf")?;
     let next_bios = Text::observe(&volume, "limine/limine.conf")?;
     let absent = std::fs::symlink_metadata(volume.path(Path::new(&relative))?);

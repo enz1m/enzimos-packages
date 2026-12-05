@@ -737,6 +737,20 @@ pub fn read_file(
     Ok(bytes)
 }
 
+/// Write back every dirty inode and buffer of the filesystem holding `file`.
+///
+/// # Errors
+///
+/// Fails when the filesystem reports a writeback error.
+#[allow(unsafe_code, reason = "Linux syscall ABI (syncfs).")]
+pub fn sync_filesystem(file: &File) -> Result<()> {
+    // SAFETY: `file` keeps the descriptor open for the duration of the call.
+    if unsafe { libc::syncfs(file.as_raw_fd()) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
 /// Inode identity and content-change fields of [`identity`], in its field order.
 pub type FileIdentity = (u64, u64, u64, i64, i64, i64, i64, u32, u32, u32, u64);
 /// Device, inode, size, mtime, ctime, mode, owner, group and link count of `m`.

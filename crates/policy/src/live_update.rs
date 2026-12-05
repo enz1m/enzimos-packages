@@ -1026,11 +1026,9 @@ fn publish_live(
         written["live_partial"] = partial.clone();
         state.write(CURRENT, &written)
     })?;
-    boot::verify_publication(
-        &crate::boot_volume::Volume::observe()?,
-        &r["boot"],
-        &publication,
-    )?;
+    let volume = crate::boot_volume::Volume::observe()?;
+    boot::verify_publication(&volume, &r["boot"], &publication)?;
+    volume.sync()?;
     if let Some(object) = r.as_object_mut() {
         object.remove("live_partial");
         object.remove("boot_error");

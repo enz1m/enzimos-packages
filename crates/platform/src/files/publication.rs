@@ -244,6 +244,8 @@ fn atomic_original(
             )
         };
         require(rc == 0, "atomic publication refused")?;
+        // FAT writes the renamed file's directory entry with its inode.
+        file.sync_all()?;
         parent.sync_all()?;
         let published = openat(
             parent.as_raw_fd(),

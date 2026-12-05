@@ -244,6 +244,8 @@ pub fn verified_with_checkpoint(
         } == 0,
         "copy publication collision",
     )?;
+    // FAT writes the renamed file's directory entry with its inode.
+    out.sync_all()?;
     parent.sync_all()?;
     checkpoint()
 }
@@ -393,6 +395,8 @@ pub fn verified_reader(
         } == 0,
         "stream publication rename refused",
     )?;
+    // FAT writes the renamed file's directory entry with its inode.
+    output.sync_all()?;
     parent.sync_all()?;
     let named = files::open_relative(parent, Path::new(name))?;
     require(

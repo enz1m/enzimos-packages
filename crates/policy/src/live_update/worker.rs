@@ -302,6 +302,9 @@ pub fn apply(expected: &str) -> Result<Value> {
     job(&state, expected, "running", Value::Null)?;
     match apply_reviewed(expected) {
         Ok(result) => {
+            // Pacman removes its lock after the transaction exits. Commit that
+            // and the package database before reporting the update complete.
+            files::sync_filesystem(&std::fs::File::open(DB)?)?;
             job(&state, expected, "complete", result["result"].clone())?;
             super::status()
         }
