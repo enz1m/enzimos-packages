@@ -378,6 +378,7 @@ pub fn system() -> Result<Value> {
     let pacman = crate::settings_command::Command::open("/usr/bin/pacman")?;
     let mut args = vec!["-Q"];
     args.extend(PACKAGES);
+    args.push("enzimos-native-policy-v2");
     let packages = package_rows(&pacman.run(&args, &[0, 1], 16384)?)?;
     let cmdline = files::read_kernel(Path::new("/proc/cmdline"), 65536)?;
     let current = marker(&cmdline)?;
