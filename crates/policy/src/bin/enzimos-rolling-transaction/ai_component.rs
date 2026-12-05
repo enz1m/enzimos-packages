@@ -2,7 +2,7 @@
 use super::{Session, alpm::*, c_string, package_rows, same_transaction};
 use enzimos_platform::{Error, Result, ai_components, json, require};
 use serde_json::{Value, json as value};
-use std::{ffi::c_char, path::Path, ptr};
+use std::{ffi::c_char, os::unix::fs::DirBuilderExt, path::Path, ptr};
 
 const LOCAL_DB: &str = "/var/lib/pacman";
 const CACHE: &str = "/var/cache/pacman/pkg";
@@ -15,6 +15,16 @@ fn private_sync(source: &Path) -> Result<()> {
             .ok_or_else(|| Error("sync path encoding".into()))?,
     )?;
     let target = c"/var/lib/pacman/sync";
+    // A system that has never synchronized pacman has no mount point yet.
+    let directory = Path::new(LOCAL_DB).join("sync");
+    match std::fs::DirBuilder::new().mode(0o755).create(&directory) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => return Err(error.into()),
+        _ => {}
+    }
+    require(
+        std::fs::symlink_metadata(&directory)?.is_dir(),
+        "pacman sync directory required",
+    )?;
     // SAFETY: The strings live for the calls. Only this process and its children see the bind.
     let result = unsafe {
         libc::unshare(libc::CLONE_NEWNS) == 0
