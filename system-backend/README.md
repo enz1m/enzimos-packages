@@ -3,7 +3,7 @@
 The `enzimos-system-backend` binary provides `org.enzimos.System1` on the system
 bus. This directory supplies activation, polkit policy and an Arch package recipe.
 The activation package and unit are named `enzimos-system-backend`.
-Install it alongside the matching `enzimos-rust-packages` runtime. Package
+Install it alongside the matching `enzimos-rust-packages-v2` runtime. Package
 replacement metadata lets pacman migrate installations of the previous backend
 package. Reboot after the upgrade so D-Bus starts the backend in the new unit's
 cgroup.

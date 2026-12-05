@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: MIT
-pkgname=enzimos-native-policy
+pkgname=enzimos-native-policy-v2
 pkgver=0.1.0
 pkgrel=1
 pkgdesc='enzimOS system policy, update and backup integration'
 arch=('any')
 license=('MIT')
-depends=('enzimos-rust-packages=0.2.1-43' 'pacman' 'coreutils' 'util-linux' 'btrfs-progs' 'cryptsetup' 'gnupg' 'mkinitcpio' 'rsync' 'kernel-modules-hook' 'snapper' 'snap-pac' 'restic' 'networkmanager' 'wpa_supplicant' 'systemd' 'firewalld' 'nftables' 'chrony' 'sudo' 'polkit' 'apparmor' 'systemd-ukify' 'sbsigntools' 'efitools' 'tpm2-tss' 'earlyoom')
+provides=("enzimos-native-policy=$pkgver-$pkgrel")
+replaces=('enzimos-native-policy')
+conflicts=('enzimos-native-policy')
+depends=('enzimos-rust-packages=0.2.1-44' 'pacman' 'coreutils' 'util-linux' 'btrfs-progs' 'cryptsetup' 'gnupg' 'mkinitcpio' 'rsync' 'kernel-modules-hook' 'snapper' 'snap-pac' 'restic' 'networkmanager' 'wpa_supplicant' 'systemd' 'firewalld' 'nftables' 'chrony' 'sudo' 'polkit' 'apparmor' 'systemd-ukify' 'sbsigntools' 'efitools' 'tpm2-tss' 'earlyoom' 'python')
 source=('policy.tar' 'LICENSE')
 sha256sums=('@POLICY_SHA256@' '@LICENSE_SHA256@')
 install=native-policy.install

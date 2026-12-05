@@ -1,0 +1,10 @@
+[Trigger]
+Type = Package
+Operation = Install
+Target = enzimos-desktop-runtime-v2
+Target = enzimos-native-policy-v2
+
+[Action]
+Description = Keeping administrator configuration across the package replacement...
+When = PostTransaction
+Exec = /usr/bin/python /usr/lib/enzimos-native/retain-package-config
