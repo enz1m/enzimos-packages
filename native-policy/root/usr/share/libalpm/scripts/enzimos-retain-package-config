@@ -1,18 +1,36 @@
 #!/usr/bin/python
 # SPDX-License-Identifier: MIT
-"""Keep administrator backups across the package identity replacement."""
+"""Keep administrator backups and reconcile known security defaults."""
 
-from hashlib import file_digest, md5
+from hashlib import file_digest, md5, sha256
 import os
 from pathlib import Path
 import re
+from shutil import copystat
 import stat
+from tempfile import NamedTemporaryFile
 
 REPLACEMENTS = {
     'enzimos-desktop-runtime': 'enzimos-desktop-runtime-v2',
     'enzimos-native-policy': 'enzimos-native-policy-v2',
 }
-PACKAGE = re.compile(r'(removed|installed) ([\w.-]+) \(([\w.+:-]+)\)')
+PACKAGE = re.compile(r'(removed|installed|upgraded) ([\w.-]+) \(([\w.+:-]+)(?: -> ([\w.+:-]+))?\)')
+LOCK = '/etc/pam.d/enzui-lock'
+PUBLIC = '/etc/firewalld/zones/public.xml'
+SECURITY_DEFAULTS = {
+    'enzimos-desktop-runtime-v2': (
+        LOCK, '838dfef3c9e83384df2bb3ad9d25723490bc722e68b5659d1f546b60fd93888c',
+    ),
+    'enzimos-native-policy-v2': (
+        PUBLIC, '7bcd913858b8fafa6c0bf609297d1358c3ec178c16160798fcdeda4b4cc5de3a',
+    ),
+}
+KEYRING = (
+    b'\n# BEGIN enzimOS desktop integration\n'
+    b'auth optional pam_oo7.so\n'
+    b'session optional pam_oo7.so auto_start\n'
+    b'# END enzimOS desktop integration\n'
+)
 SAVED = re.compile(r'warning: (/[^\n]+) saved as (/[^\n]+)')
 
 
@@ -29,11 +47,11 @@ def latest_transaction(log):
         elif current is not None:
             removed, installed, backups = current
             if (package := PACKAGE.fullmatch(message)) is not None:
-                action, name, version = package.groups()
+                action, name, version, upgraded = package.groups()
                 if action == 'removed' and name in REPLACEMENTS:
                     removed.add(name)
-                elif action == 'installed' and name in REPLACEMENTS.values():
-                    installed[name] = version
+                elif action in ('installed', 'upgraded') and name in SECURITY_DEFAULTS:
+                    installed[name] = upgraded or version
             elif (saved := SAVED.fullmatch(message)) is not None:
                 path, backup = saved.groups()
                 if re.fullmatch(re.escape(path) + r'\.pacsave(?:\.\d+)?', backup):
@@ -74,11 +92,12 @@ def retain(root):
     if transaction is None:
         return
     removed, installed, backups = transaction
+    database = root/'var/lib/pacman/local'
     for old in sorted(removed):
         new = REPLACEMENTS[old]
         if new not in installed:
             continue
-        files = root/'var/lib/pacman/local'/f'{new}-{installed[new]}'/'files'
+        files = database/f'{new}-{installed[new]}'/'files'
         for name, digest in default_digests(files):
             if name not in backups or not name.startswith('/etc/'):
                 continue
@@ -95,6 +114,58 @@ def retain(root):
             next_default = keep_default(path)
             os.replace(backup, path)
             print(f'Kept {name} and saved the package default as {next_default}.', flush=True)
+
+    for package, version in installed.items():
+        name, prior_digest = SECURITY_DEFAULTS[package]
+        recorded = dict(default_digests(database/f'{package}-{version}'/'files'))
+        if name in recorded:
+            reconcile(root/name[1:], prior_digest, recorded[name], name == LOCK)
+
+
+def reconcile(path, prior_digest, package_digest, lock):
+    if path.parent.resolve() != path.parent or not regular_root_file(path):
+        return
+    before = path.read_bytes()
+    overlay = KEYRING if lock and before.endswith(KEYRING) else b''
+    base = before.removesuffix(overlay)
+    if sha256(base).hexdigest() != prior_digest:
+        return
+
+    # A previous transaction can leave a different package default at this path.
+    for candidate in sorted(path.parent.glob(path.name + '.pacnew*')):
+        if not re.fullmatch(re.escape(path.name) + r'\.pacnew(?:\.\d+)?', candidate.name):
+            continue
+        if not regular_root_file(candidate):
+            continue
+        package_body = candidate.read_bytes()
+        if md5(package_body, usedforsecurity=False).hexdigest() != package_digest:
+            continue
+        body = package_body
+        if overlay and b'# BEGIN enzimOS desktop integration' not in body:
+            body = body.rstrip(b'\n') + b'\n' + overlay
+        if body == before:
+            return
+
+        metadata = path.stat()
+        temporary = None
+        try:
+            with NamedTemporaryFile(dir=path.parent, delete=False) as output:
+                temporary = Path(output.name)
+                os.fchown(output.fileno(), metadata.st_uid, metadata.st_gid)
+                output.write(body)
+                output.flush()
+                copystat(path, temporary)
+                os.fsync(output.fileno())
+            if not regular_root_file(path) or path.stat() != metadata or path.read_bytes() != before:
+                return
+            os.replace(temporary, path)
+            if regular_root_file(candidate) and candidate.read_bytes() == package_body:
+                candidate.unlink(missing_ok=True)
+            print(f'Applied the package default from {candidate} to {path}.', flush=True)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        return
 
 
 if __name__ == '__main__':
