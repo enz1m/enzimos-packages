@@ -31,6 +31,24 @@ seed does not expand the installer bundle. Hybrid GPUs, physical controller
 Bluetooth/haptics, individual game titles and physical audio still need acceptance;
 test these in a disposable installed system.
 
+### Restrict virtual input
+
+Steam's udev rules give the active local account access to `/dev/uinput`.
+Any process running as that account can use it to create a virtual keyboard or
+pointer. Install the restrictive rule on systems that do not use Steam Input
+or Phone Link's virtual controller.
+
+```sh
+sudo install -d /etc/udev/rules.d
+sudo ln -s /usr/share/enzimos/udev/72-enzimos-restrict-uinput.rules /etc/udev/rules.d/72-enzimos-restrict-uinput.rules
+```
+
+Reboot to revoke previously opened device descriptors. From a desktop terminal,
+`test ! -w /dev/uinput` should pass. The rule targets the virtual input node and
+keeps Valve's physical controller rules and BRLTTY's service-account ACL.
+The desktop on-screen keyboard uses the compositor's virtual keyboard protocol.
+To restore the compatibility setting, remove the symlink and reboot.
+
 ## Everyday devices
 
 The installer configures printing and mDNS only on a fresh installed target. It

@@ -1,0 +1,2 @@
+# SPDX-License-Identifier: MIT
+KERNEL=="uinput", SUBSYSTEM=="misc", OWNER:="root", GROUP:="root", MODE:="0600", TAG-="uaccess"
