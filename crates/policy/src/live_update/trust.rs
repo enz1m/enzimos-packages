@@ -79,12 +79,7 @@ pub(super) fn epoch(state: &State, databases: &Value) -> Result<Value> {
         "schema verified_at valid_until manifest manifest_sha256",
     )?;
     let now = clock()?;
-    require(
-        epoch["schema"] == 1
-            && epoch["verified_at"].as_u64().is_some_and(|t| t <= now)
-            && epoch["valid_until"].as_u64().is_some_and(|t| t > now),
-        "expired TUF epoch or clock moved backwards",
-    )?;
+    verify_epoch_time(&epoch, now)?;
     let manifest = &epoch["manifest"];
     json::fields(manifest, "schema sequence expires_at databases packages")?;
     require(
@@ -114,6 +109,40 @@ pub(super) fn epoch(state: &State, databases: &Value) -> Result<Value> {
         .ok_or_else(|| Error("missing TUF package catalog".into()))?;
     require(packages.len() <= 16384, "TUF package catalog bound")?;
     Ok(epoch)
+}
+
+fn verify_epoch_time(epoch: &Value, now: u64) -> Result<()> {
+    require(epoch["schema"] == 1, "invalid TUF release epoch schema")?;
+    let verified = epoch["verified_at"]
+        .as_u64()
+        .ok_or_else(|| Error("invalid TUF verification time".into()))?;
+    require(
+        verified <= now,
+        "system clock precedes TUF verification time",
+    )?;
+    require(
+        epoch["valid_until"].as_u64().is_some_and(|t| t > now),
+        "expired TUF release epoch",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn epoch_admission_distinguishes_clock_rollback_from_expiry() {
+        let epoch = value!({"schema":1,"verified_at":100,"valid_until":200});
+        assert_eq!(
+            verify_epoch_time(&epoch, 99).unwrap_err().0,
+            "system clock precedes TUF verification time"
+        );
+        assert!(verify_epoch_time(&epoch, 100).is_ok());
+        assert_eq!(
+            verify_epoch_time(&epoch, 200).unwrap_err().0,
+            "expired TUF release epoch"
+        );
+    }
 }
 
 pub(super) fn archive(add: &Add, manifest: &Value) -> Result<Value> {
