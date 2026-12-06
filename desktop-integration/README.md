@@ -62,8 +62,10 @@ Avahi does not publish workstation/hardware information or reflect discovery
 between networks. The incoming trusted-zone rule and ordered HOST-output policies permit mDNS
 only on explicitly trusted connections; other network traffic is unaffected. No SSH/SMB server, ADB or automatic phone mounting is enabled.
 
-The reviewed seed supplies CUPS/filters/Ghostscript (PostScript and raster conversion), `cups-pk-helper`, `ipp-usb`, `gvfs-smb`,
-`gvfs-mtp`, OpenSSH's SFTP client and NetworkManager OpenVPN/OpenConnect plugins.
+The reviewed seed supplies CUPS/filters/Ghostscript (PostScript and raster conversion),
+`cups-pk-helper`, `ipp-usb`, OpenSSH's SFTP client and NetworkManager
+OpenVPN/OpenConnect plugins. The desktop uses `enzimos-mount` for supported
+network shares and phones. GVfs and its SMB and MTP backends are excluded.
 WireGuard uses NetworkManager's native implementation. CUPS administration uses
 the maintained `org.opensuse.CupsPkHelper.Mechanism` polkit service; ordinary users
 do not gain a blanket printer administration group or unrestricted bus access.
