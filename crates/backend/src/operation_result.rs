@@ -6,6 +6,12 @@ use serde_json::Value;
 fn fields(v: &Value, k: &str) -> Result<()> {
     json::fields(v, k).map_err(|_| Error("job-result-invalid".into()))
 }
+fn update_diagnostic(message: &Value) -> bool {
+    message.as_str().is_some_and(|message| {
+        !message.is_empty() && message.len() <= 1024 && !message.chars().any(char::is_control)
+    })
+}
+
 fn sha(v: &Value) -> bool {
     v.as_str().is_some_and(|s| hex(s, 64))
 }
@@ -275,13 +281,17 @@ pub(crate) fn validate(record: &Value) -> Result<()> {
                 })
                 && r["reboot_requested"] == false
         }
-        Some("live-update-check") => {
-            fields(r, "status review_sha256")?;
-            matches!(
-                r["status"].as_str(),
-                Some("available" | "up-to-date" | "postponed")
-            ) && sha(&r["review_sha256"])
-        }
+        Some("live-update-check") => match r["status"].as_str() {
+            Some("failed") => {
+                fields(r, "status message")?;
+                update_diagnostic(&r["message"])
+            }
+            Some("available" | "up-to-date" | "postponed") => {
+                fields(r, "status review_sha256")?;
+                sha(&r["review_sha256"])
+            }
+            _ => false,
+        },
         Some("live-update-apply") => match r["status"].as_str() {
             Some("nothing-to-do") => fields(r, "status").is_ok(),
             Some("applied" | "applied-restart" | "applied-sign-out") => {
@@ -290,12 +300,7 @@ pub(crate) fn validate(record: &Value) -> Result<()> {
             }
             Some("failed" | "interrupted") => {
                 fields(r, "status id interrupted message")?;
-                r["interrupted"].is_boolean()
-                    && r["message"].as_str().is_some_and(|message| {
-                        !message.is_empty()
-                            && message.len() <= 1024
-                            && !message.chars().any(char::is_control)
-                    })
+                r["interrupted"].is_boolean() && update_diagnostic(&r["message"])
             }
             _ => false,
         },

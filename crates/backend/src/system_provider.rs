@@ -229,10 +229,16 @@ impl Native {
         let text = |key: &str| enzimos_platform::json::string(&selection[key]);
         progress("validating")?;
         match role {
-            "live-update-check" => {
-                let review = live_update::check_reviewed(request_id)?;
-                Ok(value!({"status":review["status"],"review_sha256":review["review_sha256"]}))
-            }
+            "live-update-check" => Ok(match live_update::check_reviewed(request_id) {
+                Ok(review) => {
+                    value!({"status":review["status"],"review_sha256":review["review_sha256"]})
+                }
+                Err(error) => {
+                    let message = enzimos_policy::diagnostic::bounded(&error.0);
+                    eprintln!("managed live update check refused: {message}");
+                    value!({"status":"failed","message":message})
+                }
+            }),
             "live-update-apply" => {
                 let queued = live_update::enqueue(text("review_sha256")?)?;
                 if queued["result"] == "nothing-to-do" {

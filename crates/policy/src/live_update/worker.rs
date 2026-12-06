@@ -364,7 +364,7 @@ fn apply_reviewed(expected: &str) -> Result<Value> {
         .to_str()
         .ok_or_else(|| Error("live configuration path encoding".into()))?;
     // Refresh never authorizes writes. The transaction verifies exactly these DB bytes under its own lock.
-    let output = process::run(
+    rolling_update::sync_result(process::run(
         "/usr/bin/bash",
         &[
             "-c",
@@ -379,11 +379,7 @@ fn apply_reviewed(expected: &str) -> Result<Value> {
         &[],
         Duration::from_secs(600),
         LIMIT,
-    )?;
-    require(
-        output.status.success(),
-        &process::refusal("Pacman sync refresh", &output),
-    )?;
+    ))?;
     let output = process::run(
         rolling_update::TRANSACTION,
         &["live-commit", path, DB, GPG, CACHE, REVIEW_PATH, expected],

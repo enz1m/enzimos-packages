@@ -88,7 +88,7 @@ fn text(bytes: &[u8]) -> Result<&str> {
     std::str::from_utf8(bytes).map_err(|_| Error("Pacman returned invalid text".into()))
 }
 
-pub(crate) const PACMAN_CHILD: &str = "umask 022; exec \"$@\"";
+pub(crate) const PACMAN_CHILD: &str = "umask 022; LC_ALL=C exec \"$@\"";
 
 fn command(args: &[&str]) -> Result<process::Output> {
     // Pacman hands downloads to alpm. The backend's private umask would make
@@ -103,6 +103,57 @@ fn success(output: process::Output) -> Result<Vec<u8>> {
         Ok(output.stdout)
     } else {
         Err(Error(process::refusal(PACMAN, &output)))
+    }
+}
+
+pub(crate) fn sync_result(output: Result<process::Output>) -> Result<()> {
+    let output = output.map_err(|error| Error(format!("Pacman sync refresh: {error}")))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if let Some(reason) = stderr.lines().find(|line| {
+        let line = line.to_ascii_lowercase();
+        line.contains("no space left on device")
+            || line.contains("not enough free disk space")
+            || line.contains("unable to lock database")
+            || line.contains("could not lock database")
+            || line.contains("invalid or corrupted database")
+            || line.contains("signature")
+    }) {
+        return Err(Error(enzimos_platform::diagnostic::bounded(reason)));
+    }
+    Err(Error(process::refusal("Pacman sync refresh", &output)))
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn sync_summary_does_not_hide_the_underlying_disk_failure() {
+        let output = |reason: &str| process::Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: vec![],
+            stderr: format!(
+                "{reason}\nerror: failed to synchronize all databases (unexpected error)"
+            )
+            .into_bytes(),
+            descriptor_aliases: vec![],
+        };
+        assert_eq!(
+            sync_result(Ok(output("error: No space left on device")))
+                .unwrap_err()
+                .0,
+            "error: No space left on device"
+        );
+        assert!(
+            sync_result(Ok(output("error: transfer failed")))
+                .unwrap_err()
+                .0
+                .starts_with("Pacman sync refresh exited 1:")
+        );
     }
 }
 
@@ -431,7 +482,7 @@ impl Check {
                 "config_sha256":json::sha256(&configuration),"keyring_sha256":keyring_sha256}),
         };
         if refresh_sync {
-            success(this.run(&["-Sy"])?)?;
+            sync_result(this.run(&["-Sy"]))?;
         }
         let mut databases = BTreeMap::new();
         let mut signatures = BTreeMap::new();
