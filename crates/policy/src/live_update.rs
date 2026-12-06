@@ -855,6 +855,32 @@ fn publisher_namespace() -> Result<()> {
     storage_runtime::initial_namespace()
 }
 
+fn authorizes_authority_hook(record: &Value) -> bool {
+    record["phase"] == "commit-entered"
+        && record["packages"].as_array().is_some_and(|packages| {
+            packages
+                .iter()
+                .any(|row| row["name"] == "archlinux-keyring")
+        })
+}
+
+pub(crate) fn defer_authority_hook() -> Result<Value> {
+    protect_hook()?;
+    publisher_namespace()?;
+    let lock = operation::lock_for_live_publication()?;
+    protect_hook()?;
+    let record = State::open(false)?
+        .read(CURRENT, LIMIT)?
+        .ok_or_else(|| Error("managed transaction intent missing".into()))?;
+    require(
+        authorizes_authority_hook(&record) && receipt_owner_active(&record),
+        "authority refresh requires the entered keyring transaction",
+    )?;
+    lock.recheck()?;
+    crate::deferred_runtime::contended("authority")?;
+    Ok(value!({"status":"authority-refresh-deferred-to-next-boot"}))
+}
+
 fn finish_ready(
     state: &State,
     mut record: Value,
@@ -1763,6 +1789,22 @@ pub fn status() -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authority_hook_requires_an_entered_keyring_transaction() {
+        let mut receipt = value!({
+            "phase":"commit-entered",
+            "packages":[{"name":"archlinux-keyring"}],
+        });
+        assert!(authorizes_authority_hook(&receipt));
+        receipt["phase"] = value!("boot-selected");
+        assert!(!authorizes_authority_hook(&receipt));
+        receipt["phase"] = value!("commit-entered");
+        receipt["packages"] = value!([{"name":"enzimos-openvino"}]);
+        assert!(!authorizes_authority_hook(&receipt));
+        receipt["packages"] = Value::Null;
+        assert!(!authorizes_authority_hook(&receipt));
+    }
 
     #[test]
     fn only_admission_hooks_count_as_read_only() {

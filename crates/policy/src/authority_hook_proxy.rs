@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Private-mount hooks report contention through their inherited supervisor channel.
+//! Route authority hooks through the owning update transaction.
 use crate::{deferred, identity, operation};
 use enzimos_platform::{
     Error, Result,
@@ -64,6 +64,13 @@ pub(crate) fn response_frame(
 #[allow(unsafe_code, reason = "Linux syscall ABI (fcntl).")]
 pub fn request() -> Result<Value> {
     operation::root_only()?;
+    if [FD_ENV, PID_ENV, ID_ENV]
+        .iter()
+        .all(|name| std::env::var_os(name).is_none())
+        && crate::live_update::enabled()?
+    {
+        return crate::live_update::defer_authority_hook();
+    }
     let decimal = |name: &str, maximum: u32| -> Result<u32> {
         let text = std::env::var(name)
             .map_err(|_| Error("authority hook inherited context missing".into()))?;
