@@ -120,7 +120,10 @@ pub fn admit(action: &str) -> Result<Admission> {
     crate::storage_runtime::initial_namespace()?;
     match operation::try_lock()? {
         Some(lock) => {
-            crate::deferred_runtime::clear(action)?;
+            // Authority debt survives until the keyring publication succeeds.
+            if action != "authority" {
+                crate::deferred_runtime::clear(action)?;
+            }
             Ok(Admission::Entered(lock))
         }
         None => Ok(Admission::Deferred(crate::deferred_runtime::contended(

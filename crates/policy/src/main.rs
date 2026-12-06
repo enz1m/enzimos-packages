@@ -356,10 +356,12 @@ fn run(args: &[String]) -> Result<Value> {
     if (scope, action) == ("authority", "refresh-auto") {
         return match enzimos_policy::deferred::admit("authority")? {
             enzimos_policy::deferred::Admission::Entered(lock) => {
-                enzimos_policy::authority_publish::refresh_locked(&lock)
+                let result = enzimos_policy::authority_publish::refresh_locked(&lock)?;
+                enzimos_policy::deferred_runtime::clear("authority")?;
+                Ok(result)
             }
             enzimos_policy::deferred::Admission::Deferred(_) => {
-                Ok(value!({"status":"authority-refresh-deferred-to-next-boot"}))
+                Ok(value!({"status":"operation-lock-busy","retry":true}))
             }
         };
     }

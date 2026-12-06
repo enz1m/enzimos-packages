@@ -181,10 +181,14 @@ fn start_finished(
     id: &str,
     start: &Value,
     markers: &std::collections::BTreeMap<String, Value>,
+    boot: &str,
 ) -> bool {
     start["action"].as_str().is_some_and(|action| {
         markers.get(action).is_none_or(|marker| {
-            crate::deferred_start::id(action, marker).ok().as_deref() != Some(id)
+            crate::deferred_start::request_id(action, marker, boot)
+                .ok()
+                .as_deref()
+                != Some(id)
         })
     })
 }
@@ -207,7 +211,7 @@ pub fn resume() -> Result<Value> {
         crate::deferred_start::MAXIMUM * 3 / 4,
         4096,
         crate::deferred_start::validate,
-        |id, start| start_finished(id, start, &records),
+        |id, start| start_finished(id, start, &records, &boot),
     );
     let starts = control_registry::read_bounded(
         &guard,
@@ -233,7 +237,7 @@ pub fn resume() -> Result<Value> {
             original_marker.value()? == marker,
             "original owed marker differs before start",
         )?;
-        let id = crate::deferred_start::id(&action, marker)?;
+        let id = crate::deferred_start::request_id(&action, marker, &boot)?;
         if starts.contains_key(&id) {
             retained.push(action);
             continue;

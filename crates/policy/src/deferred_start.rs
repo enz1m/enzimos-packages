@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Each exact owed marker admits at most one boot-time start request.
+//! Start requests bind the exact owed marker, and authority requests also bind the retry boot.
 use crate::{deferred, identity};
 use enzimos_platform::{Error, Result, json, require};
 use serde_json::Value;
@@ -16,6 +16,27 @@ pub fn id(action: &str, marker: &Value) -> Result<String> {
         json::sha256(&json::canonical(marker)?)
     ))
 }
+/// Identifier for a boot-time request. Authority can retry on another boot if
+/// shutdown interrupts dispatch, retry, or publication before the debt is cleared.
+///
+/// # Errors
+///
+/// Fails when the boot ID or marker is invalid.
+pub fn request_id(action: &str, marker: &Value, boot: &str) -> Result<String> {
+    identity::uuid(boot)?;
+    let legacy = id(action, marker)?;
+    if action == "authority" {
+        Ok(format!(
+            "authority-{}",
+            json::sha256(&json::canonical(
+                &serde_json::json!({"marker":marker,"boot_id":boot}),
+            )?)
+        ))
+    } else {
+        Ok(legacy)
+    }
+}
+
 /// Validate deferred start record `key`.
 ///
 /// # Errors
@@ -35,14 +56,14 @@ pub fn validate(record: &Value, key: &str) -> Result<()> {
     let action = record["action"]
         .as_str()
         .ok_or_else(|| Error("deferred start action missing".into()))?;
-    require(
-        id(action, &record["marker"])? == key,
-        "deferred start marker digest changed",
-    )?;
     let boot = record["boot_id"]
         .as_str()
         .ok_or_else(|| Error("deferred start boot missing".into()))?;
-    identity::uuid(boot)?;
+    require(
+        request_id(action, &record["marker"], boot)? == key
+            || (action == "authority" && id(action, &record["marker"])? == key),
+        "deferred start marker digest changed",
+    )?;
     require(
         record["marker"]["last_boot_id"] != boot,
         "current boot debt cannot restart",

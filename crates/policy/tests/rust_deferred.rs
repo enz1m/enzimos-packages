@@ -29,3 +29,44 @@ fn start_attempts_bind_exact_debt_and_cannot_replay_after_failure_or_caller_loss
     let next = deferred::next(Some(&marker), "authority", OTHER, 11).unwrap();
     assert_ne!(deferred_start::id("authority", &next).unwrap(), key);
 }
+
+#[test]
+fn authority_can_dispatch_the_same_debt_after_an_interrupted_boot() {
+    let next_boot = "33333333-3333-4333-8333-333333333333";
+    let marker = deferred::next(None, "authority", OTHER, 10).unwrap();
+    let first = deferred_start::request_id("authority", &marker, BOOT).unwrap();
+    let retry = deferred_start::request_id("authority", &marker, next_boot).unwrap();
+    assert_ne!(first, retry);
+    let intent = value!({"schema":1,"id":first,"action":"authority","boot_id":BOOT,
+        "marker":marker,"phase":"intent"});
+    deferred_start::transition(None, &intent, &first).unwrap();
+    let mut resumed = intent.clone();
+    resumed["boot_id"] = value!(next_boot);
+    assert!(deferred_start::validate(&resumed, &first).is_err());
+    resumed["id"] = value!(retry);
+    deferred_start::transition(None, &resumed, &retry).unwrap();
+
+    let trim = deferred::next(None, "trim", OTHER, 10).unwrap();
+    assert_eq!(
+        deferred_start::request_id("trim", &trim, BOOT).unwrap(),
+        deferred_start::request_id("trim", &trim, next_boot).unwrap(),
+    );
+}
+
+#[test]
+fn authority_unit_waits_for_dispatch_and_retries_only_typed_contention() {
+    let unit = include_str!(
+        "../../../native-policy/root/usr/lib/systemd/system/enzimos-authority-refresh.service"
+    );
+    for setting in [
+        "After=enzimos-deferred.service",
+        "Restart=no",
+        "RestartForceExitStatus=75",
+        "RestartMode=direct",
+    ] {
+        assert!(
+            unit.lines().any(|line| line == setting),
+            "missing {setting}"
+        );
+    }
+}
