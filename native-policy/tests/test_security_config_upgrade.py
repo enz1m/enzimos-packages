@@ -56,6 +56,44 @@ class SecurityConfigUpgradeTest(unittest.TestCase):
                          path.read_bytes() == live)
         return path.read_bytes()
 
+    def test_mdns_default_preserves_other_databases_and_is_idempotent(self):
+        path = self.root / 'etc/nsswitch.conf'
+        path.parent.mkdir()
+        path.write_bytes(b'passwd: files systemd\n' + NAMESPACE['STOCK_HOSTS'] + b'\ngroup: files\n')
+        path.chmod(0o640)
+        NAMESPACE['apply_mdns_default'](self.root)
+        self.assertEqual(path.read_bytes(),
+                         b'passwd: files systemd\n' + NAMESPACE['MDNS_HOSTS'] + b'\ngroup: files\n')
+        self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+        applied = path.stat()
+        NAMESPACE['apply_mdns_default'](self.root)
+        self.assertEqual(path.stat(), applied)
+
+    def test_mdns_leaves_whitespace_variants_of_the_stock_line_alone(self):
+        path = self.root / 'etc/nsswitch.conf'
+        path.parent.mkdir()
+        stock = b'hosts: mymachines resolve [!UNAVAIL=return] files myhostname dns'
+        for variant in (stock.replace(b': ', b':  '), stock.replace(b': ', b':\t'),
+                        b' ' + stock, stock + b' '):
+            path.write_bytes(b'passwd: files\n' + variant + b'\n')
+            NAMESPACE['apply_mdns_default'](self.root)
+            self.assertEqual(path.read_bytes(), b'passwd: files\n' + variant + b'\n')
+
+    def test_mdns_leaves_custom_hosts_order_and_symlinks_alone(self):
+        path = self.root / 'etc/nsswitch.conf'
+        path.parent.mkdir()
+        custom = b'hosts: files dns\n'
+        path.write_bytes(custom)
+        NAMESPACE['apply_mdns_default'](self.root)
+        self.assertEqual(path.read_bytes(), custom)
+        target = path.with_suffix('.custom')
+        path.rename(target)
+        target.write_bytes(NAMESPACE['STOCK_HOSTS'] + b'\n')
+        path.symlink_to(target)
+        NAMESPACE['apply_mdns_default'](self.root)
+        self.assertTrue(path.is_symlink())
+        self.assertEqual(target.read_bytes(), NAMESPACE['STOCK_HOSTS'] + b'\n')
+
     def test_lock_default_changes_without_losing_installer_keyring(self):
         replacement = LOCK_DEFAULT.replace(b'auth       include', b'auth       substack')
         keyring = NAMESPACE['KEYRING']

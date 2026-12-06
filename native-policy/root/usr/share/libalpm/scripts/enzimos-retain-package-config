@@ -31,6 +31,8 @@ KEYRING = (
     b'session optional pam_oo7.so auto_start\n'
     b'# END enzimOS desktop integration\n'
 )
+STOCK_HOSTS = b'hosts: mymachines resolve [!UNAVAIL=return] files myhostname dns'
+MDNS_HOSTS = b'hosts: mymachines files myhostname mdns_minimal [NOTFOUND=return] resolve [!UNAVAIL=return] dns'
 SAVED = re.compile(r'warning: (/[^\n]+) saved as (/[^\n]+)')
 
 
@@ -146,27 +148,51 @@ def reconcile(path, prior_digest, package_digest, lock):
         if body == before:
             return
 
-        metadata = path.stat()
-        temporary = None
-        try:
-            with NamedTemporaryFile(dir=path.parent, delete=False) as output:
-                temporary = Path(output.name)
-                os.fchown(output.fileno(), metadata.st_uid, metadata.st_gid)
-                output.write(body)
-                output.flush()
-                copystat(path, temporary)
-                os.fsync(output.fileno())
-            if not regular_root_file(path) or path.stat() != metadata or path.read_bytes() != before:
-                return
-            os.replace(temporary, path)
+        if replace_unchanged(path, before, body):
             if regular_root_file(candidate) and candidate.read_bytes() == package_body:
                 candidate.unlink(missing_ok=True)
             print(f'Applied the package default from {candidate} to {path}.', flush=True)
-        finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
         return
 
 
+def replace_unchanged(path, before, body):
+    metadata = path.stat()
+    temporary = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, delete=False) as output:
+            temporary = Path(output.name)
+            os.fchown(output.fileno(), metadata.st_uid, metadata.st_gid)
+            output.write(body)
+            output.flush()
+            copystat(path, temporary)
+            os.fsync(output.fileno())
+        if not regular_root_file(path) or path.stat() != metadata or path.read_bytes() != before:
+            return False
+        os.replace(temporary, path)
+        return True
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def apply_mdns_default(root):
+    path = root/'etc/nsswitch.conf'
+    if path.parent.resolve() != path.parent or not regular_root_file(path):
+        return
+    before = path.read_bytes()
+    lines = before.splitlines(keepends=True)
+    hosts = [index for index, line in enumerate(lines) if line.lstrip().startswith(b'hosts:')]
+    if len(hosts) != 1:
+        return
+    index = hosts[0]
+    line = lines[index]
+    if line.rstrip(b'\r\n') != STOCK_HOSTS:
+        return
+    lines[index] = MDNS_HOSTS + line[len(line.rstrip(b'\r\n')):]
+    if replace_unchanged(path, before, b''.join(lines)):
+        print(f'Enabled Avahi hostname resolution in {path}.', flush=True)
+
+
 if __name__ == '__main__':
+    apply_mdns_default(Path('/'))
     retain(Path('/'))
