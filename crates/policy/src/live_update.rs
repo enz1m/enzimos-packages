@@ -10,6 +10,7 @@ mod restore;
 mod resume;
 mod retention;
 mod running;
+mod sleep;
 mod space;
 mod trust;
 mod view;

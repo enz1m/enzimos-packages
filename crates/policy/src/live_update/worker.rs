@@ -300,7 +300,15 @@ pub fn apply(expected: &str) -> Result<Value> {
         "no queued live update matches approval",
     )?;
     job(&state, expected, "running", Value::Null)?;
-    match apply_reviewed(expected) {
+    let _inhibitor;
+    let result = match super::sleep::inhibit() {
+        Ok(fd) => {
+            _inhibitor = fd;
+            apply_reviewed(expected)
+        }
+        Err(error) => Err(error),
+    };
+    match result {
         Ok(result) => {
             // Pacman removes its lock after the transaction exits. Commit that
             // and the package database before reporting the update complete.
