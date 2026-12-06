@@ -157,3 +157,20 @@ index 5f110907..51225d94 100644
 +	int live_gatefd;
 +	int live_entered;
 +	int live_error;
+diff --git a/scripts/pacman-key.sh.in b/scripts/pacman-key.sh.in
+--- a/scripts/pacman-key.sh.in
++++ b/scripts/pacman-key.sh.in
+@@ -741,0 +742,13 @@
++# The admitted authority hook rebuilds this trust store from the installed keyring.
++if (( POPULATE )) && [[ $# == 1 && $1 == archlinux
++		&& ${PACMAN_KEYRING_DIR%/} == /etc/pacman.d/gnupg
++		&& $KEYRING_IMPORT_DIR == /usr/share/pacman/keyrings
++		&& -f /var/lib/enzimos-control/live-update-mode
++		&& -f /var/lib/pacman/db.lck
++		&& -r $PACMAN_KEYRING_DIR/pubring.gpg
++		&& -r $PACMAN_KEYRING_DIR/trustdb.gpg ]] &&
++		grep -Fxq 'trust-model direct' "$PACMAN_KEYRING_DIR/gpg.conf"; then
++	msg "The managed package authority handles the Arch keyring refresh."
++	exit 0
++fi
++
