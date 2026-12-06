@@ -77,6 +77,13 @@ and the existing NM check-enable privacy setting. HTTP detects interception; it
 does not authorize disabling TLS validation or entering credentials automatically.
 
 
+### Scanning
+
+Install **Document Scanner** (`org.gnome.SimpleScan`) from Store. It bundles
+SANE and AirScan for supported USB and network scanners. For a compatible
+USB multifunction device, the system's IPP-over-USB service is already
+available. Scanner discovery and access depend on the device and connection.
+
 ## Session integration
 
 - `enzimos-policy desktop setup` (run by the installer and the package hook) adds managed optional keyring rules to existing greetd, lock and passwd
