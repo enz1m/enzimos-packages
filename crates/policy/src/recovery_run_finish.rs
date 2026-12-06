@@ -75,9 +75,11 @@ fn id(body: &Value) -> Result<&str> {
     Ok(id)
 }
 fn completed_run(run: &Value, job: &Value, workflow: &Value, activation: &Value) -> Result<()> {
+    let reconciled =
+        crate::recovery_confirmation::post_selection_interrupted(activation, run, workflow);
     require(
         job["phase"] == "staged"
-            && workflow["state"] == "complete"
+            && (reconciled || workflow["state"] == "complete")
             && workflow["plan_sha256"] == run["plan_sha256"]
             && workflow["flavor"] == run["flavor"]
             && job["plan"]["plan_sha256"] == run["plan_sha256"]
@@ -89,10 +91,11 @@ fn completed_run(run: &Value, job: &Value, workflow: &Value, activation: &Value)
         "recovery run/workflow/selection receipts differ",
     )?;
     require(
-        run["result"]["status"] == "recovery-workflow-disk-defaults-selected"
-            && run["result"]["flavor"] == run["flavor"]
-            && run["result"]["home_overwritten"] == false
-            && run["result"]["authority_overwritten"] == false,
+        reconciled
+            || (run["result"]["status"] == "recovery-workflow-disk-defaults-selected"
+                && run["result"]["flavor"] == run["flavor"]
+                && run["result"]["home_overwritten"] == false
+                && run["result"]["authority_overwritten"] == false),
         "executed native recovery outcome required",
     )
 }
@@ -148,8 +151,10 @@ impl Scope {
         let job = row(&self.jobs, &self.id)?;
         let workflow = row(&self.workflows, &self.id)?;
         let activation = row(&self.activations, &self.id)?;
+        let reconciled =
+            !complete && crate::recovery_confirmation::post_selection_interrupted(activation, run, workflow);
         require(
-            run["phase"] == if complete { "complete" } else { "executed" },
+            reconciled || run["phase"] == if complete { "complete" } else { "executed" },
             "executed unused recovery run required",
         )?;
         completed_run(run, job, workflow, activation)?;
@@ -259,7 +264,22 @@ pub fn finish<F: FnMut() -> Result<()>>(
         scope.view(false)? == *expected,
         "recovery completion changed before publication",
     )?;
-    let before = row(&scope.runs, id)?.clone();
+    let workflow_before = row(&scope.workflows, id)?.clone();
+    if workflow_before["state"] == "running" {
+        let mut next_workflow = workflow_before.clone();
+        next_workflow["state"] = value!("complete");
+        scope
+            .workflows
+            .save(id, next_workflow, Some(&workflow_before), &lock)?;
+    }
+    let mut before = row(&scope.runs, id)?.clone();
+    if before["phase"] == "running" {
+        let mut executed = before.clone();
+        executed["phase"] = value!("executed");
+        executed["result"] = crate::recovery_confirmation::reconciled_run_result(&before["flavor"]);
+        scope.runs.save(id, executed.clone(), Some(&before), &lock)?;
+        before = executed;
+    }
     let mut next = before.clone();
     next["phase"] = value!("complete");
     scope.runs.save(id, next, Some(&before), &lock)?;

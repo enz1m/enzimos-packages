@@ -86,7 +86,11 @@ pub(crate) fn mode() -> Result<Mode> {
     }
 }
 
-pub(crate) fn enabled() -> Result<bool> {
+/// Whether this installation has switched from legacy rolling updates to live updates.
+///
+/// # Errors
+/// Fails when the live-update mode marker exists with unrecognized contents or cannot be read.
+pub fn enabled() -> Result<bool> {
     Ok(mode()? != Mode::Legacy)
 }
 

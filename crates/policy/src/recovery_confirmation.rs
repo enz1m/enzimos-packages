@@ -234,11 +234,52 @@ fn inspect_current(lock: Option<&files::Lock>) -> Result<Value> {
     }
     Ok(value!({"id":id,"observation":observation,"uefi":uefi,"retirement_enabled":false}))
 }
+/// Whether a run and workflow were interrupted strictly after loader selection succeeded.
+#[must_use]
+pub fn post_selection_interrupted(activation: &Value, run: &Value, workflow: &Value) -> bool {
+    matches!(activation["phase"].as_str(), Some("selected" | "adopted"))
+        && run["phase"] == "running"
+        && run["result"].is_null()
+        && activation["selection"]["flavor"] == run["flavor"]
+        && workflow["plan_sha256"] == run["plan_sha256"]
+        && workflow["flavor"] == run["flavor"]
+        && workflow["activation_sha256"] == activation["intent"]["intent_sha256"]
+        && (workflow["state"] == "complete"
+            || (workflow["state"] == "running" && workflow["action"] == "select"))
+}
+/// Whether recovery receipts for one activation allow confirmation to finish.
+#[must_use]
+pub fn can_finish_receipts(activation: &Value, run: &Value, workflow: &Value) -> bool {
+    let pending_activation = activation["phase"] == "selected";
+    let pending_adopted = activation["phase"] == "adopted" && run["phase"] != "complete";
+    if !(pending_activation || pending_adopted) {
+        return false;
+    }
+    if workflow["plan_sha256"] != run["plan_sha256"]
+        || workflow["flavor"] != run["flavor"]
+        || activation["selection"]["flavor"] != run["flavor"]
+        || workflow["activation_sha256"] != activation["intent"]["intent_sha256"]
+    {
+        return false;
+    }
+    (workflow["state"] == "complete"
+        && matches!(run["phase"].as_str(), Some("executed" | "complete")))
+        || post_selection_interrupted(activation, run, workflow)
+}
+pub(crate) fn reconciled_run_result(flavor: &Value) -> Value {
+    value!({
+        "status": "recovery-workflow-disk-defaults-selected",
+        "flavor": flavor,
+        "home_overwritten": false,
+        "authority_overwritten": false,
+        "reconciled_after_selection": true,
+    })
+}
 /// Finish recovery run `id` while `lock` is held.
 ///
 /// # Errors
 ///
-/// Fails when the run is missing or not executed.
+/// Fails when the run is missing, not executed, or not cleanly interrupted after selection.
 pub fn finish_locked(id: &str, lock: &files::Lock) -> Result<Value> {
     records::job_id(id)?;
     let confirmation = confirm_locked(lock)?;
@@ -247,22 +288,31 @@ pub fn finish_locked(id: &str, lock: &files::Lock) -> Result<Value> {
         "finish identifier differs from actual restored boot",
     )?;
     let guard = Guard::observe()?;
+    let activations = Journal::open(Kind::Activations, false)?;
+    let activation = activations
+        .records
+        .get(id)
+        .ok_or_else(|| Error("selected activation missing".into()))?;
     let mut runs = Journal::open(Kind::Runs, false)?;
     let mut run = runs
         .records
         .get(id)
         .cloned()
         .ok_or_else(|| Error("recovery run missing".into()))?;
+    let mut workflows = Journal::open(Kind::Workflows, false)?;
+    let mut workflow = workflows
+        .records
+        .get(id)
+        .cloned()
+        .ok_or_else(|| Error("recovery workflow missing".into()))?;
+    let reconciled = post_selection_interrupted(activation, &run, &workflow);
     require(
-        run["phase"] == "executed",
+        reconciled || run["phase"] == "executed",
         "executed recovery run required; failed run cannot finish",
     )?;
-    let workflows = Journal::open(Kind::Workflows, false)?;
     require(
-        workflows
-            .records
-            .get(id)
-            .is_some_and(|v| v["state"] == "complete" && v["plan_sha256"] == run["plan_sha256"]),
+        reconciled
+            || (workflow["state"] == "complete" && workflow["plan_sha256"] == run["plan_sha256"]),
         "exact recovery workflow did not complete",
     )?;
     let volume = Volume::observe()?;
@@ -291,12 +341,121 @@ pub fn finish_locked(id: &str, lock: &files::Lock) -> Result<Value> {
     bios.recheck()?;
     volume.recheck()?;
     guard.recheck()?;
+    activations.unchanged()?;
     workflows.unchanged()?;
     runs.unchanged()?;
+    if reconciled && workflow["state"] == "running" {
+        let previous = workflow.clone();
+        workflow["state"] = value!("complete");
+        workflows.save(id, workflow, Some(&previous), lock)?;
+    }
+    if reconciled && run["phase"] == "running" {
+        let previous = run.clone();
+        run["phase"] = value!("executed");
+        run["result"] = reconciled_run_result(&run["flavor"]);
+        runs.save(id, run.clone(), Some(&previous), lock)?;
+    }
     let previous = run.clone();
     run["phase"] = value!("complete");
     runs.save(id, run, Some(&previous), lock)?;
     Ok(
         value!({"status":"recovery-run-complete","id":id,"restored_root_selected":true,"old_roots_retired":false}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recovery_journal::transition;
+
+    fn sample_id() -> &'static str {
+        "rjob-0123456789abcdef0123456789abcdef"
+    }
+
+    fn sha(ch: char) -> String {
+        ch.to_string().repeat(64)
+    }
+
+    fn sample_receipts() -> (Value, Value, Value) {
+        let id = sample_id();
+        let plan_sha = sha('a');
+        let intent_sha = sha('b');
+        let (uefi_entry, bios_title) = records::run_entry_names(id).unwrap();
+        let activation = value!({
+            "phase": "selected",
+            "intent": {"intent_sha256": intent_sha},
+            "selection": {"flavor": "linux"},
+        });
+        let run = value!({
+            "schema": 1,
+            "id": id,
+            "phase": "running",
+            "plan_sha256": plan_sha,
+            "flavor": "linux",
+            "image": format!("ri-{}", sha('c')),
+            "created_boot": "11111111-2222-3333-4444-555555555555",
+            "entry": {
+                "uefi_entry": uefi_entry,
+                "uefi_previous": "linux.conf",
+                "uefi_mode": "one-shot",
+                "bios_title": bios_title,
+                "bios_previous": 1,
+                "bios_own": 2,
+                "options": "root=UUID=test",
+            },
+            "result": Value::Null,
+        });
+        let workflow = value!({
+            "schema": 1,
+            "id": id,
+            "plan_sha256": plan_sha,
+            "flavor": "linux",
+            "boot_id": "22222222-3333-4444-5555-666666666666",
+            "state": "running",
+            "action": "select",
+            "activation_sha256": intent_sha,
+        });
+        (activation, run, workflow)
+    }
+
+    #[test]
+    fn post_selection_interruption_accepts_only_select_boundary_and_valid_journal_steps() {
+        let id = sample_id();
+        let (activation, run, workflow) = sample_receipts();
+        assert!(post_selection_interrupted(&activation, &run, &workflow));
+        assert!(can_finish_receipts(&activation, &run, &workflow));
+
+        // Journal transitions used during reconciliation must satisfy strict monotonic checks.
+        let mut next_workflow = workflow.clone();
+        next_workflow["state"] = value!("complete");
+        assert!(transition(Kind::Workflows, Some(&workflow), &next_workflow, id).is_ok());
+        assert!(post_selection_interrupted(&activation, &run, &next_workflow));
+        assert!(can_finish_receipts(&activation, &run, &next_workflow));
+
+        let mut executed_run = run.clone();
+        executed_run["phase"] = value!("executed");
+        executed_run["result"] = reconciled_run_result(&run["flavor"]);
+        assert!(transition(Kind::Runs, Some(&run), &executed_run, id).is_ok());
+
+        let mut complete_run = executed_run.clone();
+        complete_run["phase"] = value!("complete");
+        assert!(transition(Kind::Runs, Some(&executed_run), &complete_run, id).is_ok());
+
+        // Earlier workflow actions or failed runs must never be reconciled.
+        let mut publish_workflow = workflow.clone();
+        publish_workflow["action"] = value!("publish");
+        assert!(!post_selection_interrupted(&activation, &run, &publish_workflow));
+        assert!(!can_finish_receipts(&activation, &run, &publish_workflow));
+
+        let mut failed_run = run.clone();
+        failed_run["phase"] = value!("failed");
+        failed_run["result"] = value!({"error": "failed"});
+        assert!(!post_selection_interrupted(&activation, &failed_run, &workflow));
+        assert!(!can_finish_receipts(&activation, &failed_run, &workflow));
+
+        let mut adopted = activation.clone();
+        adopted["phase"] = value!("adopted");
+        assert!(!can_finish_receipts(&adopted, &complete_run, &next_workflow));
+        assert!(can_finish_receipts(&activation, &complete_run, &next_workflow));
+    }
 }

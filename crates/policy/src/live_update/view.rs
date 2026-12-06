@@ -187,6 +187,16 @@ pub(super) fn stage(status: &Value) -> Option<&'static str> {
     })
 }
 
+fn removable_count(bootable: &[(&Value, &str)]) -> usize {
+    bootable
+        .iter()
+        .skip(1)
+        .filter(|(record, state)| {
+            *state == "previous" && record["pinned"] != true && !pending(record)
+        })
+        .count()
+}
+
 /// Settings view of the opt-in live update mode.
 ///
 /// # Errors
@@ -236,6 +246,7 @@ pub(super) fn settings() -> Result<Value> {
     let restore = state.read(RESTORE, LIMIT)?;
     let running_clone = restored_as(&args);
     let mut points = Vec::new();
+    let mut bootable = Vec::new();
     for record in records.iter().filter(|row| row["bootable"] == true) {
         let id = &record["id"];
         let from_restore = restore.as_ref().filter(|r| r["source"] == *id);
@@ -254,6 +265,7 @@ pub(super) fn settings() -> Result<Value> {
         } else {
             "previous"
         };
+        bootable.push((record, state));
         points.push(point(record, state, status["interrupted"] == true));
     }
     let applied = records
@@ -268,13 +280,7 @@ pub(super) fn settings() -> Result<Value> {
     let awaiting_keep = restore.as_ref().is_some_and(|r| {
         r["phase"] == "boot-ready" && running_clone.as_deref() == r["id"].as_str()
     });
-    let removable_points = points
-        .iter()
-        .skip(1)
-        .filter(|point| {
-            point["state"] == "previous" && point["pinned"] != true && point["interrupted"] != true
-        })
-        .count();
+    let removable_points = removable_count(&bootable);
     let esp = files::directory(Path::new("/boot"), Some(0))
         .ok()
         .and_then(|dir| crate::update_resources::available(&dir).ok());
@@ -365,6 +371,25 @@ mod tests {
         assert_eq!(
             stage(&value!({"phase":"applied","job":{"phase":"complete"}})),
             None
+        );
+    }
+
+    #[test]
+    fn removable_count_matches_manual_prune_exclusions() {
+        let newest = value!({"id":"pre-update-4","phase":"applied","pinned":false});
+        let older_ok = value!({"id":"pre-update-3","phase":"applied","pinned":false});
+        let older_pinned = value!({"id":"pre-update-2","phase":"applied","pinned":true});
+        let older_pending = value!({"id":"pre-update-1","phase":"boot-ready","pinned":false});
+        let older_selected = value!({"id":"pre-update-0","phase":"applied","pinned":false});
+        assert_eq!(
+            removable_count(&[
+                (&newest, "previous"),
+                (&older_ok, "previous"),
+                (&older_pinned, "previous"),
+                (&older_pending, "previous"),
+                (&older_selected, "ready-after-restart"),
+            ]),
+            1
         );
     }
 }

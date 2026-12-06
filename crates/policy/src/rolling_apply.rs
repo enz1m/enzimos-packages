@@ -899,6 +899,10 @@ pub fn create_restore_point(
 ) -> Result<Value> {
     authorize()?;
     lock.recheck()?;
+    require(
+        !crate::live_update::enabled()?,
+        "manual legacy restore points are unavailable in live update mode",
+    )?;
     let snapshot = Snapshot::online()?;
     require(
         matches!(fs::symlink_metadata("/var/lib/pacman/db.lck"), Err(e) if e.kind() == std::io::ErrorKind::NotFound),

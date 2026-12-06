@@ -16,6 +16,7 @@ use std::os::unix::fs::MetadataExt;
 use std::time::Instant;
 
 const EXTENT_LIMIT: usize = 6_000_000;
+const LIVE_RESTORE_POINTS: &str = "/var/lib/enzimos-control/live-update-v1";
 
 type Key = (u64, i64, i64, u64);
 fn key(m: &std::fs::Metadata) -> Key {
@@ -71,17 +72,37 @@ impl Walk {
     }
 }
 
-/// Bytes snapshots keep alive beyond the live tree.
-///
-/// `live` is the live subvolume; `snapshots` the open snapshot roots.
-fn kept_alive(walk: &mut Walk, live: &File, snapshots: &[File]) -> Option<u64> {
-    let mut live_keys: HashSet<Key> = HashSet::new();
+fn collect_live_keys(walk: &mut Walk, live: &File) -> HashSet<Key> {
+    let mut live_keys = HashSet::new();
     walk.walk(live, &mut |_, _, m, _, _| {
         if m.is_file() {
             live_keys.insert(key(m));
         }
         true
     });
+    live_keys
+}
+
+/// Bytes snapshots keep alive beyond the live tree.
+///
+/// `live` is the live subvolume; `snapshots` the open snapshot roots.
+fn kept_alive(walk: &mut Walk, live: &File, snapshots: &[File]) -> Option<u64> {
+    if snapshots.is_empty() {
+        return Some(0);
+    }
+    let live_keys = collect_live_keys(walk, live);
+    kept_alive_with_keys(walk, live, &live_keys, snapshots)
+}
+
+fn kept_alive_with_keys(
+    walk: &mut Walk,
+    live: &File,
+    live_keys: &HashSet<Key>,
+    snapshots: &[File],
+) -> Option<u64> {
+    if snapshots.is_empty() {
+        return Some(0);
+    }
     let mut seen: HashSet<Key> = HashSet::new();
     let mut extents: HashSet<(u64, u64)> = HashSet::new();
     let mut inline = 0u64;
@@ -115,19 +136,22 @@ fn kept_alive(walk: &mut Walk, live: &File, snapshots: &[File]) -> Option<u64> {
     if overflow {
         return None;
     }
-    // Data a changed file still shares with its live version is not history.
-    walk.walk(live, &mut |dir, name, m, _, _| {
-        if m.is_file()
-            && changed_inodes.contains(&m.ino())
-            && let Ok(file) = fsview::open_beneath(dir, std::path::Path::new(name), libc::O_RDONLY)
-            && let Ok(list) = fsview::extents(&file, 1 << 20)
-        {
-            for extent in list {
-                extents.remove(&extent);
+    if !changed_inodes.is_empty() {
+        // Data a changed file still shares with its live version is not history.
+        walk.walk(live, &mut |dir, name, m, _, _| {
+            if m.is_file()
+                && changed_inodes.contains(&m.ino())
+                && let Ok(file) =
+                    fsview::open_beneath(dir, std::path::Path::new(name), libc::O_RDONLY)
+                && let Ok(list) = fsview::extents(&file, 1 << 20)
+            {
+                for extent in list {
+                    extents.remove(&extent);
+                }
             }
-        }
-        true
-    });
+            true
+        });
+    }
     Some(extents.iter().map(|(_, l)| l).sum::<u64>() + inline)
 }
 
@@ -203,6 +227,59 @@ fn snapshot_roots(base: &File, numbers: Option<&[u32]>) -> Vec<File> {
         .collect()
 }
 
+/// Open recorded live-update restore-point snapshots (`pre-update-*` paired with `<id>.json`).
+fn live_restore_point_roots(state_dir: &std::path::Path) -> Vec<File> {
+    let Ok(dir) = fsview::open_directory(state_dir) else {
+        return Vec::new();
+    };
+    let Ok(listing) = fsview::entries(&dir, 1024) else {
+        return Vec::new();
+    };
+    let mut recorded: HashSet<String> = HashSet::new();
+    let mut directories: Vec<String> = Vec::new();
+    for entry in listing {
+        let Some(name) = entry.name.to_str() else {
+            continue;
+        };
+        if let Some(id) = name.strip_suffix(".json")
+            && id.starts_with("pre-update-")
+            && entry.kind.is_file()
+        {
+            recorded.insert(id.to_owned());
+        } else if name.starts_with("pre-update-") && entry.kind.is_dir() {
+            directories.push(name.to_owned());
+        }
+    }
+    directories.retain(|id| recorded.contains(id));
+    directories.sort_unstable();
+    directories
+        .iter()
+        .filter_map(|id| fsview::child_directory(&dir, std::ffi::OsStr::new(id)).ok().flatten())
+        .collect()
+}
+
+fn measure_system_spaces(
+    walk: &mut Walk,
+    root_path: &std::path::Path,
+    live_state_path: &std::path::Path,
+) -> ((Option<u64>, usize), (Option<u64>, usize)) {
+    let Ok(root) = fsview::open_directory(root_path) else {
+        return ((None, 0), (None, 0));
+    };
+    let snapper_roots = snapshot_roots(&root, None);
+    let restore_roots = live_restore_point_roots(live_state_path);
+    if snapper_roots.is_empty() && restore_roots.is_empty() {
+        return ((Some(0), 0), (Some(0), 0));
+    }
+    let live_keys = collect_live_keys(walk, &root);
+    let snapper_bytes = kept_alive_with_keys(walk, &root, &live_keys, &snapper_roots);
+    let restore_bytes = kept_alive_with_keys(walk, &root, &live_keys, &restore_roots);
+    (
+        (snapper_bytes, snapper_roots.len()),
+        (restore_bytes, restore_roots.len()),
+    )
+}
+
 /// Measure everything and return the cached document.
 ///
 /// # Errors
@@ -217,13 +294,12 @@ pub fn measure(store: &Store, history: &[Snapshot], budget: std::time::Duration)
     let numbers: Vec<u32> = history.iter().map(|s| s.number).collect();
     let home_snapshots = snapshot_roots(&home_root, Some(&numbers));
     let history_bytes = kept_alive(&mut walk, &home_root, &home_snapshots);
-    let (system_bytes, system_count) = match fsview::open_directory(std::path::Path::new("/")) {
-        Ok(root) => {
-            let roots = snapshot_roots(&root, None);
-            (kept_alive(&mut walk, &root, &roots), roots.len())
-        }
-        Err(_) => (None, 0),
-    };
+    let ((system_bytes, system_count), (restore_point_bytes, restore_point_count)) =
+        measure_system_spaces(
+            &mut walk,
+            std::path::Path::new("/"),
+            std::path::Path::new(LIVE_RESTORE_POINTS),
+        );
     let mut users = Map::new();
     if let Ok(listing) = fsview::entries(&home_root, 10_000) {
         for entry in listing
@@ -259,6 +335,7 @@ pub fn measure(store: &Store, history: &[Snapshot], budget: std::time::Duration)
             "newest": history.last().map(|s| s.time),
         },
         "system": {"snapshot_bytes": system_bytes, "snapshots": system_count},
+        "restore_points": {"bytes": restore_point_bytes, "count": restore_point_count},
         "users": users,
     });
     store.set_usage(&usage)?;
@@ -278,4 +355,89 @@ pub(crate) fn for_caller(usage: Option<Value>, uid: u32) -> Value {
         object.insert("mine".into(), mine);
     }
     usage
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::Duration;
+
+    #[test]
+    fn live_restore_point_measurement_is_separate_and_skips_unrelated_entries() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path().join("root");
+        let state = temp.path().join("live-update-v1");
+        fs::create_dir_all(&root).expect("root");
+        fs::create_dir_all(&state).expect("state");
+
+        // Shared file present in live root and hard-linked into the restore point.
+        let shared = root.join("shared.bin");
+        fs::write(&shared, vec![b'a'; 8192]).expect("shared");
+
+        // Snapper snapshot with one changed file.
+        let snapper = root.join(".snapshots/1/snapshot");
+        fs::create_dir_all(&snapper).expect("snapper");
+        fs::write(snapper.join("old-snapper.bin"), vec![b's'; 4096]).expect("snapper file");
+
+        // Recorded live restore point with one shared file and one unique old file.
+        let rp = state.join("pre-update-alpha");
+        fs::create_dir_all(&rp).expect("rp");
+        fs::write(state.join("pre-update-alpha.json"), "{}\n").expect("rp json");
+        fs::hard_link(&shared, rp.join("shared.bin")).expect("hardlink");
+        fs::write(rp.join("old-package.bin"), vec![b'r'; 16384]).expect("rp unique");
+
+        // Unrelated directories and unrecorded snapshots must be ignored.
+        fs::create_dir_all(state.join("pre-update-orphan")).expect("orphan");
+        fs::write(state.join("pre-update-orphan/data.bin"), vec![b'o'; 8192]).expect("orphan data");
+        fs::create_dir_all(state.join("staging-work")).expect("staging");
+        fs::write(state.join("staging-work/data.bin"), vec![b'w'; 8192]).expect("staging data");
+
+        let mut walk = Walk {
+            deadline: Instant::now() + Duration::from_secs(30),
+            complete: true,
+        };
+        let ((snap_bytes, snap_count), (rp_bytes, rp_count)) =
+            measure_system_spaces(&mut walk, &root, &state);
+        assert!(walk.complete, "budget did not expire");
+        assert_eq!(snap_count, 1, "one snapper snapshot");
+        assert_eq!(rp_count, 1, "only the recorded live restore point");
+        assert!(snap_bytes.is_some(), "snapper bytes measured");
+        assert!(rp_bytes.is_some(), "restore point bytes measured");
+        let unique_file = File::open(rp.join("old-package.bin")).expect("open unique");
+        if fsview::extents(&unique_file, 64).is_ok() {
+            assert!(
+                rp_bytes.unwrap_or(0) >= 16384,
+                "unique restore-point data counted when FIEMAP is supported"
+            );
+        }
+
+        let caller = for_caller(
+            Some(json!({
+                "schema": 1,
+                "system": {"snapshot_bytes": snap_bytes, "snapshots": snap_count},
+                "restore_points": {"bytes": rp_bytes, "count": rp_count},
+                "users": {"1000": {"total": 0}},
+            })),
+            1000,
+        );
+        assert_eq!(caller["restore_points"]["count"], 1);
+        assert_eq!(caller["restore_points"]["bytes"], json!(rp_bytes));
+    }
+
+    #[test]
+    fn expired_budget_marks_measurement_incomplete() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path().join("root");
+        let state = temp.path().join("live-update-v1");
+        fs::create_dir_all(state.join("pre-update-1")).expect("rp");
+        fs::write(state.join("pre-update-1.json"), "{}\n").expect("rp json");
+        fs::create_dir_all(&root).expect("root");
+        let mut walk = Walk {
+            deadline: Instant::now() - Duration::from_secs(1),
+            complete: true,
+        };
+        let _ = measure_system_spaces(&mut walk, &root, &state);
+        assert!(!walk.complete, "expired budget sets complete=false");
+    }
 }
