@@ -70,3 +70,27 @@ fn authority_unit_waits_for_dispatch_and_retries_only_typed_contention() {
         );
     }
 }
+
+#[test]
+fn authority_unit_limits_contention_to_sixty_delayed_retries() {
+    let unit = include_str!(
+        "../../../native-policy/root/usr/lib/systemd/system/enzimos-authority-refresh.service"
+    );
+    let (_, settings) = unit.split_once("[Unit]\n").unwrap();
+    let (unit_settings, service_settings) = settings.split_once("[Service]\n").unwrap();
+    assert!(
+        unit_settings
+            .lines()
+            .any(|line| line == "StartLimitIntervalSec=infinity")
+    );
+    assert!(
+        unit_settings
+            .lines()
+            .any(|line| line == "StartLimitBurst=61")
+    );
+    assert!(
+        service_settings
+            .lines()
+            .any(|line| line == "RestartSec=30s")
+    );
+}

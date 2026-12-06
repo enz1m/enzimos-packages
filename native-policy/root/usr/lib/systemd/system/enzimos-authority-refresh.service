@@ -3,6 +3,9 @@
 Description=Refresh the enzimOS package authority from the installed Arch keyring
 # The dispatcher holds deferred.lock until its asynchronous start is recorded.
 After=enzimos-deferred.service
+# Cap the initial start and 60 retries even if requests are delayed.
+StartLimitIntervalSec=infinity
+StartLimitBurst=61
 [Service]
 Type=oneshot
 ExecStart=/usr/lib/enzimos-native/enzimos-policy authority refresh-auto
