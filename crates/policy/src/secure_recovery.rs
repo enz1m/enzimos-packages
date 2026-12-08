@@ -54,7 +54,7 @@ fn environment_source(directory: &str, digests: Option<(&str, &str)>) -> Result<
         "title enzimOS Recovery\nlinux /{directory}/vmlinuz\ninitrd /{directory}/initrd.img\noptions {options}\n"
     ))
 }
-const ENVIRONMENT_OPTIONS: &str = "rd.systemd.wants=enzimos-recovery-env-root.service rd.systemd.gpt_auto=no systemd.firstboot=no quiet loglevel=3";
+const ENVIRONMENT_OPTIONS: &str = "rd.systemd.wants=enzimos-recovery-env-root.service rd.systemd.gpt_auto=no systemd.firstboot=no quiet splash plymouth.ignore-serial-consoles loglevel=3 rd.systemd.show_status=error systemd.show_status=error vt.global_cursor_default=0";
 /// The environment's initramfs refuses images that differ from these signed digests.
 const BASE_MARKER: &str = "enzimos.recovery_env.base_sha256=";
 const USR_MARKER: &str = "enzimos.recovery_env.usr_sha256=";
