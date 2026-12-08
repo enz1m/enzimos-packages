@@ -1,0 +1,19 @@
+[Unit]
+Description=Keep the DRM framebuffer through graphical session changes
+ConditionKernelCommandLine=fbcon=vc:2-63,nodefer
+After=systemd-udev-trigger.service plymouth-quit.service enzimos-lapis-graphics.service
+Before=greetd.service
+PartOf=greetd.service
+
+[Service]
+Type=notify
+NotifyAccess=all
+TimeoutStartSec=3s
+RuntimeDirectory=enzimos-drm-handoff
+ExecCondition=/usr/lib/enzimos-desktop/hold-render-node --check
+ExecStart=/usr/lib/enzimos-desktop/hold-render-node
+DynamicUser=yes
+SupplementaryGroups=render
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict

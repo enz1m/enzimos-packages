@@ -1,0 +1,30 @@
+#!/usr/bin/bash
+# SPDX-License-Identifier: MIT
+set -eu
+shopt -s nullglob
+
+cards=(/dev/dri/card[0-9]*)
+nodes=(/dev/dri/renderD[0-9]*)
+(( ${#cards[@]} == 1 && ${#nodes[@]} == 1 )) || exit 1
+[[ -c ${cards[0]} && -c ${nodes[0]} ]] || exit 1
+card=/sys/class/drm/${cards[0]##*/}
+render=/sys/class/drm/${nodes[0]##*/}
+[[ $card/device -ef $render/device ]] || exit 1
+driver=$(readlink "$render/device/driver") || exit 1
+case ${driver##*/} in
+    i915|xe|virtio_gpu) ;;
+    virtio-pci)
+        children=("$render"/device/virtio[0-9]*/driver)
+        (( ${#children[@]} == 1 )) || exit 1
+        [[ $(readlink "${children[0]}") == */virtio_gpu ]] || exit 1
+        ;;
+    *) exit 1 ;;
+esac
+[[ ${1:-} != --check ]] || exit 0
+
+# The render node cannot claim DRM master. Keeping it open prevents DRM's
+# last-close restoration of the fbdev framebuffer between display owners.
+exec 3<"${nodes[0]}"
+: > "${RUNTIME_DIRECTORY:?}/active"
+/usr/bin/systemd-notify --ready
+exec /usr/bin/sleep infinity
