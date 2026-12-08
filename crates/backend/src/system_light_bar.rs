@@ -80,6 +80,7 @@ struct DarkOwner {
 
 struct State {
     ec: File,
+    brightness_max: u8,
     dark: Option<DarkOwner>,
     next_write: Instant,
     #[cfg(test)]
@@ -122,7 +123,8 @@ impl State {
             "led_rgb",
             &format!("0 {r0} {g0} {b0} 1 {r1} {g1} {b1} 2 {r2} {g2} {b2} 3 {r3} {g3} {b3}\n"),
         );
-        let brightness = self.write("brightness", &format!("{}\n", frame.brightness));
+        let level = (u16::from(frame.brightness) * u16::from(self.brightness_max) + 127) / 255;
+        let brightness = self.write("brightness", &format!("{level}\n"));
         rgb.and(brightness)
     }
 
@@ -184,13 +186,20 @@ impl LightBar {
         }
         let path = fs::canonicalize(ec).ok()?;
         let directory = enzimos_platform::files::directory(&path, Some(0)).ok()?;
-        Some(Self::for_bar(directory))
+        let board = fs::read_to_string(Path::new(DMI).join("board_name")).unwrap_or_default();
+        let brightness_max = if board.trim() == "Lapis" {
+            100
+        } else {
+            u8::MAX
+        };
+        Some(Self::for_bar(directory, brightness_max))
     }
 
-    pub(super) fn for_bar(ec: File) -> Self {
+    pub(super) fn for_bar(ec: File, brightness_max: u8) -> Self {
         Self {
             state: Mutex::new(State {
                 ec,
+                brightness_max,
                 dark: None,
                 next_write: Instant::now(),
                 #[cfg(test)]
@@ -532,7 +541,7 @@ mod tests {
         fs::write(path.join("product_name"), "Generic device\n").unwrap();
         assert!(!supported(path, path));
 
-        let bar = LightBar::for_bar(File::open(path).unwrap());
+        let bar = LightBar::for_bar(File::open(path).unwrap(), 100);
         let mut state = bar.state.lock().unwrap();
         let body =
             r#"{"frame":{"brightness":64,"segments":[[255,0,0],[0,255,0],[0,0,255],[0,0,0]]}}"#;
@@ -550,14 +559,14 @@ mod tests {
         state.apply(frame, None).unwrap();
         let read = |name| fs::read_to_string(path.join(name)).unwrap();
         assert_eq!(read("led_rgb"), "0 255 0 0 1 0 255 0 2 0 0 255 3 0 0 0\n");
-        assert_eq!(read("brightness"), "64\n");
+        assert_eq!(read("brightness"), "25\n");
         assert_eq!(read("userspace_control"), "1\n");
         state.restore(false).unwrap();
         assert_eq!(
             read("led_rgb"),
             "0 255 255 255 1 255 255 255 2 255 255 255 3 255 255 255\n"
         );
-        assert_eq!(read("brightness"), "255\n");
+        assert_eq!(read("brightness"), "100\n");
         assert_eq!(read("userspace_control"), "0\n");
     }
     #[test]
@@ -567,7 +576,7 @@ mod tests {
         for name in ["led_rgb", "brightness", "userspace_control"] {
             fs::write(path.join(name), "").unwrap();
         }
-        let bar = LightBar::for_bar(File::open(path).unwrap());
+        let bar = LightBar::for_bar(File::open(path).unwrap(), u8::MAX);
         bar.state.lock().unwrap().apply(DARK, None).unwrap();
         assert_eq!(fs::read_to_string(path.join("brightness")).unwrap(), "0\n");
         fs::remove_file(path.join("led_rgb")).unwrap();
