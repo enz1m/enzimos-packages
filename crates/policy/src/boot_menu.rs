@@ -108,9 +108,9 @@ fn menus(
     alternate: impl FnOnce(&str) -> Result<bool>,
 ) -> Result<BTreeMap<String, Vec<u8>>> {
     let mut main = lines(&[
-        // Space held during startup reveals the chooser; normal boots proceed immediately.
-        "timeout -1",
-        "resolution max",
+        // rEFInd paints its banner during setup even with an immediate timeout.
+        "timeout 1",
+        "screensaver -1",
         "use_graphics_for linux,windows,grub,elilo,osx",
         "enable_mouse",
         "scanfor manual,internal,external,optical",
@@ -270,6 +270,7 @@ mod tests {
     fn refind_excludes_duplicate_loaders_only_from_the_enzimos_esp() {
         let material = menus("linux.conf", |_| Ok(true)).unwrap();
         let menu = std::str::from_utf8(&material["refind.conf"]).unwrap();
+        assert!(menu.contains("timeout 1\nscreensaver -1\n"));
         assert!(menu.contains("scanfor manual,internal,external,optical"));
         for directive in ["dont_scan_dirs", "dont_scan_files"] {
             let exclusions = menu
