@@ -1,0 +1,524 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+"""Hold duplicates of compositor DRM files between graphical sessions.
+
+A compositor that exits normally leaves a public frame and says so. When one
+dies instead, the kernel removes its framebuffers from the display as soon as
+the last copy of its DRM file closes, which leaves the panel black until the
+next compositor presents. The escrow keeps a copy, replaces the frame with the
+public color while the file can still change the display, and leaves that
+color on screen for the next compositor.
+"""
+import ctypes
+import errno
+import mmap
+import os
+import selectors
+import socket
+import stat
+import sys
+import time
+
+DRM_MAJOR = 226
+MAX_CLIENTS = 8
+COLOR_LENGTH = 6
+MAX_PROPERTIES = 128
+REFRESH_SECONDS = 5
+HOLD_SECONDS = 8
+HOLD_POLL_SECONDS = 0.05
+
+
+def iowr(number, size):
+    return (3 << 30) | (size << 16) | (ord("d") << 8) | number
+
+
+class SetClientCap(ctypes.Structure):
+    _fields_ = [("capability", ctypes.c_uint64), ("value", ctypes.c_uint64)]
+
+
+class CardResources(ctypes.Structure):
+    _fields_ = [("fb_id_ptr", ctypes.c_uint64), ("crtc_id_ptr", ctypes.c_uint64),
+                ("connector_id_ptr", ctypes.c_uint64), ("encoder_id_ptr", ctypes.c_uint64),
+                ("count_fbs", ctypes.c_uint32), ("count_crtcs", ctypes.c_uint32),
+                ("count_connectors", ctypes.c_uint32), ("count_encoders", ctypes.c_uint32),
+                ("min_width", ctypes.c_uint32), ("max_width", ctypes.c_uint32),
+                ("min_height", ctypes.c_uint32), ("max_height", ctypes.c_uint32)]
+
+
+class ModeInfo(ctypes.Structure):
+    _fields_ = [("clock", ctypes.c_uint32), ("hdisplay", ctypes.c_uint16), ("hsync_start", ctypes.c_uint16),
+                ("hsync_end", ctypes.c_uint16), ("htotal", ctypes.c_uint16), ("hskew", ctypes.c_uint16),
+                ("vdisplay", ctypes.c_uint16), ("vsync_start", ctypes.c_uint16), ("vsync_end", ctypes.c_uint16),
+                ("vtotal", ctypes.c_uint16), ("vscan", ctypes.c_uint16), ("vrefresh", ctypes.c_uint32),
+                ("flags", ctypes.c_uint32), ("type", ctypes.c_uint32), ("name", ctypes.c_char * 32)]
+
+
+class Crtc(ctypes.Structure):
+    _fields_ = [("set_connectors_ptr", ctypes.c_uint64), ("count_connectors", ctypes.c_uint32),
+                ("crtc_id", ctypes.c_uint32), ("fb_id", ctypes.c_uint32), ("x", ctypes.c_uint32),
+                ("y", ctypes.c_uint32), ("gamma_size", ctypes.c_uint32), ("mode_valid", ctypes.c_uint32),
+                ("mode", ModeInfo)]
+
+
+class PlaneResources(ctypes.Structure):
+    _fields_ = [("plane_id_ptr", ctypes.c_uint64), ("count_planes", ctypes.c_uint32)]
+
+
+class Plane(ctypes.Structure):
+    _fields_ = [("plane_id", ctypes.c_uint32), ("crtc_id", ctypes.c_uint32), ("fb_id", ctypes.c_uint32),
+                ("possible_crtcs", ctypes.c_uint32), ("gamma_size", ctypes.c_uint32),
+                ("count_format_types", ctypes.c_uint32), ("format_type_ptr", ctypes.c_uint64)]
+
+
+class ObjectProperties(ctypes.Structure):
+    _fields_ = [("props_ptr", ctypes.c_uint64), ("prop_values_ptr", ctypes.c_uint64),
+                ("count_props", ctypes.c_uint32), ("obj_id", ctypes.c_uint32), ("obj_type", ctypes.c_uint32)]
+
+
+class Property(ctypes.Structure):
+    _fields_ = [("values_ptr", ctypes.c_uint64), ("enum_blob_ptr", ctypes.c_uint64), ("prop_id", ctypes.c_uint32),
+                ("flags", ctypes.c_uint32), ("name", ctypes.c_char * 32), ("count_values", ctypes.c_uint32),
+                ("count_enum_blobs", ctypes.c_uint32)]
+
+
+class CreateDumb(ctypes.Structure):
+    _fields_ = [("height", ctypes.c_uint32), ("width", ctypes.c_uint32), ("bpp", ctypes.c_uint32),
+                ("flags", ctypes.c_uint32), ("handle", ctypes.c_uint32), ("pitch", ctypes.c_uint32),
+                ("size", ctypes.c_uint64)]
+
+
+class MapDumb(ctypes.Structure):
+    _fields_ = [("handle", ctypes.c_uint32), ("pad", ctypes.c_uint32), ("offset", ctypes.c_uint64)]
+
+
+class AddFramebuffer(ctypes.Structure):
+    _fields_ = [("fb_id", ctypes.c_uint32), ("width", ctypes.c_uint32), ("height", ctypes.c_uint32),
+                ("pixel_format", ctypes.c_uint32), ("flags", ctypes.c_uint32),
+                ("handles", ctypes.c_uint32 * 4), ("pitches", ctypes.c_uint32 * 4),
+                ("offsets", ctypes.c_uint32 * 4), ("modifier", ctypes.c_uint64 * 4)]
+
+
+class Atomic(ctypes.Structure):
+    _fields_ = [("flags", ctypes.c_uint32), ("count_objs", ctypes.c_uint32), ("objs_ptr", ctypes.c_uint64),
+                ("count_props_ptr", ctypes.c_uint64), ("props_ptr", ctypes.c_uint64),
+                ("prop_values_ptr", ctypes.c_uint64), ("reserved", ctypes.c_uint64), ("user_data", ctypes.c_uint64)]
+
+
+class SetPlane(ctypes.Structure):
+    _fields_ = [("plane_id", ctypes.c_uint32), ("crtc_id", ctypes.c_uint32), ("fb_id", ctypes.c_uint32),
+                ("flags", ctypes.c_uint32), ("crtc_x", ctypes.c_int32), ("crtc_y", ctypes.c_int32),
+                ("crtc_w", ctypes.c_uint32), ("crtc_h", ctypes.c_uint32), ("src_x", ctypes.c_uint32),
+                ("src_y", ctypes.c_uint32), ("src_h", ctypes.c_uint32), ("src_w", ctypes.c_uint32)]
+
+
+class CloseFramebuffer(ctypes.Structure):
+    _fields_ = [("fb_id", ctypes.c_uint32), ("pad", ctypes.c_uint32)]
+
+
+SET_CLIENT_CAP = (1 << 30) | (ctypes.sizeof(SetClientCap) << 16) | (ord("d") << 8) | 0x0D
+GET_RESOURCES = iowr(0xA0, ctypes.sizeof(CardResources))
+GET_CRTC = iowr(0xA1, ctypes.sizeof(Crtc))
+GET_PROPERTY = iowr(0xAA, ctypes.sizeof(Property))
+CREATE_DUMB = iowr(0xB2, ctypes.sizeof(CreateDumb))
+MAP_DUMB = iowr(0xB3, ctypes.sizeof(MapDumb))
+GET_PLANE_RESOURCES = iowr(0xB5, ctypes.sizeof(PlaneResources))
+GET_PLANE = iowr(0xB6, ctypes.sizeof(Plane))
+SET_PLANE = iowr(0xB7, ctypes.sizeof(SetPlane))
+ADD_FRAMEBUFFER2 = iowr(0xB8, ctypes.sizeof(AddFramebuffer))
+GET_OBJECT_PROPERTIES = iowr(0xB9, ctypes.sizeof(ObjectProperties))
+ATOMIC = iowr(0xBC, ctypes.sizeof(Atomic))
+CLOSE_FRAMEBUFFER = iowr(0xD0, ctypes.sizeof(CloseFramebuffer))
+
+CLIENT_CAP_UNIVERSAL_PLANES = 2
+CLIENT_CAP_ATOMIC = 3
+OBJECT_CRTC = 0xCCCCCCCC
+OBJECT_PLANE = 0xEEEEEEEE
+PLANE_TYPE_PRIMARY = 1
+FORMAT_XRGB8888 = 0x34325258
+
+libc = ctypes.CDLL(None, use_errno=True)
+libc.ioctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_void_p]
+
+
+def ioctl(fd, request, argument):
+    if libc.ioctl(fd, request, ctypes.byref(argument)) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+def log(message):
+    print(message, file=sys.stderr, flush=True)
+
+
+def ids(count):
+    return (ctypes.c_uint32 * max(count, 1))()
+
+
+def crtc_ids(fd):
+    resources = CardResources()
+    ioctl(fd, GET_RESOURCES, resources)
+    crtcs = ids(resources.count_crtcs)
+    resources = CardResources(crtc_id_ptr=ctypes.addressof(crtcs), count_crtcs=resources.count_crtcs)
+    ioctl(fd, GET_RESOURCES, resources)
+    return [crtcs[index] for index in range(resources.count_crtcs)]
+
+
+def crtc_size(fd, crtc_id):
+    crtc = Crtc(crtc_id=crtc_id)
+    ioctl(fd, GET_CRTC, crtc)
+    return (crtc.mode.hdisplay, crtc.mode.vdisplay) if crtc.mode_valid else None
+
+
+def property_values(fd, object_id, object_type):
+    keys, values = ids(MAX_PROPERTIES), (ctypes.c_uint64 * MAX_PROPERTIES)()
+    query = ObjectProperties(props_ptr=ctypes.addressof(keys), prop_values_ptr=ctypes.addressof(values),
+                             count_props=MAX_PROPERTIES, obj_id=object_id, obj_type=object_type)
+    ioctl(fd, GET_OBJECT_PROPERTIES, query)
+    return {keys[index]: values[index] for index in range(min(query.count_props, MAX_PROPERTIES))}
+
+
+def property_names(fd, object_id, object_type):
+    named = {}
+    for key, value in property_values(fd, object_id, object_type).items():
+        description = Property(prop_id=key)
+        ioctl(fd, GET_PROPERTY, description)
+        named[description.name.decode()] = (key, value)
+    return named
+
+
+def atomic_request(updates):
+    """An atomic ioctl argument with the arrays it points to kept alive beside it."""
+    objects = ids(len(updates))
+    counts = ids(len(updates))
+    keys = ids(sum(len(values) for _, values in updates))
+    values = (ctypes.c_uint64 * len(keys))()
+    position = 0
+    for index, (plane_id, assignments) in enumerate(updates):
+        objects[index], counts[index] = plane_id, len(assignments)
+        for key, value in assignments:
+            keys[position], values[position] = key, value
+            position += 1
+    request = Atomic(count_objs=len(updates), objs_ptr=ctypes.addressof(objects),
+                     count_props_ptr=ctypes.addressof(counts), props_ptr=ctypes.addressof(keys),
+                     prop_values_ptr=ctypes.addressof(values))
+    return request, objects, counts, keys, values
+
+
+class Layout:
+    """Plane and property ids of a card. They do not change while the device exists."""
+
+    def __init__(self, fd):
+        self.crtcs = []
+        for index, crtc_id in enumerate(crtc_ids(fd)):
+            self.crtcs.append((crtc_id, index, property_names(fd, crtc_id, OBJECT_CRTC)["ACTIVE"][0]))
+        resources = PlaneResources()
+        ioctl(fd, GET_PLANE_RESOURCES, resources)
+        planes = ids(resources.count_planes)
+        resources = PlaneResources(plane_id_ptr=ctypes.addressof(planes), count_planes=resources.count_planes)
+        ioctl(fd, GET_PLANE_RESOURCES, resources)
+        self.planes = []
+        for index in range(resources.count_planes):
+            plane = Plane(plane_id=planes[index])
+            ioctl(fd, GET_PLANE, plane)
+            named = property_names(fd, plane.plane_id, OBJECT_PLANE)
+            self.planes.append((plane.plane_id, plane.possible_crtcs, named["type"][1] == PLANE_TYPE_PRIMARY,
+                                {name: key for name, (key, _) in named.items()}))
+
+
+class Escrow:
+    """One compositor's DRM file and the public frame prepared on it."""
+
+    def __init__(self, connection, card, color):
+        self.connection = connection
+        self.card = card
+        self.color = color
+        self.framebuffer = None
+        self.size = (0, 0)
+        self.layout = None
+        self.ready = None
+        self.watched = {}
+        self.deadline = 0
+
+    def prepare(self, width, height):
+        if self.framebuffer and width <= self.size[0] and height <= self.size[1]:
+            return self.framebuffer
+        dumb = CreateDumb(width=width, height=height, bpp=32)
+        ioctl(self.card, CREATE_DUMB, dumb)
+        mapping = MapDumb(handle=dumb.handle)
+        ioctl(self.card, MAP_DUMB, mapping)
+        with mmap.mmap(self.card, dumb.size, mmap.MAP_SHARED, mmap.PROT_WRITE, offset=mapping.offset) as pixels:
+            row = (0xFF000000 | self.color).to_bytes(4, "little") * (dumb.pitch // 4)
+            for line in range(height):
+                pixels[line * dumb.pitch:(line + 1) * dumb.pitch] = row
+        framebuffer = AddFramebuffer(width=width, height=height, pixel_format=FORMAT_XRGB8888)
+        framebuffer.handles[0] = dumb.handle
+        framebuffer.pitches[0] = dumb.pitch
+        ioctl(self.card, ADD_FRAMEBUFFER2, framebuffer)
+        self.framebuffer, self.size = framebuffer.fb_id, (width, height)
+        return self.framebuffer
+
+    def prepare_current(self):
+        """Does the slow work before it is needed.
+
+        The display file must change while its last owner still holds DRM
+        master, and logind drops master within milliseconds of the exit.
+        """
+        crtcs = crtc_ids(self.card)
+        # ACTIVE is visible only to atomic clients. Without it the owner uses
+        # the legacy interface, and setting client caps here would change the
+        # planes it sees, so the layout waits until the owner has gone.
+        if crtcs and "ACTIVE" in property_names(self.card, crtcs[0], OBJECT_CRTC):
+            self.layout = Layout(self.card)
+        sizes = [size for size in (crtc_size(self.card, crtc_id) for crtc_id in crtcs) if size]
+        if sizes:
+            self.prepare(max(size[0] for size in sizes), max(size[1] for size in sizes))
+        self.refresh()
+
+    def plan(self):
+        """Builds the commit for the CRTCs lit now: (framebuffer, primaries, lit, updates) or None."""
+        lit = {}
+        for crtc_id, index, active in self.layout.crtcs:
+            size = crtc_size(self.card, crtc_id)
+            if size and property_values(self.card, crtc_id, OBJECT_CRTC).get(active):
+                lit[crtc_id] = (index, *size)
+        if not lit:
+            return None
+        framebuffer = self.prepare(max(mode[1] for mode in lit.values()), max(mode[2] for mode in lit.values()))
+
+        primaries = {}
+        for crtc_id, (index, _, _) in lit.items():
+            primary = next((plane for plane in self.layout.planes if plane[2] and plane[1] & (1 << index)
+                            and plane[0] not in primaries.values()), None)
+            if not primary:
+                return None
+            primaries[crtc_id] = primary[0]
+
+        updates = []
+        for plane_id, possible, _, keys in self.layout.planes:
+            crtc_id = next((crtc for crtc, primary in primaries.items() if primary == plane_id), None)
+            if crtc_id:
+                _, width, height = lit[crtc_id]
+                values = {"FB_ID": framebuffer, "CRTC_ID": crtc_id, "SRC_X": 0, "SRC_Y": 0,
+                          "SRC_W": width << 16, "SRC_H": height << 16, "CRTC_X": 0, "CRTC_Y": 0,
+                          "CRTC_W": width, "CRTC_H": height}
+                updates.append((plane_id, [(keys[key], value) for key, value in values.items()]))
+            elif any(possible & (1 << index) for index, _, _ in lit.values()):
+                updates.append((plane_id, [(keys["FB_ID"], 0), (keys["CRTC_ID"], 0)]))
+        return framebuffer, primaries, lit, updates, atomic_request(updates)
+
+    def refresh(self):
+        """Keeps the commit ready while the owner lives."""
+        if self.layout:
+            self.ready = self.plan()
+
+    def present(self):
+        """Replaces every lit CRTC's planes with the public color."""
+        # DRM checks master when the ioctl starts, and logind drops it within
+        # milliseconds of the exit, so a prepared commit goes first. Reading
+        # CRTC state now could wait behind the owner's last page flip.
+        planned = self.ready
+        if planned:
+            try:
+                ioctl(self.card, ATOMIC, planned[4][0])
+            except OSError as error:
+                if error.errno in (errno.EACCES, errno.EPERM):
+                    raise
+                planned = None
+        if not planned:
+            if not self.layout:
+                for capability in (CLIENT_CAP_UNIVERSAL_PLANES, CLIENT_CAP_ATOMIC):
+                    ioctl(self.card, SET_CLIENT_CAP, SetClientCap(capability, 1))
+                self.layout = Layout(self.card)
+            planned = self.plan()
+            if not planned:
+                return False
+            try:
+                ioctl(self.card, ATOMIC, planned[4][0])
+            except OSError as error:
+                if error.errno in (errno.EACCES, errno.EPERM):
+                    raise
+                # Some drivers are driven through the legacy interface; it
+                # reaches the same plane state one plane at a time.
+                self.commit_legacy(*planned[:4])
+        # The color stays on screen after this file closes, until the next
+        # compositor replaces it.
+        ioctl(self.card, CLOSE_FRAMEBUFFER, CloseFramebuffer(fb_id=planned[0]))
+        return True
+
+    def hold(self):
+        """Keeps the owner's last frame until the next compositor presents.
+
+        Without master the frame cannot be replaced. Holding the file stops
+        the kernel from removing its framebuffers, so the frame that was
+        already on screen stays there instead of a blank panel, for at most
+        HOLD_SECONDS if no compositor follows.
+        """
+        if not self.layout:
+            for capability in (CLIENT_CAP_UNIVERSAL_PLANES, CLIENT_CAP_ATOMIC):
+                ioctl(self.card, SET_CLIENT_CAP, SetClientCap(capability, 1))
+            self.layout = Layout(self.card)
+        self.watched = {}
+        for crtc_id, index, _ in self.layout.crtcs:
+            for plane_id, possible, primary, _ in self.layout.planes:
+                if primary and possible & (1 << index):
+                    plane = Plane(plane_id=plane_id)
+                    ioctl(self.card, GET_PLANE, plane)
+                    if plane.fb_id and plane.crtc_id == crtc_id:
+                        self.watched[plane_id] = plane.fb_id
+        self.deadline = time.monotonic() + HOLD_SECONDS
+        return bool(self.watched)
+
+    def released(self):
+        if time.monotonic() >= self.deadline:
+            return True
+        for plane_id, framebuffer in self.watched.items():
+            plane = Plane(plane_id=plane_id)
+            ioctl(self.card, GET_PLANE, plane)
+            if plane.fb_id == framebuffer:
+                return False
+        return True
+
+    def commit_legacy(self, framebuffer, primaries, lit, updates):
+        for crtc_id, plane_id in primaries.items():
+            _, width, height = lit[crtc_id]
+            ioctl(self.card, SET_PLANE, SetPlane(plane_id=plane_id, crtc_id=crtc_id, fb_id=framebuffer,
+                                                 crtc_w=width, crtc_h=height, src_w=width << 16, src_h=height << 16))
+        for plane_id, _ in updates:
+            if plane_id not in primaries.values():
+                ioctl(self.card, SET_PLANE, SetPlane(plane_id=plane_id))
+
+    def close(self):
+        os.close(self.card)
+        self.connection.close()
+
+
+def receive(connection, card_device):
+    connection.settimeout(1)
+    try:
+        message, ancillary, _, _ = connection.recvmsg(16, socket.CMSG_SPACE(4))
+    except OSError:
+        return None
+    descriptors = []
+    for level, kind, data in ancillary:
+        if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+            descriptors += [int.from_bytes(data[i:i + 4], sys.byteorder) for i in range(0, len(data) - 3, 4)]
+    if len(descriptors) != 1:
+        for descriptor in descriptors:
+            os.close(descriptor)
+        return None
+    card = descriptors[0]
+    details = os.fstat(card)
+    try:
+        color = int(message.decode("ascii"), 16) if len(message) == COLOR_LENGTH else None
+    except ValueError:
+        color = None
+    # Only the admitted display device is accepted, so a client cannot make the
+    # escrow touch anything other than its own copy of that card.
+    if color is None or not stat.S_ISCHR(details.st_mode) or details.st_rdev != card_device:
+        os.close(card)
+        return None
+    connection.setblocking(False)
+    return Escrow(connection, card, color)
+
+
+def notify_ready():
+    address = os.environ.get("NOTIFY_SOCKET")
+    if not address:
+        return
+    if address.startswith("@"):
+        address = "\0" + address[1:]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_CLOEXEC) as notify:
+        notify.sendto(b"READY=1", address)
+
+
+def main():
+    if len(sys.argv) != 2:
+        log("usage: drm-scanout-escrow CARD")
+        return 2
+    card_device = os.stat(sys.argv[1]).st_rdev
+    if os.major(card_device) != DRM_MAJOR:
+        return 1
+    runtime = os.environ["RUNTIME_DIRECTORY"]
+    path = os.path.join(runtime, "escrow")
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC)
+    listener.bind(path)
+    # Each compositor runs as its session's user and offers only its own file.
+    os.chmod(path, 0o666)
+    listener.listen(MAX_CLIENTS)
+    open(os.path.join(runtime, "active"), "x").close()
+    notify_ready()
+
+    selector = selectors.DefaultSelector()
+    selector.register(listener, selectors.EVENT_READ)
+    escrows = set()
+    held = set()
+    while True:
+        events = selector.select(HOLD_POLL_SECONDS if held else REFRESH_SECONDS)
+        for escrow in list(held):
+            try:
+                done = escrow.released()
+            except OSError:
+                done = True
+            if done:
+                log(f"Released a held frame after {HOLD_SECONDS - max(escrow.deadline - time.monotonic(), 0):.2f} s")
+                held.discard(escrow)
+                escrow.close()
+        if not events and not held:
+            for escrow in escrows:
+                try:
+                    escrow.refresh()
+                except OSError as error:
+                    escrow.ready = None
+                    log(f"Cannot prepare the public frame: {error}")
+        for key, _ in events:
+            if key.fileobj is listener:
+                connection, _ = listener.accept()
+                if len(escrows) >= MAX_CLIENTS:
+                    connection.close()
+                    continue
+                escrow = receive(connection, card_device)
+                if not escrow:
+                    connection.close()
+                    continue
+                try:
+                    escrow.prepare_current()
+                except OSError as error:
+                    log(f"Cannot prepare the public frame: {error}")
+                escrows.add(escrow)
+                selector.register(connection, selectors.EVENT_READ, escrow)
+                continue
+            escrow = key.data
+            try:
+                message = escrow.connection.recv(16)
+            except BlockingIOError:
+                continue
+            except OSError:
+                message = b""
+            if message == b"X":
+                log("A compositor released its display normally")
+            elif not message:
+                started = time.monotonic()
+                try:
+                    shown = escrow.present()
+                    log(f"Presented the public color after a compositor exit: {shown} "
+                        f"({(time.monotonic() - started) * 1000:.1f} ms)")
+                except OSError as error:
+                    log(f"Cannot present the public color after a compositor exit: {error}")
+                    try:
+                        if escrow.hold():
+                            log("Holding the last frame until the next compositor presents")
+                            selector.unregister(escrow.connection)
+                            escrows.discard(escrow)
+                            held.add(escrow)
+                            continue
+                    except OSError as hold_error:
+                        log(f"Cannot hold the last frame: {hold_error}")
+            else:
+                continue
+            selector.unregister(escrow.connection)
+            escrows.discard(escrow)
+            escrow.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

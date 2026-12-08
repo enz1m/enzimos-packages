@@ -25,6 +25,4 @@ esac
 # The render node cannot claim DRM master. Keeping it open prevents DRM's
 # last-close restoration of the fbdev framebuffer between display owners.
 exec 3<"${nodes[0]}"
-: > "${RUNTIME_DIRECTORY:?}/active"
-/usr/bin/systemd-notify --ready
-exec /usr/bin/sleep infinity
+exec /usr/lib/enzimos-desktop/drm-scanout-escrow "${cards[0]}"
