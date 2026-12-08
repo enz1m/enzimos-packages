@@ -434,6 +434,7 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
     }
     let light_bar = Arc::new(light_bar::LightBar::for_bar(
         std::fs::File::open(&ec).unwrap(),
+        u8::MAX,
     ));
     api.light_bar = Some(Arc::clone(&light_bar));
     let jobs = std::sync::Arc::clone(&api.jobs);
