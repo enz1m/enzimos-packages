@@ -1,9 +1,0 @@
-# SPDX-License-Identifier: MIT
-[Unit]
-Description=Schedule optional AI acceleration after system setup
-RequiresMountsFor=/var/lib/enzimos-control
-ConditionPathExists=|/etc/enzimos/ai-components-first-boot.json
-ConditionPathExists=|/var/lib/enzimos-control/ai-components-first-boot.json
-
-[Timer]
-OnBootSec=45s
