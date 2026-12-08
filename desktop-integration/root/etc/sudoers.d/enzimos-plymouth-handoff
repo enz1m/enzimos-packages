@@ -1,0 +1,1 @@
+greeter ALL=(root) NOPASSWD: /usr/bin/plymouth quit
