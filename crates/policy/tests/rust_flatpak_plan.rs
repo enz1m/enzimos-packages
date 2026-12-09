@@ -50,3 +50,19 @@ fn actual_public_flathub_export_is_accepted_but_signing_and_routing_overrides_re
         );
     }
 }
+
+#[test]
+fn offline_media_admits_the_default_enzimos_apps_and_refuses_others() {
+    let apps = "org.enzimos.Calculator\nio.github.enzui.TaskManager\nio.github.enzui.Video\n";
+    let declared = serde_json::json!([
+        "org.enzimos.Calculator",
+        "io.github.enzui.TaskManager",
+        "io.github.enzui.Video"
+    ]);
+    assert_eq!(
+        plan::applications(Source::Enzimos, apps.as_bytes(), &declared).unwrap(),
+        ["org.enzimos.Calculator", "io.github.enzui.TaskManager", "io.github.enzui.Video"]
+    );
+    let foreign = serde_json::json!(["io.github.enzui.Foreign"]);
+    assert!(plan::applications(Source::Enzimos, b"io.github.enzui.Foreign\n", &foreign).is_err());
+}
