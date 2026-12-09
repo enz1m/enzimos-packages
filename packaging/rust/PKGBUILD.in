@@ -16,7 +16,7 @@ sha256sums=('@RUNTIME_SHA256@' '@LICENSE_SHA256@')
 package() {
   local glibc
   glibc=$(pacman -Q glibc)
-  depends+=("glibc=${glibc#* }")
+  depends+=("glibc>=${glibc#* }")
   cp -r --preserve=mode,timestamps --no-preserve=ownership "$srcdir/runtime/." "$pkgdir/"
   install -d "$pkgdir/usr/lib/systemd/system/"{multi-user.target.wants,timers.target.wants,sockets.target.wants}
   ln -s ../enzimos-keyring-reconcile.path "$pkgdir/usr/lib/systemd/system/multi-user.target.wants/"
