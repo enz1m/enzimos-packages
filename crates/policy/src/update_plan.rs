@@ -2,7 +2,8 @@
 //! A fresh native apply plan measures actual Root inputs under the operation lock.
 use crate::{
     authority_identity, boot_entries, boot_options, boot_volume::Volume, catalog, generation_stage,
-    identity, operation, root_rebind_boot, transition_idle::Snapshot, update_cohort_root::Admitted,
+    identity, kernel_arguments, operation, root_rebind_boot, transition_idle::Snapshot,
+    update_cohort_root::Admitted,
 };
 use enzimos_platform::{Error, Result, files, json, require};
 use serde_json::{Value, json as value};
@@ -47,25 +48,30 @@ pub(crate) fn options(body: &str, root: &str) -> Result<String> {
         body.len() <= 65536 && !body.contains('\0'),
         "actual kernel options bound",
     )?;
-    let mut words = Vec::new();
     let mut generation = 0;
-    for word in body.split_whitespace() {
+    for argument in kernel_arguments::arguments(body) {
+        let key = argument.key().filter(|_| argument.parameter);
         require(
-            !word.starts_with("init=")
-                && !word.starts_with("rdinit=")
-                && !word.starts_with("enzimos.staged=")
-                && !word.starts_with("enzimos.run=")
-                && !word.starts_with("enzimos.recovery="),
+            !matches!(
+                key,
+                Some("init" | "rdinit" | "enzimos.staged" | "enzimos.run" | "enzimos.recovery")
+            ),
             "live update requires regular installed boot",
         )?;
-        if let Some(marker) = word.strip_prefix("enzimos.generation=") {
+        if let Some(("enzimos.generation", marker)) =
+            argument.key_value().filter(|_| argument.parameter)
+        {
             identity::safe_id(marker)?;
             generation += 1;
-        } else {
-            words.push(word);
         }
     }
-    let result = words.join(" ");
+    let result = kernel_arguments::edit(body, |argument| {
+        if argument.key() == Some("enzimos.generation") {
+            kernel_arguments::Edit::Drop
+        } else {
+            kernel_arguments::Edit::Keep
+        }
+    });
     require(
         generation <= 1
             && result.len() <= 4096

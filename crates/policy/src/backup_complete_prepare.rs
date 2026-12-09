@@ -283,6 +283,7 @@ pub fn prepare_locked(
         boot_uuid,
         luks_uuid,
         false,
+        crate::display_handoff::supported(Path::new(crate::display_handoff::DRM)),
     )?;
     require(
         enzimos_platform::json::object(&fresh["storage"])?

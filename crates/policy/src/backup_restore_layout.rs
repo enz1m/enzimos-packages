@@ -9,6 +9,7 @@ pub(crate) fn layout(
     boot: &str,
     luks: Option<&str>,
     diagnostic: bool,
+    display_handoff: bool,
 ) -> Result<Value> {
     crate::identity::uuid(filesystem)?;
     require(
@@ -42,7 +43,49 @@ pub(crate) fn layout(
     if diagnostic {
         options.push_str(" console=ttyS0,115200");
     }
+    let options = crate::display_handoff::options(&options, display_handoff);
     Ok(
         json!({"schema":1,"storage":storage,"fstab":fstab,"crypttab":crypttab,"boot_options":options,"authority_replayed":false,"automatic_backup_enabled":false}),
     )
+}
+
+/// Whether the prepared stage chose the display handoff for this hardware.
+pub(crate) fn display_handoff(layout: &Value) -> bool {
+    layout["boot_options"]
+        .as_str()
+        .is_some_and(crate::display_handoff::present)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::display_handoff::OPTION;
+    const FS: &str = "0f2c3d4e-5a6b-4c7d-8e9f-0a1b2c3d4e5f";
+
+    fn options(layout: &Value) -> &str {
+        layout["boot_options"].as_str().unwrap()
+    }
+
+    #[test]
+    fn the_handoff_option_follows_the_restore_hardware() {
+        let with = layout(FS, "ABCD-1234", None, false, true).unwrap();
+        let without = layout(FS, "ABCD-1234", None, false, false).unwrap();
+        assert_eq!(options(&with).matches(OPTION).count(), 1);
+        assert!(!options(&without).contains("fbcon="));
+        assert_eq!(options(&with), format!("{} {OPTION}", options(&without)));
+        assert_eq!(with["fstab"], without["fstab"]);
+    }
+
+    #[test]
+    fn publication_rebuilds_the_prepared_layout() {
+        for chosen in [true, false] {
+            let prepared = layout(FS, "ABCD-1234", Some(FS), false, chosen).unwrap();
+            let handoff = display_handoff(&prepared);
+            assert_eq!(handoff, chosen);
+            assert_eq!(
+                layout(FS, "ABCD-1234", Some(FS), false, handoff).unwrap(),
+                prepared
+            );
+        }
+    }
 }

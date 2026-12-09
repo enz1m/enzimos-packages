@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Bounded Settings projection of the live update ledger and dated restore points.
 use super::{CURRENT, LIMIT, State, boot, pending, worker};
-use crate::operation;
+use crate::{kernel_arguments, operation};
 use enzimos_platform::{Result, files, json};
 use serde_json::{Value, json as value};
 use std::path::Path;
@@ -65,32 +65,28 @@ fn review(state: &State, records: &[Value]) -> Result<Value> {
     )
 }
 
-fn kernel_args() -> Vec<String> {
+fn kernel_args() -> String {
     files::read_kernel(Path::new("/proc/cmdline"), 65536)
         .ok()
         .and_then(|bytes| String::from_utf8(bytes).ok())
-        .map(|text| text.split_whitespace().map(str::to_owned).collect())
         .unwrap_or_default()
 }
 
-fn previewing(args: &[String], record: &Value) -> bool {
+fn previewing(args: &str, record: &Value) -> bool {
     let Some(id) = record["snapshot"]["id"].as_u64() else {
         return false;
     };
-    args.iter().any(|word| word == "enzimos.live-preview=1")
-        && args.iter().any(|word| {
-            word.strip_prefix("rootflags=").is_some_and(|flags| {
-                flags
-                    .split(',')
-                    .any(|flag| flag == format!("subvolid={id}"))
-            })
-        })
+    let root = format!("subvolid={id}");
+    kernel_arguments::values(args, "enzimos.live-preview").contains(&"1")
+        && kernel_arguments::values(args, "rootflags")
+            .iter()
+            .any(|flags| flags.split(',').any(|flag| flag == root))
 }
 
-fn restored_as(args: &[String]) -> Option<String> {
-    args.iter()
-        .find_map(|word| word.strip_prefix("enzimos.live-restored="))
-        .map(str::to_owned)
+fn restored_as(args: &str) -> Option<String> {
+    kernel_arguments::values(args, "enzimos.live-restored")
+        .first()
+        .map(|id| (*id).to_owned())
 }
 
 fn point(record: &Value, state: &str, interrupted: bool) -> Value {
@@ -213,7 +209,7 @@ pub(super) fn settings() -> Result<Value> {
             "adoption":{"state":"deferred","reason":"previous-update-unfinished"}}));
     }
     let args = kernel_args();
-    let preview = args.iter().any(|word| word == "enzimos.live-preview=1");
+    let preview = kernel_arguments::values(&args, "enzimos.live-preview").contains(&"1");
     let status = super::status()?;
     let Some(state) = State::optional()? else {
         return Ok(
@@ -347,15 +343,21 @@ mod tests {
 
     #[test]
     fn preview_matches_only_its_snapshot() {
-        let args = [
-            "ro",
-            "rootflags=compress=zstd,subvolid=301",
-            "enzimos.live-preview=1",
-        ]
-        .map(str::to_owned);
-        assert!(previewing(&args, &value!({"snapshot":{"id":301}})));
-        assert!(!previewing(&args, &value!({"snapshot":{"id":30}})));
-        assert!(!previewing(&args[..2], &value!({"snapshot":{"id":301}})));
+        let args = "ro rootflags=compress=zstd,subvolid=301 enzimos.live-preview=1\n";
+        assert!(previewing(args, &value!({"snapshot":{"id":301}})));
+        assert!(!previewing(args, &value!({"snapshot":{"id":30}})));
+        assert!(!previewing(
+            "ro rootflags=compress=zstd,subvolid=301",
+            &value!({"snapshot":{"id":301}})
+        ));
+        assert!(!previewing(
+            "rootflags=subvolid=301 -- enzimos.live-preview=1",
+            &value!({"snapshot":{"id":301}})
+        ));
+        assert_eq!(
+            restored_as("a=\"enzimos.live-restored=x\" enzimos.live-restored=y\n").as_deref(),
+            Some("y")
+        );
     }
 
     #[test]

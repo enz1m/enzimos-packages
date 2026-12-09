@@ -87,6 +87,7 @@ pub fn publish_locked(lock: &files::Lock, stage_uuid: &str) -> Result<Value> {
                 &uuid,
                 luks,
                 false,
+                crate::backup_restore_layout::display_handoff(&layout),
             )?,
         "complete layout differs from closed fresh configuration",
     )?;

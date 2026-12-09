@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Restore a dated immutable predecessor through a separately confirmed boot.
 use super::{LIMIT, State, boot, field, inventory_digest};
-use crate::{operation, storage_runtime, subvolume};
+use crate::{kernel_arguments, operation, storage_runtime, subvolume};
 use enzimos_platform::{Error, Result, files, json, require};
 use serde_json::{Value, json as value};
 use std::{
@@ -31,10 +31,13 @@ pub(super) fn trial_running(state: &State) -> Result<bool> {
     if record["phase"] != "boot-ready" {
         return Ok(false);
     }
-    let marker = format!("enzimos.live-restored={}", field(&record, "id")?);
-    Ok(files::read_kernel(Path::new("/proc/cmdline"), 65536)?
-        .split(|byte| byte.is_ascii_whitespace())
-        .any(|word| word == marker.as_bytes()))
+    let id = field(&record, "id")?;
+    let command = files::read_kernel(Path::new("/proc/cmdline"), 65536)?;
+    Ok(kernel_arguments::values(
+        kernel_arguments::running(&command)?,
+        "enzimos.live-restored",
+    )
+    .contains(&id))
 }
 
 pub(super) fn point(state: &State, id: &str) -> Result<(Value, File)> {
@@ -205,15 +208,13 @@ pub(super) fn confirm(id: &str) -> Result<Value> {
     let root = guard.root_descriptor()?;
     let (observed, readonly) = subvolume::observe(root.as_fd(), id)?;
     let command = files::read_kernel(Path::new("/proc/cmdline"), 65536)?;
-    let marker = format!("enzimos.live-restored={id}");
+    let command = kernel_arguments::running(&command)?;
     require(
         !readonly
             && observed == record["root"]
             && guard.configuration["root_subvol"] == id
             && inventory_digest(root)? == record["inventory"]
-            && command
-                .split(|byte| byte.is_ascii_whitespace())
-                .any(|word| word == marker.as_bytes()),
+            && kernel_arguments::values(command, "enzimos.live-restored").contains(&id),
         "running root is not the verified restore clone",
     )?;
     let kernel = crate::namespaces::kernel_release()?;

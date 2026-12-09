@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Kernel command line options that bind a root subvolume and enzimOS markers.
 use crate::identity::safe_id;
+use crate::kernel_arguments::{self, Edit};
 use enzimos_platform::{Error, Result, require};
 /// Kernel options `options` bound to root `subvolume`.
 ///
@@ -10,45 +11,48 @@ use enzimos_platform::{Error, Result, require};
 pub fn root_options(options: &str, subvolume: &str) -> Result<String> {
     safe_id(subvolume)?;
     require(
-        options.len() <= 4096 && !options.chars().any(char::is_control),
+        options.len() <= 4096 && !options.chars().any(|c| c.is_control() && c != '\t'),
         "invalid root boot options",
     )?;
-    let mut found = 0;
-    let mut words = Vec::new();
-    for word in options.split_whitespace() {
-        if let Some(flags) = word.strip_prefix("rootflags=") {
-            found += 1;
-            let mut flags = flags
-                .split(',')
-                .filter(|s| !s.starts_with("subvol=") && !s.starts_with("subvolid="))
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            require(
-                flags.iter().all(|s| !s.is_empty()),
-                "empty root mount option",
-            )?;
-            flags.push(format!("subvol={subvolume}"));
-            words.push(format!("rootflags={}", flags.join(",")));
-        } else {
-            words.push(word.to_owned());
-        }
-    }
+    let found = kernel_arguments::arguments(options)
+        .iter()
+        .filter(|argument| argument.parameter && argument.key() == Some("rootflags"))
+        .count();
     require(found == 1, "one explicit rootflags value required")?;
-    Ok(words.join(" "))
+    let mut bound = false;
+    let mut empty = false;
+    let result = kernel_arguments::edit(options, |argument| {
+        let Some(("rootflags", Some(flags), quoting)) = argument.parts() else {
+            return Edit::Keep;
+        };
+        bound = true;
+        let mut flags = flags
+            .split(',')
+            .filter(|s| !s.starts_with("subvol=") && !s.starts_with("subvolid="))
+            .collect::<Vec<_>>();
+        empty |= flags.iter().any(|s| s.is_empty());
+        let root = format!("subvol={subvolume}");
+        flags.push(&root);
+        Edit::Replace(quoting.write("rootflags", &flags.join(",")))
+    });
+    require(!empty, "empty root mount option")?;
+    require(bound, "one explicit rootflags value required")?;
+    Ok(result)
 }
 pub(crate) fn generation_options(options: &str, generation: &str) -> Result<String> {
     safe_id(generation)?;
     require(
-        options.len() <= 4096 && !options.chars().any(char::is_control),
+        options.len() <= 4096 && !options.chars().any(|c| c.is_control() && c != '\t'),
         "invalid boot options",
     )?;
-    let mut words = options
-        .split_whitespace()
-        .filter(|w| !w.starts_with("enzimos.generation="))
-        .collect::<Vec<_>>();
-    let marker = format!("enzimos.generation={generation}");
-    words.push(&marker);
-    Ok(words.join(" "))
+    let kept = kernel_arguments::edit(options, |argument| {
+        if argument.key() == Some("enzimos.generation") {
+            Edit::Drop
+        } else {
+            Edit::Keep
+        }
+    });
+    kernel_arguments::append(&kept, &format!("enzimos.generation={generation}"))
 }
 /// The root subvolume named by `options`.
 ///
@@ -56,9 +60,13 @@ pub(crate) fn generation_options(options: &str, generation: &str) -> Result<Stri
 ///
 /// Fails without exactly one named root subvolume.
 pub fn subvolume_from_options(options: &str) -> Result<String> {
-    let values = options
-        .split_whitespace()
-        .filter_map(|word| word.strip_prefix("rootflags="))
+    let values = kernel_arguments::arguments(options)
+        .into_iter()
+        .filter(|argument| argument.parameter)
+        .filter_map(|argument| match argument.key_value() {
+            Some(("rootflags", flags)) => Some(flags),
+            _ => None,
+        })
         .collect::<Vec<_>>();
     require(values.len() == 1, "one explicit rootflags value required")?;
     let flags = values[0].split(',').collect::<Vec<_>>();
@@ -84,10 +92,11 @@ pub fn marker(cmdline: &str, key: &str) -> Result<String> {
             && matches!(key, "enzimos.generation" | "enzimos.staged" | "enzimos.run"),
         "boot marker key/bound",
     )?;
-    let prefix = format!("{key}=");
-    let found = cmdline
-        .split_whitespace()
-        .filter_map(|s| s.strip_prefix(&prefix))
+    let found = kernel_arguments::arguments(cmdline)
+        .iter()
+        .filter(|argument| argument.parameter)
+        .filter_map(|argument| argument.key_value().filter(|(k, _)| *k == key))
+        .map(|(_, value)| value)
         .collect::<Vec<_>>();
     if found.len() != 1 {
         return Err(Error("one actual boot marker required".into()));

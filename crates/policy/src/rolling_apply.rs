@@ -3,7 +3,8 @@
 use crate::{
     boot_entries, boot_options,
     boot_volume::Volume,
-    catalog, fallback, generation_publish_runtime, generation_stage, migration, operation,
+    catalog, fallback, generation_publish_runtime, generation_stage, kernel_arguments, migration,
+    operation,
     rolling_update::{self, Check, DESKTOP, MIGRATION_TRANSACTION, Source, TRANSACTION},
     root_rebind_boot,
     storage_runtime::{Guard, TopMount},
@@ -745,13 +746,14 @@ fn retain_predecessor(
     let (root_identity, readonly) = subvolume::observe(live.as_fd(), root_name)?;
     require(!readonly, "running root is read-only")?;
     let command = files::read_kernel(Path::new("/proc/cmdline"), 65536)?;
-    let command = std::str::from_utf8(&command)
-        .map_err(|_| Error("running kernel options encoding".into()))?;
-    let options = update_plan::options(command, root_name)?
-        .split_whitespace()
-        .filter(|word| !word.starts_with("initrd="))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let command = kernel_arguments::running(&command)?;
+    let options = kernel_arguments::edit(&update_plan::options(command, root_name)?, |argument| {
+        if argument.key() == Some("initrd") {
+            kernel_arguments::Edit::Drop
+        } else {
+            kernel_arguments::Edit::Keep
+        }
+    });
     let kernels = update_plan::installed_kernels()?;
     let volume = Volume::observe()?;
     let catalog = catalog::Transaction::begin()?;
@@ -761,9 +763,9 @@ fn retain_predecessor(
             <= crate::update_resources::BOOT_GENERATIONS,
         "boot generation retention requires review",
     )?;
-    let (prefix, expected) = if command
-        .split_whitespace()
-        .any(|word| word.starts_with("enzimos.generation="))
+    let (prefix, expected) = if kernel_arguments::arguments(command)
+        .iter()
+        .any(|argument| argument.parameter && argument.key() == Some("enzimos.generation"))
     {
         let generation = boot_options::marker(command, "enzimos.generation")?;
         let record = &catalog.data["generations"][&generation];
@@ -1099,17 +1101,10 @@ impl PreparedGeneration {
         checkpoint()?;
         let bytes = files::read_kernel(Path::new("/proc/cmdline"), 65536)?;
         let live = update_plan::options(
-            std::str::from_utf8(&bytes)
-                .map_err(|_| Error("running kernel options encoding".into()))?,
+            kernel_arguments::running(&bytes)?,
             text(&guard.configuration, "root_subvol")?,
         )?;
-        let with_panic_reboot = live
-            .split_whitespace()
-            .filter(|word| !word.starts_with("panic=") && !word.starts_with("initrd="))
-            .collect::<Vec<_>>()
-            .join(" ")
-            + " panic=10";
-        let bound = boot_options::root_options(&with_panic_reboot, name)?;
+        let bound = generation_options(&live, name)?;
         let options =
             crate::secure_pcr::rotated_options(&bound, || crate::disk_unlock::tpm_enrolled(guard))?;
         if options != bound {
@@ -1117,6 +1112,7 @@ impl PreparedGeneration {
                 "rolling update {id}: the new generation binds a rotated RSA 2048 TPM policy key"
             );
         }
+        let options = crate::display_handoff::for_running_system(&options);
         checkpoint()?;
         let identity = value!({"path":name,"id":self.root["id"],"uuid":self.root["uuid"],
         "ownership":"not-established"});
@@ -1341,6 +1337,23 @@ pub fn apply(
     )
 }
 
+/// Options for a new generation `name` from the running ones: reboot ten
+/// seconds after a panic and bind the new root. Whole parameters change; every
+/// other byte is kept.
+fn generation_options(live: &str, name: &str) -> Result<String> {
+    let with_panic_reboot = kernel_arguments::append(
+        &kernel_arguments::edit(live, |argument| {
+            if matches!(argument.key(), Some("panic" | "initrd")) {
+                kernel_arguments::Edit::Drop
+            } else {
+                kernel_arguments::Edit::Keep
+            }
+        }),
+        "panic=10",
+    )?;
+    boot_options::root_options(&with_panic_reboot, name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1452,5 +1465,33 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn new_generation_options_keep_quoted_owner_values_and_spacing() {
+        use crate::display_handoff::{OPTION, options};
+        let owner = format!(r#"audit="keep  panic=20 initrd=literal {OPTION} text""#);
+        let running = format!(
+            "root=x rootflags=subvol=enzimos-root  {owner}\tquiet initrd=/a panic=30 enzimos.generation=g1\n"
+        );
+        let live = update_plan::options(
+            kernel_arguments::running(running.as_bytes()).unwrap(),
+            "enzimos-root",
+        )
+        .unwrap();
+        assert_eq!(
+            live,
+            format!("root=x rootflags=subvol=enzimos-root  {owner}\tquiet initrd=/a panic=30")
+        );
+        let bound = generation_options(&live, "enzimos-new").unwrap();
+        assert_eq!(
+            bound,
+            format!("root=x rootflags=subvol=enzimos-new  {owner}\tquiet panic=10")
+        );
+        assert_eq!(options(&bound, false), bound);
+        assert_eq!(options(&bound, true), format!("{bound} {OPTION}"));
+        assert_eq!(options(&options(&bound, true), false), bound);
+        let open = "root=x rootflags=subvol=enzimos-root audit=\"open";
+        assert!(generation_options(open, "enzimos-new").is_err());
     }
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Boot publication for the live transaction, before the ALPM writer is admitted.
+use crate::kernel_arguments::{self, Edit};
 use crate::{
     boot_entries, boot_volume::Volume, loader_default, operation, recovery_activation_runtime,
     recovery_boot, root_rebind_boot, signed_entry, update_plan, update_resources,
@@ -42,57 +43,43 @@ pub(super) fn reference_texts(volume: &Volume) -> Result<crate::root_rebind_plan
 
 fn current_options() -> Result<String> {
     let command = files::read_kernel(Path::new("/proc/cmdline"), 65536)?;
-    let command =
-        std::str::from_utf8(&command).map_err(|_| Error("kernel options encoding".into()))?;
+    let command = kernel_arguments::running(&command)?;
     let root = crate::boot_options::subvolume_from_options(command)?;
-    Ok(update_plan::options(command, &root)?
-        .split_whitespace()
-        .filter(|word| {
-            !word.starts_with("initrd=")
-                && !word.starts_with("BOOT_IMAGE=")
-                && !word.starts_with("enzimos.live-restored=")
-        })
-        .collect::<Vec<_>>()
-        .join(" "))
+    Ok(kernel_arguments::edit(
+        &update_plan::options(command, &root)?,
+        |argument| match argument.key() {
+            Some("initrd" | "BOOT_IMAGE" | "enzimos.live-restored") => Edit::Drop,
+            _ => Edit::Keep,
+        },
+    ))
 }
 
-fn preview_options(options: &str, snapshot_id: u64) -> String {
-    let mut words = options
-        .split_whitespace()
-        .filter_map(|word| {
-            if let Some(flags) = word.strip_prefix("rootflags=") {
-                let flags = flags
-                    .split(',')
-                    .filter(|flag| !flag.starts_with("subvol="))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                Some(if flags.is_empty() {
-                    format!("rootflags=subvolid={snapshot_id}")
-                } else {
-                    format!("rootflags={flags},subvolid={snapshot_id}")
-                })
-            } else if matches!(word, "rw" | "ro")
-                || word.starts_with("resume=")
-                || word.starts_with("resume_offset=")
-            {
-                None
-            } else {
-                Some(word.to_owned())
-            }
-        })
-        .collect::<Vec<_>>();
-    words.extend(
-        [
-            "ro",
-            "enzimos.live-preview=1",
-            "fstab=no",
-            "rd.systemd.gpt_auto=no",
-            "systemd.gpt_auto=no",
-            "noresume",
-        ]
-        .map(str::to_owned),
-    );
-    words.join(" ")
+// The preview's own parameters go last before any arguments for init.
+fn preview_options(options: &str, snapshot_id: u64) -> Result<String> {
+    let mut preview = kernel_arguments::edit(options, |argument| match argument.parts() {
+        Some(("rootflags", Some(flags), quoting)) => {
+            let mut flags = flags
+                .split(',')
+                .filter(|flag| !flag.starts_with("subvol=") && !flag.starts_with("subvolid="))
+                .collect::<Vec<_>>();
+            let root = format!("subvolid={snapshot_id}");
+            flags.push(&root);
+            Edit::Replace(quoting.write("rootflags", &flags.join(",")))
+        }
+        Some(("rw" | "ro", None, _) | ("resume" | "resume_offset", Some(_), _)) => Edit::Drop,
+        _ => Edit::Keep,
+    });
+    for argument in [
+        "ro",
+        "enzimos.live-preview=1",
+        "fstab=no",
+        "rd.systemd.gpt_auto=no",
+        "systemd.gpt_auto=no",
+        "noresume",
+    ] {
+        preview = kernel_arguments::append(&preview, argument)?;
+    }
+    Ok(preview)
 }
 
 fn boot_next_absent() -> Result<()> {
@@ -646,7 +633,7 @@ pub(super) fn publish_staged(record: &Value, stage: &Stage, lock: &files::Lock) 
     let options = preview_options(
         super::field(intent, "options")?,
         json::unsigned(&record["snapshot"]["id"])?,
-    );
+    )?;
     let relative = format!("enzimos/live-restore/{id}");
     let mut artifacts =
         stage.install(&volume, "enzimos/live-restore", id, reserve(record)?, lock)?;
@@ -835,8 +822,11 @@ pub(super) fn publish_clone(record: &Value, point: &Value, lock: &files::Lock) -
         "restore clone ESP changed",
     )?;
     verify(point)?;
-    let options = crate::boot_options::root_options(super::field(&point["boot"], "options")?, id)?
-        + &format!(" enzimos.live-restored={id}");
+    let options = kernel_arguments::append(
+        &crate::boot_options::root_options(super::field(&point["boot"], "options")?, id)?,
+        &format!("enzimos.live-restored={id}"),
+    )?;
+    let options = crate::display_handoff::for_running_system(&options);
     let relative = format!("/enzimos/live-restore/{point_id}");
     let mut artifacts = value!({});
     let mut entries = value!({});
@@ -921,9 +911,9 @@ fn running_generation() -> Result<Option<String>> {
     let command = files::read_kernel(Path::new("/proc/cmdline"), 65536)?;
     let command =
         std::str::from_utf8(&command).map_err(|_| Error("kernel options encoding".into()))?;
-    if !command
-        .split_whitespace()
-        .any(|word| word.starts_with("enzimos.generation="))
+    if !kernel_arguments::arguments(command)
+        .iter()
+        .any(|argument| argument.parameter && argument.key() == Some("enzimos.generation"))
     {
         return Ok(None);
     }
@@ -1116,6 +1106,7 @@ pub(super) fn publish_live(
         let options = crate::secure_pcr::rotated_options(super::field(anchor, "options")?, || {
             crate::disk_unlock::tpm_enrolled(&crate::storage_runtime::Guard::observe()?)
         })?;
+        let options = crate::display_handoff::for_running_system(&options);
         let kernel = format!("{relative}/vmlinuz-{flavor}");
         let initrd = format!("{relative}/initramfs-{flavor}.img");
         if uefi {
@@ -1347,7 +1338,8 @@ mod tests {
         let options = preview_options(
             "root=UUID=example rootflags=subvol=enzimos-root,compress=zstd rw resume=/dev/swap enzimos.tpm-policy=example",
             256,
-        );
+        )
+        .unwrap();
         assert!(options.contains("rootflags=compress=zstd,subvolid=256"));
         assert!(options.contains("enzimos.tpm-policy=example"));
         assert!(options.contains(" ro enzimos.live-preview=1 fstab=no"));

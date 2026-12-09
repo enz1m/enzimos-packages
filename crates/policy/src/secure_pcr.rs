@@ -217,23 +217,26 @@ fn rotation_needed(
 }
 
 fn replace_binding(options: &str, binding: &str) -> String {
-    options
-        .split_whitespace()
-        .map(|word| {
-            if word.starts_with(MARKER) {
-                binding
-            } else {
-                word
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    crate::kernel_arguments::edit(options, |argument| {
+        if argument.key() == MARKER.strip_suffix('=') {
+            crate::kernel_arguments::Edit::Replace(binding.to_owned())
+        } else {
+            crate::kernel_arguments::Edit::Keep
+        }
+    })
 }
 
 fn policy_hash(options: &str) -> Result<Option<&str>> {
-    let mut markers = options
-        .split_whitespace()
-        .filter_map(|word| word.strip_prefix(MARKER));
+    let arguments = crate::kernel_arguments::arguments(options);
+    let mut markers = arguments
+        .iter()
+        .filter(|argument| argument.parameter)
+        .filter_map(|argument| {
+            argument
+                .key_value()
+                .filter(|(key, _)| Some(*key) == MARKER.strip_suffix('='))
+                .map(|(_, value)| value)
+        });
     let hash = markers.next();
     require(
         markers.next().is_none(),
