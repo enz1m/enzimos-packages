@@ -115,6 +115,13 @@ fn run() -> Result<()> {
             }
             require(reply.body == b"y", "credential-rejected")
         }
+        "check" => {
+            // Automatic login skips sign-in only when this boot can release the credential.
+            let _transaction = environment.transaction()?;
+            let account = environment.account(uid)?;
+            environment.unseal(&account)?;
+            report("sealed")
+        }
         "enable" => {
             let _transaction = environment.transaction()?;
             let account = environment.account(uid)?;
@@ -279,7 +286,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) if error.0 == "usage" => {
             eprintln!(
-                "usage: enzimos-keyring-unlock enroll|deliver --uid UID | forget|enable|disable|status --uid UID | prune"
+                "usage: enzimos-keyring-unlock enroll|deliver --uid UID | forget|enable|disable|check|status --uid UID | prune"
             );
             ExitCode::from(2)
         }

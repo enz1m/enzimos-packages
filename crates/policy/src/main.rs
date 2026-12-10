@@ -77,7 +77,7 @@ fn run(args: &[String]) -> Result<Value> {
             "status" | "create-key" | "enroll-db" | "enable" | "abandon" | "recovery-entries",
         ) => &[],
         ("secure-boot", "build-uki") => &["kernel", "initrd", "options", "destination"],
-        ("disk-unlock", "status") => &[],
+        ("disk-unlock", "status" | "boot") => &[],
         ("disk-unlock", "set") => &["mode"],
         ("deferred", "status" | "resume") => &[],
         ("maintenance", "trim" | "scrub") => &[],
@@ -146,11 +146,14 @@ fn run(args: &[String]) -> Result<Value> {
         if action == "status" {
             return enzimos_policy::disk_unlock::status();
         }
+        if action == "boot" {
+            return enzimos_policy::disk_unlock::boot_unlock();
+        }
         use std::io::Read as _;
         let mut secret = zeroize::Zeroizing::new(Vec::new());
         std::io::stdin().take(1024).read_to_end(&mut secret)?;
         require(secret.len() < 1024, "disk unlock input bound")?;
-        return enzimos_policy::disk_unlock::set_mode(&options["mode"], &secret, &mut || {
+        return enzimos_policy::disk_unlock::set_mode(&options["mode"], &secret, None, &mut || {
             operation::root_only()
         });
     }

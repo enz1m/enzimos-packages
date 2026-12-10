@@ -12,15 +12,20 @@ the Secret Service bus name. oo7 handles migration of existing keyrings and
 updates matching keyrings on password changes. A password reset without the
 previous password leaves the old keyring encrypted.
 
-With separate consent, a password sign-in derives the file encryption key for
-the existing Login collection. An enrolled fingerprint can release that key
-to a non-dumpable oo7 process in the registered graphical session through an
-inherited descriptor. The key unlocks only the Login collection and leaves
-the password-based file format intact. An empty collection offers no item
-with which to validate the key and stays eligible for password enrollment
-after it has an item. Secret Service remains shared by sessions of the same
-UID. A Login collection rekey asks the system socket to discard the sealed
-credential for the authenticated peer UID.
+With consent, from the fingerprint keyring setting or from automatic login
+after a TPM-only disk unlock, a password sign-in derives the file encryption key for
+the Login collection, writing a new account's collection to disk first. The
+sealed credential is that key followed by an HMAC under it of the
+collection's salt and iteration count. An enrolled fingerprint, or automatic
+login after a TPM-only disk unlock, can release the credential to a
+non-dumpable oo7 process in the account's seat0 session through an inherited
+descriptor. oo7 checks the HMAC against the collection file, so a recreated or
+rekeyed collection refuses an old credential even before it holds an item.
+Items, when present, also authenticate the key. The key unlocks only the
+Login collection and leaves the password-based file format intact. Secret
+Service remains shared by sessions of the same UID. A Login collection rekey
+asks the system socket to discard the sealed credential for the authenticated
+peer UID.
 
 An expired password is changed at login before the user's session exists, so
 the PAM module keeps that change on the PAM handle. When the session opens, the

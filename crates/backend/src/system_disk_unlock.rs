@@ -48,6 +48,7 @@ impl<P: Provider> Api<P> {
         let descriptor = call
             .descriptor
             .ok_or_else(|| Error("wire-signature".into()))?;
+        let owner = grant.peer.uid;
         let alive = Alive(Arc::new(AtomicBool::new(true)));
         let active = Arc::clone(&alive.0);
         let authority = self.authority.clone();
@@ -61,7 +62,7 @@ impl<P: Provider> Api<P> {
             checkpoint()?;
             let secret =
                 zeroize::Zeroizing::new(memfile::read_sealed(&descriptor, 1023, grant.peer.uid)?);
-            enzimos_policy::disk_unlock::set_mode(&mode, &secret, &mut checkpoint)
+            enzimos_policy::disk_unlock::set_mode(&mode, &secret, Some(owner), &mut checkpoint)
         })
         .await
         .map_err(|_| Error("backend-result-unknown-do-not-retry-automatically".into()))??;

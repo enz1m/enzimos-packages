@@ -4,7 +4,7 @@ use crate::{
     boot_entries, boot_volume::Volume, operation, pe, recovery_devices::Block, recovery_run_stage,
     secure_boot, signed_entry, storage_runtime::Guard,
 };
-use enzimos_platform::{Error, Result, files, json, memfile, process, require};
+use enzimos_platform::{Error, Result, accounts, files, json, memfile, process, require};
 use serde_json::{Value, json as value};
 use std::{os::fd::AsFd, path::Path, time::Duration};
 use zeroize::Zeroizing;
@@ -12,6 +12,8 @@ use zeroize::Zeroizing;
 const CRYPTSETUP: &str = "/usr/bin/cryptsetup";
 const ENROLL: &str = "/usr/bin/systemd-cryptenroll";
 const REENROLLED: &str = "/run/enzimos/disk-unlock-reenrolled";
+const OWNER_DIRECTORY: &str = "/var/lib/enzimos-disk-unlock";
+const OWNER: &str = "/var/lib/enzimos-disk-unlock/owner";
 const PIN_ENROLL: &str =
     "IFS= read -r NEWPIN || exit 2; export NEWPIN; exec /usr/bin/systemd-cryptenroll \"$@\"";
 
@@ -161,6 +163,148 @@ fn passphrase_fallback(uuid: &str) -> Result<bool> {
     }))
 }
 
+const UNLOCK_UNIT: &str = "systemd-cryptsetup@enzimos\\x2dcrypt.service";
+/// systemd starts one of these agents whenever any process asks for a password.
+const PASSWORD_AGENTS: [&str; 3] = [
+    "systemd-ask-password-plymouth.service",
+    "systemd-ask-password-console.service",
+    "systemd-ask-password-wall.service",
+];
+
+/// This boot's service manager records for the root unlock and password agents, and the
+/// unlock service's own messages, as journal JSON lines.
+fn unlock_records() -> Result<Vec<Value>> {
+    let mut args = vec![
+        "--boot".to_owned(),
+        "--no-pager".into(),
+        "--output=json".into(),
+        "--output-fields=_PID,_UID,_SYSTEMD_UNIT,UNIT,JOB_TYPE,JOB_RESULT,MESSAGE".into(),
+    ];
+    for unit in std::iter::once(UNLOCK_UNIT).chain(PASSWORD_AGENTS) {
+        args.extend([
+            "_PID=1".into(),
+            "_UID=0".into(),
+            format!("UNIT={unit}"),
+            "+".into(),
+        ]);
+    }
+    args.extend(["_UID=0".into(), format!("_SYSTEMD_UNIT={UNLOCK_UNIT}")]);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let result = process::run(
+        "/usr/bin/journalctl",
+        &args,
+        &[],
+        Duration::from_secs(10),
+        512 * 1024,
+    )?;
+    require(result.status.success(), "unlock journal unavailable")?;
+    result
+        .stdout
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| json::decode(line, 64 * 1024))
+        .collect()
+}
+
+/// Whether the root volume opened in this boot without anyone being asked for a secret.
+///
+/// The service manager finished the unlock job, never started a password agent, and the
+/// unlock service reported no fallback from its TPM token. A passphrase, PIN or recovery key
+/// always goes through a password agent.
+fn unlocked_without_prompt(records: &[Value]) -> bool {
+    let manager = |record: &Value| record["_PID"] == "1" && record["_UID"] == "0";
+    let finished = records.iter().any(|record| {
+        manager(record) && record["UNIT"] == UNLOCK_UNIT && record["JOB_RESULT"] == "done"
+    });
+    let asked = records.iter().any(|record| {
+        manager(record)
+            && record["UNIT"]
+                .as_str()
+                .is_some_and(|unit| PASSWORD_AGENTS.contains(&unit))
+    });
+    let fallback = records.iter().any(|record| {
+        record["_SYSTEMD_UNIT"] == UNLOCK_UNIT
+            && record["MESSAGE"].as_str().is_none_or(tpm_fallback_message)
+    });
+    finished && !asked && !fallback
+}
+
+/// The account that enrolled TPM-only unlock, when the record still names an account.
+fn owner() -> Result<Option<u32>> {
+    let Some(body) = files::read_optional(Path::new(OWNER), 256, Some(0), true)? else {
+        return Ok(None);
+    };
+    let record = json::decode(&body, 256)?;
+    if record["schema"] != 1 {
+        return Ok(None);
+    }
+    Ok(record["uid"]
+        .as_u64()
+        .and_then(|uid| u32::try_from(uid).ok())
+        .filter(|uid| *uid >= 1000))
+}
+
+fn record_owner(mode: &str, uid: Option<u32>) -> Result<()> {
+    match uid.filter(|uid| mode == "tpm" && *uid >= 1000) {
+        Some(uid) => {
+            let name = accounts::lookup_uid(uid)?.name;
+            files::ensure_directory(Path::new(OWNER_DIRECTORY), 0o755, 0)?;
+            files::atomic(
+                Path::new(OWNER),
+                &serde_json::to_vec(&value!({"schema":1,"uid":uid,"name":name}))?,
+                0o644,
+                Some(0),
+                true,
+            )
+        }
+        None => match std::fs::remove_file(OWNER) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        },
+    }
+}
+
+/// Report whether this boot opened the installed root with the TPM alone.
+///
+/// The answer is `tpm_only` only for an enrolled measured boot of the managed entry whose root
+/// has a single TPM token without a PIN, and whose unlock service activated it from that token
+/// without asking for a secret. The result also names the account that enrolled TPM unlock.
+///
+/// # Errors
+///
+/// Fails when the caller is not Root.
+pub fn boot_unlock() -> Result<Value> {
+    operation::root_only()?;
+    let reason = match tpm_only_boot() {
+        Ok(()) => None,
+        Err(error) => Some(error.0),
+    };
+    Ok(value!({
+        "tpm_only": reason.is_none(),
+        "reason": reason,
+        "owner": owner().ok().flatten(),
+    }))
+}
+
+fn tpm_only_boot() -> Result<()> {
+    require(measured_boot()?, "measured-boot-required")?;
+    let guard = Guard::observe()?;
+    current_uki(&guard).map_err(|_| Error("enrolled-boot-entry-required".into()))?;
+    let uuid = recovery_run_stage::luks_uuid(&guard)?;
+    let block = Block::by_mounted_luks_uuid(&uuid)?;
+    let header = header(&block)?;
+    guard.recheck()?;
+    require(mode(&header)? == "tpm", "tpm-only-enrollment-required")?;
+    require(
+        files::read_optional(Path::new(REENROLLED), 64, Some(0), true)?.is_none(),
+        "unlock-changed-this-boot",
+    )?;
+    require(
+        unlocked_without_prompt(&unlock_records()?),
+        "tpm-unlock-not-observed",
+    )
+}
+
 /// Report whether the current installed boot supports TPM enrollment and its selected mode.
 ///
 /// # Errors
@@ -257,6 +401,7 @@ fn refusal<'a>(detail: &str, failure: &'a str) -> &'a str {
 /// Change the TPM token for the current authenticated LUKS2 root.
 ///
 /// `secret` is the verified disk passphrase followed by a NUL and the new PIN when requested.
+/// `owner` is the account that asked for TPM-only unlock; it may sign in automatically.
 ///
 /// # Errors
 ///
@@ -264,6 +409,7 @@ fn refusal<'a>(detail: &str, failure: &'a str) -> &'a str {
 pub fn set_mode(
     requested: &str,
     secret: &[u8],
+    owner: Option<u32>,
     authorize: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Value> {
     operation::root_only()?;
@@ -403,6 +549,10 @@ pub fn set_mode(
     )?;
     checkpoint()?;
     files::atomic(Path::new(REENROLLED), uuid.as_bytes(), 0o600, Some(0), true)?;
+    // The unlock change is complete. Without a record, only a sole person account signs in.
+    if let Err(error) = record_owner(requested, owner) {
+        eprintln!("enzimos-policy: disk unlock owner not recorded: {error}");
+    }
     Ok(value!({"available":true,"mode":requested,"passphrase_fallback":false}))
 }
 
@@ -427,6 +577,57 @@ mod tests {
             refusal("Device busy", "disk-tpm-enrollment-incomplete"),
             "disk-tpm-enrollment-incomplete"
         );
+    }
+
+    fn record(pid: &str, unit: (&str, &str), result: Option<&str>, message: &str) -> Value {
+        let mut record = value!({"_PID": pid, "_UID": "0", "MESSAGE": message});
+        record[unit.0] = value!(unit.1);
+        if let Some(result) = result {
+            record["JOB_RESULT"] = value!(result);
+        }
+        record
+    }
+
+    #[test]
+    fn accepts_only_an_unlock_without_a_password_agent() {
+        let started = record(
+            "1",
+            ("UNIT", UNLOCK_UNIT),
+            None,
+            "Starting Cryptography Setup",
+        );
+        let finished = record("1", ("UNIT", UNLOCK_UNIT), Some("done"), "Finished");
+        let tpm = [started.clone(), finished.clone()];
+        assert!(unlocked_without_prompt(&tpm));
+        assert!(!unlocked_without_prompt(std::slice::from_ref(&started)));
+        assert!(!unlocked_without_prompt(&[
+            started,
+            record("1", ("UNIT", UNLOCK_UNIT), Some("failed"), "Failed"),
+        ]));
+        for agent in PASSWORD_AGENTS {
+            let asked = record("1", ("UNIT", agent), Some("done"), "Started agent");
+            assert!(
+                !unlocked_without_prompt(&[asked, finished.clone()]),
+                "{agent}"
+            );
+        }
+        // Only the service manager's records describe jobs.
+        let forged = record("4242", ("UNIT", UNLOCK_UNIT), Some("done"), "Finished");
+        assert!(!unlocked_without_prompt(&[forged]));
+        let fallback = record(
+            "178",
+            ("_SYSTEMD_UNIT", UNLOCK_UNIT),
+            None,
+            "TPM2 operation failed, falling back to traditional unlocking: No such device",
+        );
+        assert!(!unlocked_without_prompt(&[fallback, finished.clone()]));
+        let cipher = record(
+            "178",
+            ("_SYSTEMD_UNIT", UNLOCK_UNIT),
+            None,
+            "Set cipher aes, mode xts-plain64, key size 512 bits for device /dev/disk/by-uuid/0.",
+        );
+        assert!(unlocked_without_prompt(&[cipher, finished]));
     }
 
     #[test]

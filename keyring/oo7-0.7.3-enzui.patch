@@ -12,11 +12,11 @@ index 5a79822..1b0722c 100644
 +pub const PAM_ERROR_MSG: c_int = 3;
 +pub const PAM_CHANGE_EXPIRED_AUTHTOK: c_int = 0x20;
  pub const PAM_IGNORE: c_int = 25;
-
+ 
  // PAM item types
 @@ -31,6 +34,14 @@ pub struct pam_handle_t {
  }
-
+ 
  unsafe extern "C" {
 +    pub fn pam_prompt(
 +        pamh: *mut pam_handle_t,
@@ -34,7 +34,7 @@ index 17ae797..10c3057 100644
 --- a/pam/src/lib.rs
 +++ b/pam/src/lib.rs
 @@ -16,14 +16,23 @@ use zeroize::Zeroizing;
-
+ 
  use crate::{
      ffi::{
 -        PAM_AUTHTOK, PAM_AUTHTOK_RECOVER_ERR, PAM_IGNORE, PAM_OLDAUTHTOK, PAM_PRELIM_CHECK,
@@ -206,11 +206,11 @@ index 17ae797..10c3057 100644
 +            }
          }
      }
-
+ 
 @@ -306,6 +346,14 @@ pub extern "C" fn pam_sm_close_session(
      PAM_SUCCESS
  }
-
+ 
 +unsafe fn report_rekey_failure(pamh: *mut pam_handle_t) -> c_int {
 +    unsafe {
 +        ffi::pam_prompt(pamh, PAM_ERROR_MSG, std::ptr::null_mut(),
@@ -313,7 +313,7 @@ index ba1e2be..d787dcb 100644
 +    time::timeout,
 +};
  use zeroize::Zeroizing;
-
+ 
  use crate::protocol::PamMessage;
 @@ -17,6 +21,10 @@ use crate::protocol::PamMessage;
  /// Timeout for socket operations (in milliseconds)
@@ -333,7 +333,7 @@ index ba1e2be..d787dcb 100644
 +    Unavailable,
 +    RekeyFailed,
  }
-
+ 
  impl std::fmt::Display for SocketError {
 @@ -68,6 +78,8 @@ impl std::fmt::Display for SocketError {
              Self::Send(e) => write!(f, "Failed to send message: {e}"),
@@ -354,7 +354,7 @@ index ba1e2be..d787dcb 100644
      }
  }
 @@ -148,6 +160,8 @@ pub fn send_secret_to_daemon(
-
+ 
              match result {
                  Ok(_) => unsafe { libc::_exit(0) },
 +                Err(SocketError::Unavailable) => unsafe { libc::_exit(2) },
@@ -531,7 +531,7 @@ index ba1e2be..d787dcb 100644
 @@ -318,13 +389,78 @@ async fn send_secret_to_daemon_async(
      .map_err(|_| SocketError::Timeout)?
      .map_err(SocketError::Send)?;
-
+ 
 +    if message.is_password_change() {
 +        // Only rekey needs an acknowledgement. Password login keeps its
 +        // existing asynchronous delivery through the PAM socket.
@@ -543,10 +543,10 @@ index ba1e2be..d787dcb 100644
 +        .map_err(|_| SocketError::RekeyFailed)??;
 +    }
      tracing::debug!("Sent message to daemon");
-
+ 
      Ok(())
  }
-
+ 
 +#[derive(Debug, serde::Serialize, serde::Deserialize, zgvariant::Type)]
 +struct RekeyResponse {
 +    success: bool,
@@ -605,7 +605,7 @@ index ba1e2be..d787dcb 100644
 +    }
 +
      use tokio::{io::AsyncReadExt, net::UnixListener};
-
+ 
      use super::*;
 @@ -364,4 +500,56 @@ mod tests {
  
@@ -725,7 +725,7 @@ index f313d54..710fb49 100644
 @@ -122,6 +122,10 @@ impl InternalInterface {
              .unlock_collection(&collection_obj, Some(original_secret))
              .await?;
-
+ 
 +        let _mutation =
 +            crate::tpm_revoke::begin_rekey(&self.service, collection_obj.path().as_str())
 +                .await
@@ -736,7 +736,7 @@ index f313d54..710fb49 100644
 @@ -174,6 +178,10 @@ impl InternalInterface {
                      .await
                      .ok_or_else(|| ServiceError::NoSuchObject(collection_path.to_string()))?;
-
+ 
 +                let _mutation =
 +                    crate::tpm_revoke::begin_rekey(&service, collection.path().as_str())
 +                        .await
@@ -753,9 +753,9 @@ index fd508e5..6de2189 100644
  pub(crate) mod service;
  pub(crate) mod session;
 +mod tpm_revoke;
-
+ 
  pub(crate) use service::Service;
-
+ 
 diff --git a/server/src/main.rs b/server/src/main.rs
 index b303a2f..0f42d58 100644
 --- a/server/src/main.rs
@@ -769,7 +769,7 @@ index b303a2f..0f42d58 100644
 +mod tpm_revoke;
 +#[cfg(target_os = "linux")]
 +mod tpm_transport;
-
+ 
  use std::{
      io::{IoSliceMut, IsTerminal, Read},
 @@ -54,6 +59,12 @@ struct Args {
@@ -787,7 +787,7 @@ index b303a2f..0f42d58 100644
      #[arg(
 @@ -165,6 +176,17 @@ async fn read_secret_from_credentials_directory() -> Option<oo7::Secret> {
  }
-
+ 
  async fn inner_main(args: Args) -> Result<(), Error> {
 +    #[cfg(target_os = "linux")]
 +    if args.activate_system_service {
@@ -802,7 +802,7 @@ index b303a2f..0f42d58 100644
 +
      #[cfg(target_os = "linux")]
      capability::drop_unnecessary_capabilities()?;
-
+ 
 @@ -189,14 +211,27 @@ async fn inner_main(args: Args) -> Result<(), Error> {
      } else {
          match read_secret_from_login_helper().await {
@@ -820,9 +820,9 @@ index b303a2f..0f42d58 100644
 +            }
          }
      };
-
+ 
      tracing::info!("Starting {BINARY_NAME}");
-
+ 
 -    let connection = match Service::run(secret, args.replace).await {
 -        Ok(connection) => connection,
 +    #[cfg(target_os = "linux")]
@@ -837,7 +837,7 @@ index b303a2f..0f42d58 100644
 @@ -210,6 +245,15 @@ async fn inner_main(args: Args) -> Result<(), Error> {
          Err(err) => return Err(err),
      };
-
+ 
 +    #[cfg(target_os = "linux")]
 +    if let Some(listeners) = listeners {
 +        tokio::spawn(async move {
@@ -848,10 +848,10 @@ index b303a2f..0f42d58 100644
 +    }
 +
      let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-
+ 
      tokio::select! {
 @@ -227,11 +271,14 @@ async fn main() -> Result<(), Error> {
-
+ 
      if args.is_verbose {
          tracing_subscriber::fmt()
 +            .with_writer(std::io::stderr)
@@ -864,7 +864,7 @@ index b303a2f..0f42d58 100644
 +            .with_writer(std::io::stderr)
 +            .init();
      }
-
+ 
      inner_main(args).await.inspect_err(|err| {
 diff --git a/server/src/pam_listener/mod.rs b/server/src/pam_listener/mod.rs
 index e3090a0..bbaa0b9 100644
@@ -998,7 +998,7 @@ index e3090a0..bbaa0b9 100644
 @@ -292,7 +330,7 @@ impl PamListener {
          }
      }
-
+ 
 -    async fn try_unlock_collections(&self, secret: &Secret) -> Result<(), Error> {
 +    pub(crate) async fn try_unlock_collections(&self, secret: &Secret) -> Result<(), Error> {
          // First, try to migrate any pending v0 keyrings
@@ -1007,7 +1007,7 @@ index e3090a0..bbaa0b9 100644
 @@ -392,6 +430,8 @@ impl PamListener {
                  drop(keyring_guard);
              }
-
+ 
 +            let _mutation =
 +                crate::tpm_revoke::begin_rekey(&self.service, collection.path().as_str()).await?;
              // Re-acquire the lock to get the unlocked keyring
@@ -1444,11 +1444,11 @@ index 6b95d20..f96c756 100644
              .filter(|p| p.is_absolute())
 @@ -39,20 +54,12 @@ impl Service {
              })?;
-
+ 
          // Compute PAM socket path from environment variable
 -        let pam_socket = std::env::var_os("OO7_PAM_SOCKET").map(std::path::PathBuf::from);
 +        let pam_socket = variable("OO7_PAM_SOCKET").map(std::path::PathBuf::from);
-
+ 
 -        let service = Self::new(data_dir, pam_socket, true);
 -
 -        // Start PAM listener early so it can buffer secrets arriving before
@@ -1465,13 +1465,13 @@ index 6b95d20..f96c756 100644
 +        if managed {
 +            service.managed_keyring = Some(std::sync::Arc::new(tokio::sync::Mutex::new(())));
 +        }
-
+ 
          // The name is requested only once the service is initialized
          let connection = zbus::connection::Builder::session()
 @@ -80,7 +87,10 @@ impl Service {
              .initialize(connection, discovered_keyrings, secret, true)
              .await?;
-
+ 
 -        let mut flags = RequestNameFlags::ALLOW_REPLACEMENT | RequestNameFlags::DO_NOT_QUEUE;
 +        let mut flags = RequestNameFlags::DO_NOT_QUEUE;
 +        if !managed {
@@ -1483,7 +1483,7 @@ index 6b95d20..f96c756 100644
 @@ -97,10 +107,17 @@ impl Service {
              }
          }
-
+ 
 -        // Replay any secrets that the PAM listener buffered during startup
 -        pam_listener_replay.replay_buffered_secrets().await;
 +        // A process that failed to acquire the bus name must leave the owner's
@@ -1495,11 +1495,11 @@ index 6b95d20..f96c756 100644
 +                tracing::error!("PAM listener error: {error}");
 +            }
 +        });
-
+ 
 -        Ok(connection_clone)
 +        Ok((connection_clone, service))
      }
-
+ 
      #[cfg(any(test, feature = "test-util"))]
 @@ -383,3 +400,22 @@ impl Service {
          }
@@ -1601,107 +1601,196 @@ index f7113e7..1f857a6 100644
  impl fmt::Display for PeerInfo {
 diff --git a/server/src/tpm_login.rs b/server/src/tpm_login.rs
 new file mode 100644
-index 0000000..0b388c5
+index 0000000..3e9ee0b
 --- /dev/null
 +++ b/server/src/tpm_login.rs
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,189 @@
 +use std::path::Path;
 +
 +use oo7::{
 +    Key, Secret,
 +    file::{LockedKeyring, UnlockedKeyring},
 +};
++use zeroize::Zeroizing;
 +
 +use crate::error::Error;
 +
 +pub const KEY_SIZE: usize = 16;
++const CHECK_SIZE: usize = 32;
++/// The collection key followed by its check against the keyring's salt.
++pub const CREDENTIAL_SIZE: usize = KEY_SIZE + CHECK_SIZE;
 +
-+async fn require_items(login: LockedKeyring) -> Result<LockedKeyring, Error> {
-+    // An empty collection offers no authentication for a password or derived key.
-+    if login.items().await?.is_empty() {
++fn same(left: &[u8], right: &[u8]) -> bool {
++    left.len() == right.len() && left.iter().zip(right).fold(0, |all, (a, b)| all | (a ^ b)) == 0
++}
++
++/// Derive the login collection key from the account password verified at sign-in.
++///
++/// A collection with items authenticates the password itself. An empty
++/// collection accepts any secret, so the root client sends only the password
++/// that authenticated the sign-in, and the check binds the key to this
++/// collection's salt.
++pub async fn derive(file: &Path, password: Secret) -> Result<Zeroizing<Vec<u8>>, Error> {
++    // Loading a missing file creates a keyring with a new salt in memory.
++    if !file.is_file() {
 +        return Err(oo7::file::Error::IncorrectSecret.into());
 +    }
-+    Ok(login)
++    derive_credential(LockedKeyring::load(file).await?, password).await
 +}
 +
-+pub async fn derive(data: &Path, password: Secret) -> Result<std::sync::Arc<Key>, Error> {
-+    derive_key(LockedKeyring::open_at(data, "login").await?, password).await
-+}
-+
-+async fn derive_key(login: LockedKeyring, password: Secret) -> Result<std::sync::Arc<Key>, Error> {
-+    require_items(login)
-+        .await?
-+        .unlock(password)
++async fn derive_credential(
++    login: LockedKeyring,
++    password: Secret,
++) -> Result<Zeroizing<Vec<u8>>, Error> {
++    let key = login
++        .try_unlock(password)
 +        .await?
 +        .key()
 +        .await
 +        .map_err(oo7::file::Error::from)?
 +        .filter(|key| key.as_ref().as_ref().len() == KEY_SIZE)
-+        .ok_or_else(|| oo7::file::Error::IncorrectSecret.into())
++        .ok_or(oo7::file::Error::IncorrectSecret)?;
++    let check = login.key_check(&key).await?;
++    let mut credential = Zeroizing::new(key.as_ref().as_ref().to_vec());
++    credential.extend_from_slice(&check);
++    Ok(credential)
 +}
 +
-+pub async fn unlock(data: &Path, key: &[u8]) -> Result<UnlockedKeyring, Error> {
-+    unlock_keyring(LockedKeyring::open_at(data, "login").await?, key).await
++pub async fn unlock(data: &Path, credential: &[u8]) -> Result<UnlockedKeyring, Error> {
++    unlock_keyring(LockedKeyring::open_at(data, "login").await?, credential).await
 +}
 +
-+async fn unlock_keyring(login: LockedKeyring, key: &[u8]) -> Result<UnlockedKeyring, Error> {
-+    Ok(require_items(login)
-+        .await?
-+        .unlock_with_key(Key::new(key.to_vec()))
-+        .await?)
++async fn unlock_keyring(login: LockedKeyring, credential: &[u8]) -> Result<UnlockedKeyring, Error> {
++    if credential.len() != CREDENTIAL_SIZE {
++        return Err(oo7::file::Error::IncorrectSecret.into());
++    }
++    let (key, check) = credential.split_at(KEY_SIZE);
++    let key = Key::new(key.to_vec());
++    // A recreated or rekeyed collection has a new salt. Items, when present,
++    // also authenticate the key.
++    if !same(&login.key_check(&key).await?, check) {
++        return Err(oo7::file::Error::IncorrectSecret.into());
++    }
++    Ok(login.unlock_with_key(key).await?)
 +}
 +
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
 +
++    async fn collection(path: &Path, password: &Secret, item: bool) -> UnlockedKeyring {
++        let keyring = UnlockedKeyring::load(path, Some(password.clone()))
++            .await
++            .unwrap();
++        if item {
++            keyring
++                .create_item(
++                    "item",
++                    &[("kind", "fixture")],
++                    Secret::text("saved item"),
++                    false,
++                )
++                .await
++                .unwrap();
++        }
++        keyring.write().await.unwrap();
++        keyring
++    }
++
 +    #[tokio::test]
 +    async fn derived_key_preserves_password_unlock_and_cannot_open_a_rekeyed_collection() {
 +        let temp = tempfile::tempdir().unwrap();
 +        let path = temp.path().join("login.keyring");
 +        let password = Secret::text("an initial test password");
-+        let keyring = UnlockedKeyring::load(&path, Some(password.clone()))
-+            .await
-+            .unwrap();
-+        keyring
-+            .create_item(
-+                "item",
-+                &[("kind", "fixture")],
-+                Secret::text("saved item"),
-+                false,
-+            )
-+            .await
-+            .unwrap();
++        let keyring = collection(&path, &password, true).await;
 +
-+        let key = derive_key(LockedKeyring::load(&path).await.unwrap(), password.clone())
++        let credential =
++            derive_credential(LockedKeyring::load(&path).await.unwrap(), password.clone())
++                .await
++                .unwrap();
++        let derived = unlock_keyring(LockedKeyring::load(&path).await.unwrap(), &credential)
 +            .await
 +            .unwrap();
-+        let derived = unlock_keyring(
-+            LockedKeyring::load(&path).await.unwrap(),
-+            key.as_ref().as_ref(),
-+        )
-+        .await
-+        .unwrap();
 +        assert_eq!(
 +            derived.items().await.unwrap()[0].secret(),
 +            Secret::text("saved item")
 +        );
 +        assert!(UnlockedKeyring::load(&path, Some(password)).await.is_ok());
-+
-+        let replacement = Secret::text("a replacement test password");
-+        keyring.change_secret(replacement.clone()).await.unwrap();
 +        assert!(
-+            unlock_keyring(
++            derive_credential(
 +                LockedKeyring::load(&path).await.unwrap(),
-+                key.as_ref().as_ref()
++                Secret::text("a wrong password")
 +            )
 +            .await
 +            .is_err()
 +        );
++
++        let replacement = Secret::text("a replacement test password");
++        keyring.change_secret(replacement.clone()).await.unwrap();
 +        assert!(
-+            UnlockedKeyring::load(&path, Some(replacement))
++            unlock_keyring(LockedKeyring::load(&path).await.unwrap(), &credential)
 +                .await
-+                .is_ok()
++                .is_err()
++        );
++    }
++
++    #[tokio::test]
++    async fn an_empty_collection_accepts_only_the_key_for_its_salt() {
++        let temp = tempfile::tempdir().unwrap();
++        let path = temp.path().join("login.keyring");
++        let password = Secret::text("an initial test password");
++        collection(&path, &password, false).await;
++        let credential =
++            derive_credential(LockedKeyring::load(&path).await.unwrap(), password.clone())
++                .await
++                .unwrap();
++        let unlocked = unlock_keyring(LockedKeyring::load(&path).await.unwrap(), &credential)
++            .await
++            .unwrap();
++        unlocked
++            .create_item("new", &[("kind", "fixture")], Secret::text("added"), false)
++            .await
++            .unwrap();
++        unlocked.write().await.unwrap();
++        // Items written with the delivered key open with the account password.
++        let reopened = UnlockedKeyring::load(&path, Some(password.clone()))
++            .await
++            .unwrap();
++        assert_eq!(
++            reopened.items().await.unwrap()[0].secret(),
++            Secret::text("added")
++        );
++
++        let mut forged = credential.clone();
++        forged[0] ^= 1;
++        assert!(
++            unlock_keyring(LockedKeyring::load(&path).await.unwrap(), &forged)
++                .await
++                .is_err()
++        );
++        assert!(
++            unlock_keyring(
++                LockedKeyring::load(&path).await.unwrap(),
++                &credential[..KEY_SIZE]
++            )
++            .await
++            .is_err()
++        );
++
++        // A missing file would load as a new keyring with a fresh salt.
++        assert!(
++            derive(&temp.path().join("missing.keyring"), password.clone())
++                .await
++                .is_err()
++        );
++
++        // A recreated empty collection has a new salt.
++        std::fs::remove_file(&path).unwrap();
++        collection(&path, &password, false).await;
++        assert!(
++            unlock_keyring(LockedKeyring::load(&path).await.unwrap(), &credential)
++                .await
++                .is_err()
 +        );
 +    }
 +}
@@ -1764,10 +1853,10 @@ index 0000000..59af00d
 +}
 diff --git a/server/src/tpm_transport.rs b/server/src/tpm_transport.rs
 new file mode 100644
-index 0000000..71e5130
+index 0000000..d0ef6c9
 --- /dev/null
 +++ b/server/src/tpm_transport.rs
-@@ -0,0 +1,384 @@
+@@ -0,0 +1,407 @@
 +use std::{
 +    io::{self, IoSliceMut},
 +    mem::MaybeUninit,
@@ -2022,6 +2111,35 @@ index 0000000..71e5130
 +    Ok(Some(oo7::Secret::from(bytes.as_slice())))
 +}
 +
++fn login_path() -> zbus::wire::ObjectPath<'static> {
++    zbus::wire::ObjectPath::try_from("/org/freedesktop/secrets/collection/login")
++        .expect("static collection object path")
++}
++
++/// Derive the credential from the Login collection file, writing a new
++/// account's collection first: it exists only in memory until it holds an item.
++async fn derive_login(
++    service: &Service,
++    password: oo7::Secret,
++) -> Result<Zeroizing<Vec<u8>>, crate::error::Error> {
++    let collection = service
++        .collection_from_path(&login_path())
++        .await
++        .ok_or(oo7::file::Error::IncorrectSecret)?;
++    let keyring = collection.keyring.read().await;
++    let path = keyring
++        .as_ref()
++        .and_then(Keyring::path)
++        .ok_or(oo7::file::Error::IncorrectSecret)?
++        .to_owned();
++    if let Some(Keyring::Unlocked(unlocked)) = keyring.as_ref()
++        && !path.exists()
++    {
++        unlocked.write().await?;
++    }
++    tpm_login::derive(&path, password).await
++}
++
 +async fn credential_request(peer: OwnedFd, service: Service) -> Result<(), crate::error::Error> {
 +    // The root client takes the transaction lock only after this readiness
 +    // packet. Rekey holds these locks in the same order.
@@ -2045,22 +2163,16 @@ index 0000000..71e5130
 +    .map_err(io::Error::other)??;
 +    match (body.split_first(), lease) {
 +        (Some((b'E', password)), None) if !password.is_empty() => {
-+            if let Ok(key) = tpm_login::derive(&service.data_dir, oo7::Secret::from(password)).await
-+            {
-+                net::send(peer.get_ref(), key.as_ref().as_ref(), SendFlags::NOSIGNAL)
++            if let Ok(credential) = derive_login(&service, oo7::Secret::from(password)).await {
++                net::send(peer.get_ref(), &credential, SendFlags::NOSIGNAL)
 +                    .map_err(io::Error::from)?;
 +            }
 +        }
-+        (Some((b'D', key)), Some(lease)) if key.len() == tpm_login::KEY_SIZE => {
++        (Some((b'D', key)), Some(lease)) if key.len() == tpm_login::CREDENTIAL_SIZE => {
 +            let result = async {
 +                let keyring = tpm_login::unlock(&service.data_dir, key).await?;
 +                let collection = service
-+                    .collection_from_path(
-+                        &zbus::wire::ObjectPath::try_from(
-+                            "/org/freedesktop/secrets/collection/login",
-+                        )
-+                        .expect("static collection object path"),
-+                    )
++                    .collection_from_path(&login_path())
 +                    .await
 +                    .ok_or(oo7::file::Error::IncorrectSecret)?;
 +                if collection.is_locked().await {
@@ -2152,3 +2264,42 @@ index 0000000..71e5130
 +        worker.abort();
 +    }
 +}
+diff --git a/client/src/file/api/mod.rs b/client/src/file/api/mod.rs
+index 26c8356..4cc79b3 100644
+--- a/client/src/file/api/mod.rs
++++ b/client/src/file/api/mod.rs
+@@ -304,6 +304,14 @@ impl Keyring {
+         Self::path("default", LEGACY_MAJOR_VERSION)
+     }
+ 
++    /// HMAC under `key` of the salt and iteration count from which keys derive.
++    pub(in crate::file) fn key_check(&self, key: &Key) -> Result<Vec<u8>, crypto::Error> {
++        let mut data = b"oo7-key-check\0".to_vec();
++        data.extend_from_slice(&self.iteration_count.to_le_bytes());
++        data.extend_from_slice(&self.salt);
++        Ok(crypto::compute_mac(data, key)?.as_slice().to_vec())
++    }
++
+     pub fn derive_key(&self, secret: &Secret) -> Result<Key, crypto::Error> {
+         crypto::derive_key(
+             &**secret,
+diff --git a/client/src/file/locked_keyring.rs b/client/src/file/locked_keyring.rs
+index cf1f2a2..3a1a8d2 100644
+--- a/client/src/file/locked_keyring.rs
++++ b/client/src/file/locked_keyring.rs
+@@ -88,6 +88,15 @@ impl LockedKeyring {
+             .collect())
+     }
+ 
++    /// Authenticate a derived key against this keyring's derivation parameters.
++    ///
++    /// A recreated or rekeyed keyring has a new salt and yields a different
++    /// value, so a holder of a key can recognise a keyring that holds no
++    /// items yet and therefore cannot validate the key itself.
++    pub async fn key_check(&self, key: &Key) -> Result<Vec<u8>, Error> {
++        Ok(self.keyring.read().await.key_check(key)?)
++    }
++
+     /// Unlocks a keyring and validates it
+     pub async fn unlock(self, secret: Secret) -> Result<UnlockedKeyring, Error> {
+         self.try_unlock(secret).await

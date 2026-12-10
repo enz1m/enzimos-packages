@@ -20,8 +20,8 @@ const CONFIG: &str = "/etc/enzimos/keyring-unlock.conf";
 const SHADOW: &str = "/etc/shadow";
 const CREDS: &str = "/usr/bin/systemd-creds";
 const TPM_CLASS: &str = "/sys/class/tpm/tpm0";
-/// Size of the oo7 login collection key.
-pub const KEY_SIZE: usize = 16;
+/// Size of the oo7 login credential: the collection key and its check against the collection salt.
+pub const KEY_SIZE: usize = 48;
 const RECORD_LIMIT: usize = 16 * 1024;
 const SCHEMA: u64 = 3;
 const AAD_LABEL: &[u8] = b"enzimos-keyring-unlock\0";
@@ -421,7 +421,7 @@ impl Environment {
         };
         json!({
             "backend": self.backend.name(),
-            "supported": supported && Path::new("/usr/lib/enzimos-keyring/tpm-login-credential-v4").is_file(),
+            "supported": supported && Path::new("/usr/lib/enzimos-keyring/tpm-login-credential-v5").is_file(),
             "enabled": matches!(preference.as_slice(), b"waiting" | b"sealed"),
             "sealed": preference == b"sealed",
         })
