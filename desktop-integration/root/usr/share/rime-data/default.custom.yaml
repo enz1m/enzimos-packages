@@ -1,0 +1,6 @@
+# Rime offers Simplified Chinese pinyin first. Traditional (luna_pinyin) stays
+# in the schema switcher, and a default.custom.yaml in the user's Rime
+# directory replaces this one.
+patch:
+  "schema_list/@0/schema": luna_pinyin_simp
+  "schema_list/@1/schema": luna_pinyin
