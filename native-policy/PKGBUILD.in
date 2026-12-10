@@ -8,7 +8,7 @@ license=('MIT')
 provides=("enzimos-native-policy=$pkgver-$pkgrel")
 replaces=('enzimos-native-policy')
 conflicts=('enzimos-native-policy')
-depends=('enzimos-rust-packages=0.2.1-60' 'pacman' 'coreutils' 'util-linux' 'btrfs-progs' 'cryptsetup' 'gnupg' 'mkinitcpio' 'rsync' 'kernel-modules-hook' 'snapper' 'snap-pac' 'restic' 'networkmanager' 'nss-mdns' 'wpa_supplicant' 'systemd' 'firewalld' 'nftables' 'chrony' 'sudo' 'polkit' 'apparmor' 'systemd-ukify' 'sbsigntools' 'efitools' 'tpm2-tss' 'earlyoom' 'python')
+depends=('enzimos-rust-packages=0.2.1-61' 'pacman' 'coreutils' 'util-linux' 'btrfs-progs' 'cryptsetup' 'gnupg' 'mkinitcpio' 'rsync' 'kernel-modules-hook' 'snapper' 'snap-pac' 'restic' 'networkmanager' 'nss-mdns' 'wpa_supplicant' 'systemd' 'firewalld' 'nftables' 'chrony' 'sudo' 'polkit' 'apparmor' 'systemd-ukify' 'sbsigntools' 'efitools' 'tpm2-tss' 'earlyoom' 'python')
 source=('policy.tar' 'LICENSE')
 sha256sums=('@POLICY_SHA256@' '@LICENSE_SHA256@')
 install=native-policy.install
