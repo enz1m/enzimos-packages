@@ -94,6 +94,31 @@ class SecurityConfigUpgradeTest(unittest.TestCase):
         self.assertTrue(path.is_symlink())
         self.assertEqual(target.read_bytes(), NAMESPACE['STOCK_HOSTS'] + b'\n')
 
+    def sane(self, body, stock):
+        path = self.root / 'etc/sane.d/dll.conf'
+        path.parent.mkdir(parents=True)
+        path.write_bytes(body)
+        database = self.root / 'var/lib/pacman/local/sane-1.4.0-4'
+        database.mkdir(parents=True)
+        (database / 'desc').write_text('%NAME%\nsane\n\n%VERSION%\n1.4.0-4\n')
+        digest = md5(stock, usedforsecurity=False).hexdigest()
+        (database / 'files').write_text(f'%FILES%\netc/sane.d/dll.conf\n\n%BACKUP%\netc/sane.d/dll.conf\t{digest}\n')
+        NAMESPACE['apply_sane_default'](self.root)
+        return path
+
+    def test_stock_sane_list_omits_cameras_and_escl_once(self):
+        stock = b'# backends\nnet\nepsonds\nescl\npixma\nv4l\nxerox_mfp\n'
+        path = self.sane(stock, stock)
+        expected = b'# backends\nnet\nepsonds\n#escl\npixma\n#v4l\nxerox_mfp\n'
+        self.assertEqual(path.read_bytes(), expected)
+        NAMESPACE['apply_sane_default'](self.root)
+        self.assertEqual(path.read_bytes(), expected)
+
+    def test_changed_sane_list_is_left_alone(self):
+        stock = b'net\nescl\nv4l\n'
+        path = self.sane(b'net\nescl\nv4l\nextra\n', stock)
+        self.assertEqual(path.read_bytes(), b'net\nescl\nv4l\nextra\n')
+
     def test_lock_default_changes_without_losing_installer_keyring(self):
         replacement = LOCK_DEFAULT.replace(b'auth       include', b'auth       substack')
         keyring = NAMESPACE['KEYRING']

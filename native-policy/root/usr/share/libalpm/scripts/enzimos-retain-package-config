@@ -33,6 +33,9 @@ KEYRING = (
 )
 STOCK_HOSTS = b'hosts: mymachines resolve [!UNAVAIL=return] files myhostname dns'
 MDNS_HOSTS = b'hosts: mymachines files myhostname mdns_minimal [NOTFOUND=return] resolve [!UNAVAIL=return] dns'
+SANE = 'etc/sane.d/dll.conf'
+# v4l lists cameras as scanners, and sane-airscan serves the eSCL devices that escl would repeat.
+SANE_OMITTED = (b'v4l', b'escl')
 SAVED = re.compile(r'warning: (/[^\n]+) saved as (/[^\n]+)')
 
 
@@ -193,6 +196,28 @@ def apply_mdns_default(root):
         print(f'Enabled Avahi hostname resolution in {path}.', flush=True)
 
 
+def apply_sane_default(root):
+    """Leave the stock SANE backend list without cameras and duplicate eSCL entries."""
+    path = root/SANE
+    if path.parent.resolve() != path.parent or not regular_root_file(path):
+        return
+    stock = None
+    for package in (root/'var/lib/pacman/local').glob('sane-*'):
+        desc = package/'desc'
+        if desc.is_file() and '%NAME%\nsane\n' in desc.read_text():
+            stock = dict(default_digests(package/'files')).get('/' + SANE)
+    before = path.read_bytes()
+    if stock is None or md5(before, usedforsecurity=False).hexdigest() != stock:
+        return
+    lines = before.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        if line.rstrip(b'\r\n') in SANE_OMITTED:
+            lines[index] = b'#' + line
+    if replace_unchanged(path, before, b''.join(lines)):
+        print(f'Left the camera and eSCL backends out of {path}.', flush=True)
+
+
 if __name__ == '__main__':
     apply_mdns_default(Path('/'))
+    apply_sane_default(Path('/'))
     retain(Path('/'))

@@ -5,6 +5,7 @@ Operation = Upgrade
 Target = filesystem
 Target = enzimos-desktop-runtime-v2
 Target = enzimos-native-policy-v2
+Target = sane
 
 [Action]
 Description = Reconciling package defaults and administrator configuration...
