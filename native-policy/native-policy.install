@@ -23,6 +23,8 @@ post_upgrade() {
   fi
   # History measurement is preset only on fresh installs.
   if [[ -d /run/systemd/system ]]; then
+    # Load the upgraded drop-ins first, so the restarts use them without a stale-unit warning.
+    systemctl daemon-reload
     systemctl try-reload-or-restart apparmor.service
     systemctl try-restart earlyoom.service
   fi
