@@ -1,0 +1,24 @@
+#!/usr/bin/bash
+# SPDX-License-Identifier: MIT
+# AppArmor's unit moved from multi-user.target to sysinit.target, so profiles
+# load early in boot. Enable links made before the move keep loading them late.
+# Move only that old link; a disabled or masked AppArmor stays as it is.
+set -eu
+root=${1:-/}
+unit=/usr/lib/systemd/system/apparmor.service
+etc=$root/etc/systemd/system
+old=$etc/multi-user.target.wants/apparmor.service
+new=$etc/sysinit.target.wants/apparmor.service
+# Wait until the installed unit has moved.
+grep -qx 'WantedBy=sysinit.target' "$root$unit" || exit 75
+[[ -L $old ]] || exit 0
+case $(readlink "$old") in
+    "$unit" | ../apparmor.service) ;;
+    *) exit 0 ;;
+esac
+# An administrator's own unit or mask decides.
+[[ ! -e $etc/apparmor.service && ! -L $etc/apparmor.service ]] || exit 0
+install -d -m 0755 "${new%/*}"
+[[ -L $new ]] || ln -s "$unit" "$new"
+rm -f -- "$old"
+echo "Moved the AppArmor enable link to sysinit.target, so profiles load early in boot."

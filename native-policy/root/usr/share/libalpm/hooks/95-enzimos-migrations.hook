@@ -1,0 +1,11 @@
+[Trigger]
+Type = Package
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Target = *
+
+[Action]
+Description = Applying enzimOS system migrations...
+When = PostTransaction
+Exec = /usr/bin/sh -c '/usr/bin/bash /usr/share/libalpm/scripts/enzimos-migrate || { s=$?; echo "enzimOS: system migrations failed with status $s; continuing" >&2; logger -t enzimos-package-step -p user.warning "system migrations failed with status $s" 2>/dev/null; }; exit 0'

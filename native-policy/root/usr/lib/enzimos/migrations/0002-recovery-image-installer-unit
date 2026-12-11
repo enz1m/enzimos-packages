@@ -1,0 +1,36 @@
+#!/usr/bin/bash
+# SPDX-License-Identifier: MIT
+# The installer wrote a first-boot unit that builds the recovery image, with
+# that day's kernel release in its command line. Once the first boot has
+# built the image the unit never runs again, so remove it and its enable link,
+# but only while it is exactly what an installer wrote.
+set -eu
+root=${1:-/}
+etc=$root/etc/systemd/system
+unit=$etc/enzimos-recovery-image.service
+link=$etc/multi-user.target.wants/enzimos-recovery-image.service
+[[ -f $unit && ! -L $unit ]] || exit 0
+# Until the first boot has tried, the unit still has work to do.
+[[ -e $root/var/lib/enzimos-control/recovery-image-attempted ]] || exit 75
+pattern='\[Unit\]
+Description=enzimOS: build the independent recovery image \(first boot\)
+ConditionPathExists=/var/lib/enzimos-control/recovery-image-pending
+ConditionPathExists=!/var/lib/enzimos-control/recovery-image-attempted
+After=local-fs.target enzimos-recovery-session-state.service
+\[Service\]
+Type=oneshot
+ExecStart=/usr/lib/enzimos-native/enzimos-policy recovery-image first-boot --kernel [A-Za-z0-9._+-]+ --options "[^"]*"
+TimeoutStartSec=30min
+\[Install\]
+WantedBy=multi-user.target'
+if ! [[ $(< "$unit") =~ ^$pattern$ && $(tail -c 1 "$unit" | wc -l) == 1 ]]; then
+    echo "Kept $unit: it differs from the installer's copy."
+    exit 0
+fi
+if [[ -L $link ]]; then
+    case $(readlink "$link") in
+        /etc/systemd/system/enzimos-recovery-image.service | ../enzimos-recovery-image.service) rm -f -- "$link" ;;
+    esac
+fi
+rm -f -- "$unit"
+echo "Removed the installer's finished first-boot recovery image unit."

@@ -139,6 +139,19 @@ identity and source separation are checked before and after the body; completion
 follows owned unmount and stub restoration. It supports a single lock across
 credential storage and reviewed repository initialization/adoption.
 
+## System migrations
+
+Fixes for files an installer or older package wrote ship as small idempotent
+scripts in `/usr/lib/enzimos/migrations/NNNN-name`. The post-transaction hook
+`95-enzimos-migrations.hook` runs every unfinished one after any package
+transaction, so `pacman -Syu` and Settings behave the same. A script checks the
+real state and changes only what enzimOS wrote and nobody changed since; it
+never re-enables something an administrator disabled. Exit 0 records it in
+`/var/lib/enzimos/migrations.done`, which rolls back with the root; 75 means
+"not yet" and any other status is logged. Both run again with the next
+transaction, and the hook never fails one. Migrations do not touch the ESP or
+boot inputs.
+
 ## Development and qualification
 
 Build with the sibling `enzimos-build` sandboxed builder, install signed candidates

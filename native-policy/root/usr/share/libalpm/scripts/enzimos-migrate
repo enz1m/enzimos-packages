@@ -1,0 +1,38 @@
+#!/usr/bin/bash
+# SPDX-License-Identifier: MIT
+# Run each enzimOS system migration that has not finished yet, in name order.
+#
+# A migration is an executable /usr/lib/enzimos/migrations/NNNN-name that
+# checks the real system state and changes only what an enzimOS installer or
+# package wrote and nobody changed since. Exit 0 records it as finished;
+# 75 means "not yet" and any other status a failure. Both run again with the
+# next package transaction. This runner never fails the transaction.
+set -u
+export PATH=/usr/bin LC_ALL=C
+root=${ENZIMOS_MIGRATION_ROOT:-/}
+migrations=$root/usr/lib/enzimos/migrations
+record=$root/var/lib/enzimos/migrations.done
+
+[[ -d $migrations ]] || exit 0
+install -d -m 0700 "${record%/*}" || exit 0
+[[ -e $record ]] || install -m 0600 /dev/null "$record" || exit 0
+for migration in "$migrations"/[0-9][0-9][0-9][0-9]-*; do
+    name=${migration##*/}
+    [[ $name =~ ^[0-9]{4}-[a-z0-9-]+$ && -f $migration && -x $migration ]] || continue
+    grep -qxF -- "$name" "$record" && continue
+    output=$(timeout 120 "$migration" "$root" 2>&1)
+    status=$?
+    [[ -z $output ]] || printf '%s\n' "$output"
+    case $status in
+        0)
+            printf '%s\n' "$name" >> "$record"
+            sync -- "$record"
+            ;;
+        75) ;;
+        *)
+            printf 'enzimOS: migration %s did not finish (status %d); it runs again with the next package transaction.\n' "$name" "$status" >&2
+            logger -t enzimos-migration -p user.warning -- "$name did not finish (status $status)" 2>/dev/null || :
+            ;;
+    esac
+done
+exit 0
