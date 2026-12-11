@@ -4,6 +4,7 @@ mod adopt;
 mod boot;
 mod boot_inputs;
 mod cleanup;
+mod esp_refresh;
 mod flatpak;
 mod impact;
 mod payloads;
@@ -1082,6 +1083,10 @@ fn transition(t: &Transaction, state: &State, action: &str, lock: files::Lock) -
     boot::verify(&r)?;
     if let Some(stage) = staged {
         publish_live(&state, &mut r, &stage, &lock).map_err(|error| boot_failed(&state, error))?;
+    }
+    let refreshed = esp_refresh::refresh(&state, &r, &lock);
+    if refreshed != value!({"updated":[],"removed":[],"kept":{}}) {
+        eprintln!("enzimOS boot files: {refreshed}");
     }
     r["phase"] = value!("live-boot-ready");
     state.write(CURRENT, &r)?;
