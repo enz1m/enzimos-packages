@@ -68,7 +68,7 @@ pub fn status() -> Result<Value> {
     let guard = Guard::observe()?;
     if let Some(receipt) = receipt(&guard)?
         && receipt["boot_id"] == operation::boot_id()?
-        && still_prepared(publication(&guard, text(&receipt, "generation")?)?.as_ref())
+        && receipt_pending(&guard, &receipt)?
     {
         return Ok(receipt);
     }
@@ -81,6 +81,22 @@ pub fn status() -> Result<Value> {
 fn still_prepared(publication: Option<&Value>) -> bool {
     publication
         .is_some_and(|record| record["phase"] == "complete" && record["rolling_trial"] == true)
+}
+
+fn receipt_pending(guard: &Guard, receipt: &Value) -> Result<bool> {
+    let generation = text(receipt, "generation")?;
+    if boot_management::observe()? == Management::Depthcharge {
+        let published = boot_management::publisher(&["status"], &mut || Ok(()))?;
+        return Ok(depthcharge_armed(&published, generation));
+    }
+    Ok(still_prepared(publication(guard, generation)?.as_ref()))
+}
+
+/// Whether the depthcharge publisher still has `generation` armed for the
+/// next restart. A disarmed trial no longer counts as prepared.
+pub(crate) fn depthcharge_armed(published: &Value, generation: &str) -> bool {
+    published["activation"]["action"] == "restart"
+        && published["generation"].as_str() == generation.strip_prefix("api-")
 }
 
 pub(crate) fn depthcharge_settings() -> Result<Value> {
@@ -1616,6 +1632,17 @@ mod tests {
             changed[field] = invalid;
             assert!(!still_prepared(Some(&changed)));
         }
+    }
+
+    #[test]
+    fn a_depthcharge_receipt_counts_only_while_its_slot_is_armed() {
+        let armed = value!({"activation":{"action":"restart","reasons":["boot-files"]},
+            "generation":"0123"});
+        assert!(depthcharge_armed(&armed, "api-0123"));
+        assert!(!depthcharge_armed(&armed, "api-4567"));
+        assert!(!depthcharge_armed(&armed, "0123"));
+        let disarmed = value!({"activation":null,"generation":null});
+        assert!(!depthcharge_armed(&disarmed, "api-0123"));
     }
 
     #[test]
