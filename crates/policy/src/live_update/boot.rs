@@ -826,7 +826,8 @@ pub(super) fn publish_clone(record: &Value, point: &Value, lock: &files::Lock) -
         &crate::boot_options::root_options(super::field(&point["boot"], "options")?, id)?,
         &format!("enzimos.live-restored={id}"),
     )?;
-    let options = crate::display_handoff::for_running_system(&options);
+    let options =
+        kernel_arguments::bounded(crate::display_handoff::for_running_system(&options))?;
     let relative = format!("/enzimos/live-restore/{point_id}");
     let mut artifacts = value!({});
     let mut entries = value!({});
@@ -1106,7 +1107,8 @@ pub(super) fn publish_live(
         let options = crate::secure_pcr::rotated_options(super::field(anchor, "options")?, || {
             crate::disk_unlock::tpm_enrolled(&crate::storage_runtime::Guard::observe()?)
         })?;
-        let options = crate::display_handoff::for_running_system(&options);
+        let options =
+            kernel_arguments::bounded(crate::display_handoff::for_running_system(&options))?;
         let kernel = format!("{relative}/vmlinuz-{flavor}");
         let initrd = format!("{relative}/initramfs-{flavor}.img");
         if uefi {

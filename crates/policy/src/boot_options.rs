@@ -7,7 +7,8 @@ use enzimos_platform::{Error, Result, require};
 ///
 /// # Errors
 ///
-/// Fails when the options are invalid or already bind another subvolume ambiguously.
+/// Fails when the options are invalid, already bind another subvolume
+/// ambiguously, or would exceed the kernel's command line limit once bound.
 pub fn root_options(options: &str, subvolume: &str) -> Result<String> {
     safe_id(subvolume)?;
     require(
@@ -37,7 +38,7 @@ pub fn root_options(options: &str, subvolume: &str) -> Result<String> {
     });
     require(!empty, "empty root mount option")?;
     require(bound, "one explicit rootflags value required")?;
-    Ok(result)
+    kernel_arguments::bounded(result)
 }
 pub(crate) fn generation_options(options: &str, generation: &str) -> Result<String> {
     safe_id(generation)?;

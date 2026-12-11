@@ -11,6 +11,25 @@ use std::ops::Range;
 
 use enzimos_platform::{Error, Result};
 
+/// Longest options a boot entry may carry. The kernel keeps 2,047 bytes of its
+/// command line (`COMMAND_LINE_SIZE` with the terminating NUL) and silently
+/// truncates the rest, and the loader adds an `initrd=` argument naming the
+/// initrd path ahead of the entry's options.
+pub(crate) const ENTRY_LIMIT: usize = 2047 - LOADER_RESERVE;
+const LOADER_RESERVE: usize = 256;
+
+/// `options` when a boot entry can carry them whole.
+///
+/// # Errors
+///
+/// Fails when the kernel would truncate them.
+pub(crate) fn bounded(options: String) -> Result<String> {
+    if options.len() > ENTRY_LIMIT {
+        return Err(Error("kernel options exceed the command line limit".into()));
+    }
+    Ok(options)
+}
+
 /// Whitespace as the kernel's `isspace` sees it.
 fn space(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | 0xa0)
@@ -225,10 +244,11 @@ pub(crate) fn edit(options: &str, mut decide: impl FnMut(&Argument<'_>) -> Edit)
 ///
 /// # Errors
 ///
-/// Fails when the parameters end inside a quoted value.
+/// Fails when the parameters end inside a quoted value, or as [`bounded`] does
+/// for the result.
 pub(crate) fn append(options: &str, argument: &str) -> Result<String> {
     if let Some(at) = init(options) {
-        return Ok(format!(
+        return bounded(format!(
             "{}{argument} {}",
             options.get(..at).unwrap_or_default(),
             options.get(at..).unwrap_or_default()
@@ -237,7 +257,7 @@ pub(crate) fn append(options: &str, argument: &str) -> Result<String> {
     if open_quote(options) {
         return Err(Error("kernel options end inside a quoted value".into()));
     }
-    Ok(if options.is_empty() {
+    bounded(if options.is_empty() {
         argument.to_owned()
     } else {
         format!("{options} {argument}")
@@ -368,6 +388,17 @@ mod tests {
         assert_eq!(append("a \"--\" b", "x").unwrap(), "a x \"--\" b");
         assert_eq!(append("-- a=\"open", "x").unwrap(), "x -- a=\"open");
         assert!(append("a b=\"open ", "x").is_err());
+    }
+
+    #[test]
+    fn appends_past_the_command_line_limit_are_refused() {
+        let full = "a".repeat(ENTRY_LIMIT - 2);
+        assert_eq!(append(&full, "x").unwrap().len(), ENTRY_LIMIT);
+        assert!(append(&full, "xy").is_err());
+        let with_init = format!("{} -- init", "a".repeat(ENTRY_LIMIT - 10));
+        assert_eq!(append(&with_init, "x").unwrap().len(), ENTRY_LIMIT);
+        assert!(append(&with_init, "xy").is_err());
+        assert!(bounded("a".repeat(ENTRY_LIMIT + 1)).is_err());
     }
 
     #[test]

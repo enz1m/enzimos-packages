@@ -86,7 +86,7 @@ pub fn present(options: &str) -> bool {
 /// with one separating space. Every other byte is kept: the owner's spacing,
 /// quoted values, arguments for init and any `fbcon=` the owner chose, which
 /// also stops the option being added. Nothing is added to a command line that
-/// ends inside a quoted value.
+/// ends inside a quoted value or has no room left within the kernel's limit.
 #[must_use]
 pub fn options(options: &str, supported: bool) -> String {
     if !supported {

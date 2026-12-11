@@ -884,7 +884,7 @@ fn build_uki_from_sources(
     permission()?;
     require(
         !options.is_empty()
-            && options.len() <= 4096
+            && options.len() <= crate::kernel_arguments::ENTRY_LIMIT
             && options.bytes().all(|b| (32..127).contains(&b)),
         "invalid embedded command line",
     )?;

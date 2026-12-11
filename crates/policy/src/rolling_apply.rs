@@ -1112,7 +1112,8 @@ impl PreparedGeneration {
                 "rolling update {id}: the new generation binds a rotated RSA 2048 TPM policy key"
             );
         }
-        let options = crate::display_handoff::for_running_system(&options);
+        let options =
+            kernel_arguments::bounded(crate::display_handoff::for_running_system(&options))?;
         checkpoint()?;
         let identity = value!({"path":name,"id":self.root["id"],"uuid":self.root["uuid"],
         "ownership":"not-established"});
@@ -1493,5 +1494,20 @@ mod tests {
         assert_eq!(options(&options(&bound, true), false), bound);
         let open = "root=x rootflags=subvol=enzimos-root audit=\"open";
         assert!(generation_options(open, "enzimos-new").is_err());
+    }
+
+    #[test]
+    fn generations_that_would_be_truncated_are_refused() {
+        use crate::display_handoff::{OPTION, options};
+        let base = "root=x rootflags=subvol=enzimos-root ";
+        let fits = format!(
+            "{base}{}",
+            "a".repeat(kernel_arguments::ENTRY_LIMIT - base.len() - " panic=10".len() - 1)
+        );
+        let bound = generation_options(&fits, "enzimos-new").unwrap();
+        assert!(bound.len() <= kernel_arguments::ENTRY_LIMIT);
+        assert_eq!(options(&bound, true), bound, "no room for {OPTION}");
+        assert!(generation_options(&fits, "enzimos-root-with-a-longer-name").is_err());
+        assert!(generation_options(&format!("{fits}aa"), "enzimos-new").is_err());
     }
 }
