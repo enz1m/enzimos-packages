@@ -356,9 +356,7 @@ pub fn settle_locked(
         }
         let publication = crate::boot_management::publisher(&["status"], &mut || lock.recheck())?;
         return Ok(Some(
-            if publication["generation"].as_str() == generation.strip_prefix("api-")
-                && publication["activation"]["action"] == "restart"
-            {
+            if crate::rolling_apply::depthcharge_armed(&publication, generation) {
                 Settled::Prepared("prepared-not-rebooted")
             } else {
                 Settled::Stopped
