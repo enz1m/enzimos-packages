@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # The filesystem package owns /etc/os-release (a symlink to Arch's); keep enzimOS's identity.
+# Replace it by rename, so a failed step leaves the previous identity in place.
 [Trigger]
 Operation = Install
 Operation = Upgrade
@@ -11,4 +12,4 @@ Target = enzimos-native-policy-v2
 [Action]
 Description = Keeping the enzimOS system identity (os-release)...
 When = PostTransaction
-Exec = /usr/bin/sh -c 'rm -f /etc/os-release && install -m0644 /usr/share/enzimos/os-release /etc/os-release || { s=$?; echo "enzimOS: os-release update failed with status $s; continuing" >&2; logger -t enzimos-package-step -p user.warning "os-release update failed with status $s" 2>/dev/null; }; exit 0'
+Exec = /usr/bin/sh -c 'install -m0644 /usr/share/enzimos/os-release /etc/.os-release.enzimos && mv -fT /etc/.os-release.enzimos /etc/os-release || { s=$?; echo "enzimOS: os-release update failed with status $s; continuing" >&2; logger -t enzimos-package-step -p user.warning "os-release update failed with status $s" 2>/dev/null; rm -f /etc/.os-release.enzimos; }; exit 0'

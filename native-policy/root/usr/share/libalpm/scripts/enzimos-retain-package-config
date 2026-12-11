@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 from shutil import copystat
 import stat
+import sys
 from tempfile import NamedTemporaryFile
 
 REPLACEMENTS = {
@@ -218,6 +219,12 @@ def apply_sane_default(root):
 
 
 if __name__ == '__main__':
-    apply_mdns_default(Path('/'))
-    apply_sane_default(Path('/'))
-    retain(Path('/'))
+    # Each step runs on its own, so a failed one never skips the security defaults.
+    failed = False
+    for step in (apply_mdns_default, apply_sane_default, retain):
+        try:
+            step(Path('/'))
+        except Exception as error:
+            print(f'{step.__name__} failed: {error!r}', file=sys.stderr, flush=True)
+            failed = True
+    sys.exit(1 if failed else 0)
