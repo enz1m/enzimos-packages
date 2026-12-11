@@ -60,12 +60,22 @@ fn receipt(guard: &Guard) -> Result<Option<Value>> {
 /// # Errors
 /// Fails if the source, stored review or receipt cannot be read.
 pub fn status() -> Result<Value> {
-    if let Some(receipt) = receipt(&Guard::observe()?)?
+    let guard = Guard::observe()?;
+    if let Some(receipt) = receipt(&guard)?
         && receipt["boot_id"] == operation::boot_id()?
+        && still_prepared(publication(&guard, text(&receipt, "generation")?)?.as_ref())
     {
         return Ok(receipt);
     }
     rolling_update::status()
+}
+
+/// Whether the update a receipt from this boot recorded still waits for its
+/// restart. Once its publication is withdrawn, the receipt no longer holds
+/// back a new check and apply.
+fn still_prepared(publication: Option<&Value>) -> bool {
+    publication
+        .is_some_and(|record| record["phase"] == "complete" && record["rolling_trial"] == true)
 }
 
 fn publication(guard: &Guard, generation: &str) -> Result<Option<Value>> {
@@ -1383,6 +1393,18 @@ mod tests {
         confirmed["generations"]["new"]["first_confirmation"] = value!({"kernel":"new"});
         assert!(confirmable_trial(&confirmed, "new", &publication, "after"));
         assert!(!confirmable_trial(&confirmed, "old", &publication, "after"));
+    }
+
+    #[test]
+    fn a_receipt_counts_only_while_its_trial_is_published() {
+        let complete = value!({"phase":"complete","rolling_trial":true});
+        assert!(still_prepared(Some(&complete)));
+        assert!(!still_prepared(None));
+        for (field, invalid) in [("phase", value!("intent")), ("rolling_trial", value!(null))] {
+            let mut changed = complete.clone();
+            changed[field] = invalid;
+            assert!(!still_prepared(Some(&changed)));
+        }
     }
 
     #[test]
