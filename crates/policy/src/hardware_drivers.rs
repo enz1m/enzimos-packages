@@ -39,9 +39,15 @@ const MAX_ATTEMPTS: u64 = 6;
 const LIMIT: usize = 2 * 1024 * 1024;
 const PACMAN: &str = "/usr/bin/pacman";
 
-fn pacman(args: &[&str], codes: &[i32]) -> Option<String> {
-    let output = operation::query(PACMAN, args, Duration::from_secs(20), LIMIT, codes).ok()?;
-    String::from_utf8(output).ok()
+/// Run pacman and return its output. A lookup (`-Q`, `-Si`) prints what it found and exits with
+/// the number of names it did not find, so only a resolution (`-Sp`) must succeed.
+fn pacman(args: &[&str], lookup: bool) -> Option<String> {
+    let output =
+        enzimos_platform::process::run(PACMAN, args, &[], Duration::from_secs(20), LIMIT).ok()?;
+    if !lookup && !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()
 }
 
 /// What the configured sync databases say about packages, if any are present.
@@ -108,7 +114,7 @@ impl Sync {
         }
         let mut args = vec!["-Si", "--"];
         args.extend(names.iter().map(String::as_str));
-        let rows = pacman(&args, &[0, 1])
+        let rows = pacman(&args, true)
             .map(|text| parse_info(&text))
             .unwrap_or_default();
         Self { known, rows }
@@ -133,14 +139,14 @@ fn closure(targets: &[String]) -> Option<BTreeSet<String>> {
     }
     let mut args = vec!["-Sp", "--needed", "--print-format", "%n", "--"];
     args.extend(targets.iter().map(String::as_str));
-    Some(pacman(&args, &[0])?.lines().map(str::to_owned).collect())
+    Some(pacman(&args, false)?.lines().map(str::to_owned).collect())
 }
 
 fn installed_versions() -> BTreeMap<String, String> {
     let names = hw::packages();
     let mut args = vec!["-Q", "--"];
     args.extend(names.iter().copied());
-    pacman(&args, &[0, 1])
+    pacman(&args, true)
         .unwrap_or_default()
         .lines()
         .filter_map(|line| line.split_once(' '))
@@ -1059,7 +1065,7 @@ mod tests {
         fixture.sync.known = true;
         assert!(fixture.row("broadcom-cv3-fingerprint", root).is_none());
         fixture.sync.rows.insert(
-            "enzimos-driver-cv3-fingerprint".into(),
+            "enzimos-driver-cv3-tod".into(),
             ("enzimos-os".into(), 1, 1),
         );
         let row = fixture.row("broadcom-cv3-fingerprint", root).unwrap();
@@ -1067,7 +1073,7 @@ mod tests {
         assert_eq!(row["policy"], "offered");
         // The same name in the wrong repository does not count.
         fixture.sync.rows.insert(
-            "enzimos-driver-cv3-fingerprint".into(),
+            "enzimos-driver-cv3-tod".into(),
             ("extra".into(), 1, 1),
         );
         assert!(fixture.row("broadcom-cv3-fingerprint", root).is_none());

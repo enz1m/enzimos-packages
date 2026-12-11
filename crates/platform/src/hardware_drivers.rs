@@ -254,11 +254,11 @@ pub const DRIVERS: &[Driver] = &[
         condition: Condition::Modalias(IPTS),
         unbound_only: false,
     },
-    // Arch's libfprint has no TOD loader; the package brings one with the CV3 plugin.
+    // A community plugin for the TOD loader in enzimOS's libfprint; Arch has neither.
     Driver {
         id: "broadcom-cv3-fingerprint",
         sources: &[Source::Package {
-            package: "enzimos-driver-cv3-fingerprint",
+            package: "enzimos-driver-cv3-tod",
             repository: Repository::Enzimos,
         }],
         policy: Policy::Offered,
@@ -872,6 +872,25 @@ mod tests {
             ..Inventory::default()
         };
         assert_eq!(ids(&surface), ["surface-touch"]);
+
+        // The fingerprint function of a ControlVault 3 as its kernel exports it.
+        let controlvault = Inventory {
+            devices: vec![Device {
+                modalias: "usb:v0A5Cp5843d0101dc00dsc00dp00icFEisc00ip00in00".into(),
+                bound: false,
+            }],
+            ..Inventory::default()
+        };
+        assert_eq!(ids(&controlvault), ["broadcom-cv3-fingerprint"]);
+        assert_eq!(matches(&controlvault)[0].driver.policy, Policy::Offered);
+        let other_broadcom_usb = Inventory {
+            devices: vec![Device {
+                modalias: "usb:v0A5Cp5842d0101dc00dsc00dp00icFEisc00ip00in00".into(),
+                bound: false,
+            }],
+            ..Inventory::default()
+        };
+        assert!(matches(&other_broadcom_usb).is_empty());
     }
 
     #[test]
