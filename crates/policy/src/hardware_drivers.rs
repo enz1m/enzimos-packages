@@ -441,6 +441,7 @@ fn snapshot(with_sizes: bool) -> Result<Value> {
     let kernels = tree.kernels.clone();
     let mut names = hw::packages()
         .into_iter()
+        .chain(hw::required())
         .map(str::to_owned)
         .collect::<Vec<_>>();
     names.extend(kernels.iter().map(Kernel::headers_package));
@@ -1228,7 +1229,20 @@ mod tests {
             "enzimos-driver-cv3-tod".into(),
             ("enzimos-os".into(), 1, 1),
         );
+        // The plugin alone is not enough: its TOD libfprint must be published too, and only
+        // from the enzimOS repository.
+        assert!(fixture.row("broadcom-cv3-fingerprint", root).is_none());
+        fixture.sync.rows.insert(
+            "libfprint-tod-enzimos".into(),
+            ("extra".into(), 1, 1),
+        );
+        assert!(fixture.row("broadcom-cv3-fingerprint", root).is_none());
+        fixture.sync.rows.insert(
+            "libfprint-tod-enzimos".into(),
+            ("enzimos-os".into(), 1, 1),
+        );
         let row = fixture.row("broadcom-cv3-fingerprint", root).unwrap();
+        assert_eq!(row["plan"]["packages"], value!(["enzimos-driver-cv3-tod"]));
         assert_eq!(row["licence"], "community");
         assert_eq!(row["policy"], "offered");
         // The same name in the wrong repository does not count.

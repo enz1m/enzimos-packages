@@ -131,6 +131,9 @@ pub struct Driver {
     /// Offer only while no other kernel driver gives the device a network interface. Bus
     /// drivers such as `bcma` and `ssb` bind most Broadcom Wi-Fi chips without providing one.
     pub unserved_only: bool,
+    /// Further enzimOS packages the driver's package depends on. The driver is offered only
+    /// while every one of them is published too.
+    pub requires: &'static [&'static str],
 }
 
 impl Driver {
@@ -212,6 +215,7 @@ pub const DRIVERS: &[Driver] = &[
         licence: Licence::Free,
         condition: Condition::Modalias(IPU6),
         unserved_only: false,
+        requires: &[],
     },
     Driver {
         id: "intel-ipu7-camera",
@@ -220,6 +224,7 @@ pub const DRIVERS: &[Driver] = &[
         licence: Licence::Free,
         condition: Condition::Modalias(IPU7),
         unserved_only: false,
+        requires: &[],
     },
     Driver {
         id: "broadcom-sta-wifi",
@@ -240,6 +245,7 @@ pub const DRIVERS: &[Driver] = &[
         licence: Licence::Proprietary,
         condition: Condition::Modalias(BROADCOM_STA),
         unserved_only: true,
+        requires: &[],
     },
     // Arch has no IPTS package; the source comes from the Linux Surface kernel patches.
     Driver {
@@ -254,8 +260,10 @@ pub const DRIVERS: &[Driver] = &[
         licence: Licence::Free,
         condition: Condition::Modalias(IPTS),
         unserved_only: false,
+        requires: &[],
     },
-    // A community plugin for the TOD loader in enzimOS's libfprint; Arch has neither.
+    // A community libfprint TOD plugin. Arch's libfprint has no TOD loader; the plugin's
+    // libfprint-tod-enzimos carries one for fprintd only, beside Arch's library.
     Driver {
         id: "broadcom-cv3-fingerprint",
         sources: &[Source::Package {
@@ -266,6 +274,7 @@ pub const DRIVERS: &[Driver] = &[
         licence: Licence::Community,
         condition: Condition::Modalias(CONTROLVAULT3),
         unserved_only: false,
+        requires: &["libfprint-tod-enzimos"],
     },
     // Howdy is not in the Arch repositories.
     Driver {
@@ -278,6 +287,7 @@ pub const DRIVERS: &[Driver] = &[
         licence: Licence::Community,
         condition: Condition::CaptureFormat(b"GREY"),
         unserved_only: false,
+        requires: &[],
     },
 ];
 
@@ -286,9 +296,10 @@ pub fn driver(id: &str) -> Option<&'static Driver> {
     DRIVERS.iter().find(|driver| driver.id == id)
 }
 
-/// Whether `package` is a package of some catalog driver, from its expected repository.
+/// Whether `package` is a package Settings installs as some catalog driver. A package a driver
+/// only requires is not: it is that driver's dependency, removed with it.
 pub fn known(package: &str) -> bool {
-    repository(package).is_some()
+    packages().contains(&package)
 }
 
 /// The repository a catalog package must come from.
@@ -298,6 +309,18 @@ pub fn repository(package: &str) -> Option<Repository> {
         .flat_map(|driver| driver.sources)
         .find(|source| source.package() == package)
         .map(|source| source.repository())
+        .or_else(|| required().contains(&package).then_some(Repository::Enzimos))
+}
+
+/// Every further enzimOS package some catalog driver requires, each once.
+pub fn required() -> Vec<&'static str> {
+    let mut names = Vec::new();
+    for name in DRIVERS.iter().flat_map(|driver| driver.requires) {
+        if !names.contains(name) {
+            names.push(*name);
+        }
+    }
+    names
 }
 
 /// Every package any catalog driver can install, each once.
@@ -380,6 +403,9 @@ pub struct Plan {
 /// published for every installed kernel, because a prebuilt package and its DKMS
 /// counterpart conflict. `published` says whether a repository carries a package.
 pub fn plan(driver: &Driver, kernels: &[Kernel], published: &dyn Fn(&str) -> bool) -> Option<Plan> {
+    if !driver.requires.iter().all(|name| published(name)) {
+        return None;
+    }
     let prebuilt = kernels
         .iter()
         .map(|kernel| {
@@ -1000,6 +1026,7 @@ mod tests {
             licence: Licence::Free,
             condition: Condition::CaptureFormat(b"GREY"),
             unserved_only: false,
+            requires: &[],
         };
         let found = |formats: Vec<[u8; 4]>| {
             select(
@@ -1156,6 +1183,11 @@ mod tests {
         assert_eq!(repository("broadcom-wl-dkms"), Some(Repository::Arch));
         assert_eq!(repository("enzimos-ipts-dkms"), Some(Repository::Enzimos));
         assert_eq!(repository("linux-headers"), None);
+        assert_eq!(
+            repository("libfprint-tod-enzimos"),
+            Some(Repository::Enzimos)
+        );
+        assert!(known("enzimos-driver-cv3-tod") && !known("libfprint-tod-enzimos"));
         assert!(Repository::Arch.serves("extra") && !Repository::Arch.serves("enzimos-os"));
         assert_eq!(
             driver("broadcom-sta-wifi").unwrap().package(),
