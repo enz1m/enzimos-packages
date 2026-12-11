@@ -27,7 +27,8 @@ use std::{
 const RECORD: &str = "boot-inputs.json";
 /// Files mkinitcpio reads that the image does not carry unchanged under the
 /// same path: its configuration, presets and hooks, the unlock table, and the
-/// console and splash settings its hooks translate.
+/// console and splash settings its hooks translate. The module option
+/// directories are listed so that a new file in them is noticed.
 const SOURCES: &[&str] = &[
     "etc/mkinitcpio.conf",
     "etc/mkinitcpio.conf.d",
@@ -36,6 +37,8 @@ const SOURCES: &[&str] = &[
     "usr/lib/initcpio",
     "etc/crypttab.initramfs",
     "etc/vconsole.conf",
+    "etc/modprobe.d",
+    "usr/lib/modprobe.d",
     "etc/plymouth",
     "usr/share/plymouth/plymouthd.defaults",
 ];
@@ -47,6 +50,12 @@ fn describe(payload: Option<impact::Payload>) -> String {
         Some(impact::Payload::Link(target)) => format!("link {}", target.display()),
         Some(impact::Payload::Other) => "other".into(),
     }
+}
+
+/// The recorded form of `path` in `root`. A path that cannot be inspected is
+/// recorded as such, so it cannot make every later update rebuild.
+fn current(root: &File, path: &str) -> String {
+    impact::installed_payload(root, path).map_or_else(|_| "unreadable".into(), describe)
 }
 
 fn hex(digest: &[u8; 32]) -> String {
@@ -106,8 +115,7 @@ fn compare(record: &Value, root: &File, images: &Value) -> Result<Option<String>
         return Ok(Some("the boot input record is incomplete".into()));
     };
     for (path, recorded) in inputs {
-        let current = impact::installed_payload(root, path).map(describe);
-        if current.as_deref().ok() != recorded.as_str() {
+        if recorded.as_str() != Some(current(root, path).as_str()) {
             return Ok(Some(format!("/{path} changed")));
         }
     }
@@ -126,12 +134,15 @@ pub(super) fn observe(
     state: Option<&State>,
     root: &File,
     images: &Value,
-) -> Result<()> {
-    if let Some(reason) = changed(state, root, images)? {
+) {
+    // An input that cannot be compared is treated as changed: a rebuild is
+    // always safe, while an error would refuse the update.
+    let reason = changed(state, root, images)
+        .unwrap_or_else(|error| Some(format!("boot inputs cannot be compared: {error}")));
+    if let Some(reason) = reason {
         eprintln!("managed live update: boot images will be rebuilt: {reason}");
         found.boot_inputs_changed();
     }
-    Ok(())
 }
 
 /// The inputs of the given images: each regular member identical to the file
@@ -157,8 +168,8 @@ fn inputs(root: &File, images: &BTreeMap<String, Vec<u8>>) -> Result<Value> {
     }
     let mut described = serde_json::Map::new();
     for path in paths {
-        let payload = impact::installed_payload(root, &path)?;
-        described.insert(path, value!(describe(payload)));
+        let payload = current(root, &path);
+        described.insert(path, value!(payload));
     }
     Ok(Value::Object(described))
 }
@@ -295,6 +306,15 @@ mod tests {
             compared(&record, &root),
             Some("/etc/mkinitcpio.conf.d/20-local.conf was added".into())
         );
+    }
+
+    #[test]
+    fn a_new_module_option_file_needs_a_rebuild() {
+        let (directory, root, record) = published();
+        let options = directory.path().join("etc/modprobe.d/local.conf");
+        fs::create_dir_all(options.parent().unwrap()).unwrap();
+        fs::write(options, b"options snd_hda_intel power_save=0\n").unwrap();
+        assert!(compared(&record, &root).is_some_and(|reason| reason.contains("/etc/modprobe.d")));
     }
 
     #[test]

@@ -757,7 +757,7 @@ fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
     let anchors = boot::live_intent(&record["boot"])?;
     let (members, images) = boot::initramfs_members(&record["boot"], &anchors)?;
     let mut impact = impact::projected(root, &transaction_names(t), &archives, &members)?;
-    boot_inputs::observe(&mut impact, Some(state), root, &images)?;
+    boot_inputs::observe(&mut impact, Some(state), root, &images);
     if let Some(review) = t.review.as_deref()
         && component.is_none()
     {
@@ -1016,7 +1016,7 @@ fn transition(t: &Transaction, state: &State, action: &str, lock: files::Lock) -
     // Publication needs the anchors recorded for a boot-changing intent. A
     // change made only by this transaction's scriptlets waits for the next update.
     if held_boot_view(&r) && r.get("boot_images").is_some() {
-        boot_inputs::observe(&mut impact, Some(state), &root, &r["boot_images"])?;
+        boot_inputs::observe(&mut impact, Some(state), &root, &r["boot_images"]);
     }
     r["affected"] = value!(impact.flags());
     r["restart_reasons"] = value!(impact.reasons);

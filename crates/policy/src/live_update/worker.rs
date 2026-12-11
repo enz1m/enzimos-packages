@@ -163,7 +163,7 @@ fn predict(check: &rolling_update::Check, root: &std::fs::File) -> Result<Value>
         super::State::optional()?.as_ref(),
         root,
         &images,
-    )?;
+    );
     Ok(found.prediction())
 }
 
