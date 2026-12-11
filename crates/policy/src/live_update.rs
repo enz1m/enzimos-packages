@@ -722,6 +722,10 @@ fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
             let epoch = trust::epoch(state, &databases)?;
             (databases, epoch)
         }
+    } else if t.add.is_empty() {
+        // Removing packages reads no repository: a system that has never
+        // synchronized its databases can still remove a package.
+        (value!({}), value!({"manifest":null,"manifest_sha256":null}))
     } else {
         let databases = trust::databases(&t.repositories)?;
         let epoch = trust::epoch(state, &databases)?;

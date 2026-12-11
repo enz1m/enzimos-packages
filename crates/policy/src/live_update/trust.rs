@@ -39,7 +39,15 @@ pub(super) fn databases_at(sync: &Path, repos: &[String]) -> Result<Value> {
             }
             Err(error) => return Err(error.into()),
         };
-        let row = value!({"sha256":digest(&path)?,"sig_sha256":signature});
+        let database = match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error(format!(
+                    "the {repo} package database has not been downloaded; update with pacman -Syu"
+                )));
+            }
+            _ => digest(&path)?,
+        };
+        let row = value!({"sha256":database,"sig_sha256":signature});
         require(
             census.insert(repo.clone(), row).is_none(),
             "duplicate live repository",
@@ -168,4 +176,22 @@ pub(super) fn archive(add: &Add, manifest: &Value) -> Result<Value> {
         value!({"name":add.name,"version":add.version,"repo":add.repo,
         "sha256":sha,"sig_sha256":signature,"filename":add.filename,"affected":add.affected}),
     )
+}
+
+#[cfg(test)]
+mod missing_database_tests {
+    use super::*;
+
+    #[test]
+    fn a_never_synchronized_repository_is_named() {
+        let sync = tempfile::tempdir().unwrap();
+        let error = databases_at(sync.path(), &["extra".into()]).unwrap_err();
+        assert!(
+            error
+                .0
+                .contains("extra package database has not been downloaded"),
+            "{}",
+            error.0
+        );
+    }
 }
