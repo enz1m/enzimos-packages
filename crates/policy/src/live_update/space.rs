@@ -109,25 +109,47 @@ pub(super) fn preflight(
     let packages = enzimos_platform::json::array(&review["packages"])?;
     let recovery = recovery_reserve(&esp, packages.iter().filter_map(|row| row["name"].as_str()))?;
     let stage = boot::Stage::build(guard.root_descriptor()?, true, &mut || lock.recheck())?;
-    let needed = required(
+    let core = required(
         stage.required_space(&esp)?,
-        recovery,
+        0,
         review["predicted"]["action"] == "restart",
     )?;
-    if update_resources::available(&esp.directory)? < needed {
+    if update_resources::available(&esp.directory)? < add(core, recovery)? {
         retire_legacy(guard, lock)?;
-        if update_resources::available(&esp.directory)? < needed {
-            retention::make_room(
+        if update_resources::available(&esp.directory)? < add(core, recovery)? {
+            room(
                 state,
                 super::field(&guard.configuration, "control_subvol")?,
                 lock,
-                needed,
+                core,
+                recovery,
             )?;
         }
     }
     esp.recheck()?;
-    check_available(&esp, needed)?;
-    Ok(needed)
+    check_available(&esp, core)?;
+    Ok(core)
+}
+
+/// Make room for the update itself. Restore points are never retired only to
+/// fit a refreshed recovery environment: its publisher skips itself when the
+/// boot volume is too small, and the update goes ahead.
+fn room(
+    state: &State,
+    control: &str,
+    lock: &files::Lock,
+    core: u64,
+    recovery: u64,
+) -> Result<bool> {
+    let retired = retention::make_room(state, control, lock, core)?;
+    if recovery > 0
+        && update_resources::available(&Volume::observe()?.directory)? < add(core, recovery)?
+    {
+        eprintln!(
+            "managed live update: the recovery environment will not be updated: not enough space on the boot partition"
+        );
+    }
+    Ok(retired)
 }
 
 pub(super) fn recheck_review(review: &serde_json::Value) -> Result<()> {
@@ -141,8 +163,19 @@ fn check_available(esp: &Volume, needed: u64) -> Result<()> {
     let free = update_resources::available(&esp.directory)?;
     if free < needed {
         eprintln!("live update ESP budget: available={free} required={needed}");
+        explain(free, needed);
     }
     require(free >= needed, ESP_SPACE)
+}
+
+/// Say what to do in words, ahead of the stable refusal code.
+pub(super) fn explain(free: u64, needed: u64) {
+    eprintln!(
+        "managed live update: not enough space on the boot partition: {} MiB needed, {} MiB free. \
+         Remove older restore points in Settings, or free space on the boot partition, then update again.",
+        needed.div_ceil(MIB),
+        free / MIB
+    );
 }
 
 pub(super) fn early_legacy_retention(
@@ -325,14 +358,22 @@ pub(super) fn for_capture(
     esp: &Volume,
     recovery: u64,
     changes_boot: bool,
-) -> Result<bool> {
+) -> Result<(bool, u64)> {
     let publication = stage.required_space(esp)?;
-    let needed = required(publication, recovery, changes_boot)?;
+    let core = required(publication, 0, changes_boot)?;
     let free = update_resources::available(&esp.directory)?;
     eprintln!(
-        "live update ESP budget: available={free} restore={publication} recovery={recovery} total={needed}"
+        "live update ESP budget: available={free} restore={publication} recovery={recovery} total={}",
+        add(core, recovery)?
     );
-    retention::make_room(state, control, lock, needed)
+    let retired = room(state, control, lock, core, recovery)?;
+    // Keep the recovery reserve only when it still fits beside this update.
+    let kept = if update_resources::available(&esp.directory)? >= add(core, recovery)? {
+        recovery
+    } else {
+        0
+    };
+    Ok((retired, kept))
 }
 
 fn required(publication: u64, recovery: u64, changes_boot: bool) -> Result<u64> {

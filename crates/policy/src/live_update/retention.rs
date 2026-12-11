@@ -545,7 +545,11 @@ pub(super) fn make_room(
             }
         }
     }
-    require(enough_space()?, super::space::ESP_SPACE)?;
+    let free = crate::update_resources::available(&volume.directory)?;
+    if free < needed {
+        super::space::explain(free, needed);
+    }
+    require(free >= needed, super::space::ESP_SPACE)?;
     Err(Error(
         "dated restore point retention has no unreferenced candidate".into(),
     ))

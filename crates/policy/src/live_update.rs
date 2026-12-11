@@ -832,7 +832,7 @@ fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
     let esp = crate::boot_volume::Volume::observe()?;
     let reserve = space::recovery_reserve(&esp, t.add.iter().map(|row| row.name.as_str()))?;
     let stage = boot::Stage::build(&saved, true, &mut || lock.recheck())?;
-    if space::for_capture(
+    let (retired, reserve) = space::for_capture(
         state,
         &control,
         lock,
@@ -840,7 +840,8 @@ fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
         &esp,
         reserve,
         impact.flags() & 4 != 0,
-    )? {
+    )?;
+    if retired {
         record["boot"] = boot::intent()?;
         if boot_guard {
             record["live_anchors"] = boot::live_intent(&record["boot"])?;
