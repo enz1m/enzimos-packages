@@ -308,10 +308,20 @@ pub fn apply(expected: &str) -> Result<Value> {
     )?;
     job(&state, expected, "running", Value::Null)?;
     let _inhibitor;
+    // The approved review, or its automatic re-check after routine mirror churn.
+    let mut effective = expected.to_owned();
     let result = match super::sleep::inhibit() {
         Ok(fd) => {
             _inhibitor = fd;
-            apply_reviewed(expected)
+            match apply_reviewed(expected) {
+                Err(error) if error.0 == DATABASES_CHANGED => {
+                    recheck(expected).and_then(|digest| {
+                        effective = digest;
+                        apply_reviewed(&effective)
+                    })
+                }
+                other => other,
+            }
         }
         Err(error) => Err(error),
     };
@@ -325,7 +335,7 @@ pub fn apply(expected: &str) -> Result<Value> {
         }
         Err(error) => {
             if state.read(super::CURRENT, LIMIT)?.is_some_and(|row| {
-                row["review_sha256"] == expected
+                row["review_sha256"] == effective.as_str()
                     && matches!(row["phase"].as_str(), Some("intent" | "snapshot-verified"))
             }) && let Err(recovery) = super::reconcile()
             {
@@ -340,6 +350,42 @@ pub fn apply(expected: &str) -> Result<Value> {
             Err(error)
         }
     }
+}
+
+const DATABASES_CHANGED: &str = "effective sync databases changed after review";
+const REVIEW_CHANGED: &str = "review-changed";
+
+/// Whether a fresh review only adds routine Arch mirror churn to an approved one:
+/// the enzimOS repositories, the predicted restart or sign-out, and the removals stay.
+fn same_consent(approved: &Value, fresh: &Value) -> bool {
+    let removals = |review: &Value| -> std::collections::BTreeSet<String> {
+        review["removals"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row["name"].as_str().map(str::to_owned))
+            .collect()
+    };
+    fresh["status"] == "available"
+        && fresh["predicted"] == approved["predicted"]
+        && trust::COVERED.iter().all(|repo| {
+            fresh["databases"][*repo] == approved["databases"][*repo]
+                && fresh["signatures"][*repo] == approved["signatures"][*repo]
+        })
+        && removals(fresh).is_subset(&removals(approved))
+}
+
+/// Review again once after the mirror moved; continue only when consent still holds.
+fn recheck(expected: &str) -> Result<String> {
+    let approved = approved(expected)?;
+    let fresh = check()?;
+    let digest = json::string(&fresh["review_sha256"])?.to_owned();
+    if !same_consent(&approved, &fresh) {
+        eprintln!("managed live update: repositories changed since review; a new review is ready");
+        return Err(Error(REVIEW_CHANGED.into()));
+    }
+    eprintln!("managed live update: Arch repositories changed since review; applying the re-check");
+    Ok(digest)
 }
 
 fn apply_reviewed(expected: &str) -> Result<Value> {
@@ -361,7 +407,7 @@ fn apply_reviewed(expected: &str) -> Result<Value> {
         .prefix("enzimos-live-review-")
         .tempdir_in("/run")?;
     let conf = workspace.path().join("pacman.conf");
-    let (body, _) = rolling_update::config()?;
+    let (body, repos) = rolling_update::config()?;
     require(
         review["config_sha256"] == json::sha256(&body),
         "stale live configuration",
@@ -387,6 +433,10 @@ fn apply_reviewed(expected: &str) -> Result<Value> {
         Duration::from_secs(600),
         LIMIT,
     ))?;
+    require(
+        trust::databases(&repos)? == recorded_databases(&review)?,
+        DATABASES_CHANGED,
+    )?;
     let output = process::run(
         rolling_update::TRANSACTION,
         &["live-commit", path, DB, GPG, CACHE, REVIEW_PATH, expected],
@@ -433,14 +483,40 @@ pub fn verify_review(review: &Value, expected: &str, configuration: &[u8]) -> Re
         "installed inventory, Pacman configuration, or trust keyring changed after review",
     )?;
     let db = trust::databases(&repos)?;
-    require(
-        db == recorded_databases(review)?,
-        "effective sync databases changed after review",
-    )?;
+    require(db == recorded_databases(review)?, DATABASES_CHANGED)?;
     let verified = trust::epoch(&State::open(false)?, &db)?;
     require(
         review["live_epoch"] == verified["manifest_sha256"]
             && field(review, "source")? == "rolling",
         "verified release epoch changed after review",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mirror_churn_keeps_consent_only_for_the_same_outcome() {
+        let approved = value!({"status":"available",
+            "predicted":{"action":"restart","reason":"kernel"},
+            "databases":{"enzimos":"a","enzimos-os":"b","extra":"c"},
+            "signatures":{"enzimos":"s","enzimos-os":"t","extra":null},
+            "removals":[{"name":"old"}]});
+        let mut fresh = approved.clone();
+        fresh["databases"]["extra"] = value!("d");
+        fresh["removals"] = value!([]);
+        assert!(same_consent(&approved, &fresh));
+        let mut release = fresh.clone();
+        release["databases"]["enzimos-os"] = value!("e");
+        assert!(!same_consent(&approved, &release));
+        let mut restart = fresh.clone();
+        restart["predicted"] = value!({"action":"sign-out"});
+        assert!(!same_consent(&approved, &restart));
+        let mut removal = fresh.clone();
+        removal["removals"] = value!([{"name":"other"}]);
+        assert!(!same_consent(&approved, &removal));
+        fresh["status"] = value!("up-to-date");
+        assert!(!same_consent(&approved, &fresh));
+    }
 }

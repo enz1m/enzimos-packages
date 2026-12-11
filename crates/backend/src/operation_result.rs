@@ -293,7 +293,7 @@ pub(crate) fn validate(record: &Value) -> Result<()> {
             _ => false,
         },
         Some("live-update-apply") => match r["status"].as_str() {
-            Some("nothing-to-do") => fields(r, "status").is_ok(),
+            Some("nothing-to-do" | "review-changed") => fields(r, "status").is_ok(),
             Some("applied" | "applied-restart" | "applied-sign-out") => {
                 fields(r, "status id")?;
                 r["id"].is_string()

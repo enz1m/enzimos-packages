@@ -273,6 +273,9 @@ impl Native {
                         Some("complete") => {
                             return Ok(value!({"status":job["result"],"id":status["id"]}));
                         }
+                        Some("failed") if job["result"] == "review-changed" => {
+                            return Ok(value!({"status":"review-changed"}));
+                        }
                         Some("failed" | "refused") => {
                             return Ok(value!({"status":"failed","id":status["id"],
                                 "interrupted":status["interrupted"] == true,

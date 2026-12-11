@@ -43,6 +43,9 @@ stay disabled.
 Settings binds approval to the plan, inventory, repositories, effective config,
 trust epoch and exact operations. Checks resolve using disposable sync DBs.
 Apply re-resolves under the real lock and sends a changed plan back to review.
+When only Arch sync databases moved, apply re-checks once and continues if the
+enzimOS databases, the predicted restart or sign-out, and the removals are
+unchanged.
 Pin the executing worker and compatible hook protocol across self-updates.
 The supervised job survives Settings closing. Cancellation is available before
 the irreversible boundary.
