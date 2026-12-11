@@ -128,8 +128,9 @@ pub struct Driver {
     pub licence: Licence,
     /// Device match.
     pub condition: Condition,
-    /// Offer only for devices that no kernel driver has claimed.
-    pub unbound_only: bool,
+    /// Offer only while no other kernel driver gives the device a network interface. Bus
+    /// drivers such as `bcma` and `ssb` bind most Broadcom Wi-Fi chips without providing one.
+    pub unserved_only: bool,
 }
 
 impl Driver {
@@ -210,7 +211,7 @@ pub const DRIVERS: &[Driver] = &[
         policy: Policy::Automatic,
         licence: Licence::Free,
         condition: Condition::Modalias(IPU6),
-        unbound_only: false,
+        unserved_only: false,
     },
     Driver {
         id: "intel-ipu7-camera",
@@ -218,7 +219,7 @@ pub const DRIVERS: &[Driver] = &[
         policy: Policy::Offered,
         licence: Licence::Free,
         condition: Condition::Modalias(IPU7),
-        unbound_only: false,
+        unserved_only: false,
     },
     Driver {
         id: "broadcom-sta-wifi",
@@ -238,7 +239,7 @@ pub const DRIVERS: &[Driver] = &[
         policy: Policy::Offered,
         licence: Licence::Proprietary,
         condition: Condition::Modalias(BROADCOM_STA),
-        unbound_only: true,
+        unserved_only: true,
     },
     // Arch has no IPTS package; the source comes from the Linux Surface kernel patches.
     Driver {
@@ -252,7 +253,7 @@ pub const DRIVERS: &[Driver] = &[
         policy: Policy::Automatic,
         licence: Licence::Free,
         condition: Condition::Modalias(IPTS),
-        unbound_only: false,
+        unserved_only: false,
     },
     // A community plugin for the TOD loader in enzimOS's libfprint; Arch has neither.
     Driver {
@@ -264,7 +265,7 @@ pub const DRIVERS: &[Driver] = &[
         policy: Policy::Offered,
         licence: Licence::Community,
         condition: Condition::Modalias(CONTROLVAULT3),
-        unbound_only: false,
+        unserved_only: false,
     },
     // Howdy is not in the Arch repositories.
     Driver {
@@ -276,7 +277,7 @@ pub const DRIVERS: &[Driver] = &[
         policy: Policy::Offered,
         licence: Licence::Community,
         condition: Condition::CaptureFormat(b"GREY"),
-        unbound_only: false,
+        unserved_only: false,
     },
 ];
 
@@ -549,8 +550,21 @@ pub fn loaded(module: &str) -> bool {
 pub struct Device {
     /// Kernel modalias.
     pub modalias: String,
-    /// Whether a kernel driver is bound.
-    pub bound: bool,
+    /// The kernel driver bound to the device, if any.
+    pub driver: Option<String>,
+    /// Whether the device, or a core beneath it, has a network interface.
+    pub network: bool,
+}
+
+impl Device {
+    /// Whether a kernel module other than `driver`'s own gives this device a network interface.
+    fn served_by_other(&self, driver: &Driver) -> bool {
+        let own = match driver.dkms() {
+            Some(Source::Dkms { module, .. }) => Some(module),
+            _ => None,
+        };
+        self.network && !(own.is_some() && self.driver.as_deref() == own)
+    }
 }
 
 /// The hardware facts matching reads.
@@ -614,18 +628,35 @@ fn bus_devices(sys: &Path) -> Vec<Device> {
         for entry in entries.filter_map(Result::ok).take(BUS_LIMIT) {
             let path = entry.path();
             if let Some(modalias) = read_line(&path.join("modalias")) {
-                let bound = fs::symlink_metadata(path.join("driver")).is_ok();
-                devices.push(Device { modalias, bound });
+                devices.push(Device {
+                    modalias,
+                    driver: fs::read_link(path.join("driver"))
+                        .ok()
+                        .and_then(|link| Some(link.file_name()?.to_str()?.to_owned())),
+                    network: has_network(&path),
+                });
             }
         }
     }
     if let Some(modalias) = read_line(&sys.join("class/dmi/id/modalias")) {
         devices.push(Device {
             modalias,
-            bound: true,
+            ..Device::default()
         });
     }
     devices
+}
+
+/// Whether a network interface sits on the device or on a bus core one level beneath it,
+/// where `bcma` and `ssb` put the Wi-Fi function.
+fn has_network(device: &Path) -> bool {
+    device.join("net").is_dir()
+        || fs::read_dir(device).is_ok_and(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .take(256)
+                .any(|entry| entry.path().join("net").is_dir())
+        })
 }
 
 fn video_nodes(sys: &Path) -> Vec<PathBuf> {
@@ -727,7 +758,7 @@ fn select(catalog: &[Driver], inventory: &Inventory) -> Vec<Detected> {
                 Condition::Modalias(patterns) => inventory
                     .devices
                     .iter()
-                    .filter(|device| !driver.unbound_only || !device.bound)
+                    .filter(|device| !driver.unserved_only || !device.served_by_other(driver))
                     .find(|device| patterns.iter().any(|p| glob(p, &device.modalias)))
                     .map(|device| device.modalias.clone()),
                 Condition::CaptureFormat(format) => inventory
@@ -800,7 +831,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_bus_modaliases_and_bound_state() {
+    fn reads_bus_modaliases_drivers_and_network_interfaces() {
         let root = tempfile::tempdir().unwrap();
         let sys = root.path();
         device(
@@ -811,6 +842,15 @@ mod tests {
             true,
         );
         device(sys, "usb", "1-6", "usb:v0BDAp5513d0021dcEFdsc02dp01", false);
+        // A Wi-Fi core beneath its bus bridge, as bcma lays it out.
+        device(
+            sys,
+            "pci",
+            "0000:02:00.0",
+            "pci:v000014E4d00004331sv0sd0bc02sc80i00",
+            true,
+        );
+        fs::create_dir_all(sys.join("bus/pci/devices/0000:02:00.0/bcma0:1/net/wlan0")).unwrap();
         fs::create_dir_all(sys.join("bus/pci/devices/0000:00:1f.0")).unwrap();
         fs::create_dir_all(sys.join("class/dmi/id")).unwrap();
         fs::write(
@@ -825,15 +865,21 @@ mod tests {
             [
                 Device {
                     modalias: "dmi:bvnExampleVendor:svnExampleVendor:".into(),
-                    bound: true
+                    ..Device::default()
+                },
+                Device {
+                    modalias: "pci:v000014E4d00004331sv0sd0bc02sc80i00".into(),
+                    driver: Some("x".into()),
+                    network: true,
                 },
                 Device {
                     modalias: "pci:v00008086d0000A75Dsv0sd0bc04sc80i00".into(),
-                    bound: true
+                    driver: Some("x".into()),
+                    network: false,
                 },
                 Device {
                     modalias: "usb:v0BDAp5513d0021dcEFdsc02dp01".into(),
-                    bound: false
+                    ..Device::default()
                 },
             ]
         );
@@ -847,7 +893,7 @@ mod tests {
         let ipu6 = Inventory {
             devices: vec![Device {
                 modalias: "pci:v00008086d0000A75Dsv1sd2bc04sc80i00".into(),
-                bound: true,
+                ..Device::default()
             }],
             ..Inventory::default()
         };
@@ -857,7 +903,7 @@ mod tests {
         let ipu7 = Inventory {
             devices: vec![Device {
                 modalias: "pci:v00008086d0000645Dsv1sd2bc04sc80i00".into(),
-                bound: true,
+                ..Device::default()
             }],
             ..Inventory::default()
         };
@@ -867,7 +913,7 @@ mod tests {
         let surface = Inventory {
             devices: vec![Device {
                 modalias: "mei::3e8d0870-271a-4208-8eb5-9acb9402ae04:01:".into(),
-                bound: false,
+                ..Device::default()
             }],
             ..Inventory::default()
         };
@@ -877,7 +923,7 @@ mod tests {
         let controlvault = Inventory {
             devices: vec![Device {
                 modalias: "usb:v0A5Cp5843d0101dc00dsc00dp00icFEisc00ip00in00".into(),
-                bound: false,
+                ..Device::default()
             }],
             ..Inventory::default()
         };
@@ -886,7 +932,7 @@ mod tests {
         let other_broadcom_usb = Inventory {
             devices: vec![Device {
                 modalias: "usb:v0A5Cp5842d0101dc00dsc00dp00icFEisc00ip00in00".into(),
-                bound: false,
+                ..Device::default()
             }],
             ..Inventory::default()
         };
@@ -894,27 +940,25 @@ mod tests {
     }
 
     #[test]
-    fn offers_broadcom_sta_only_when_no_kernel_driver_claims_the_chip() {
+    fn offers_broadcom_sta_unless_another_driver_provides_wifi() {
         let chip = "pci:v000014E4d000043A0sv0000106Bsd00000117bc02sc80i00";
-        let claimed = Inventory {
+        let inventory = |driver: Option<&str>, network: bool| Inventory {
             devices: vec![Device {
                 modalias: chip.into(),
-                bound: true,
+                driver: driver.map(str::to_owned),
+                network,
             }],
             ..Inventory::default()
         };
-        assert!(matches(&claimed).is_empty());
-        let unclaimed = Inventory {
-            devices: vec![Device {
-                modalias: chip.into(),
-                bound: false,
-            }],
-            ..Inventory::default()
-        };
-        let rows = matches(&unclaimed);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].driver.licence, Licence::Proprietary);
-        assert_eq!(rows[0].driver.policy, Policy::Offered);
+        // A working kernel driver (brcmsmac or b43 on a bcma core) needs nothing more.
+        assert!(matches(&inventory(Some("bcma-pci-bridge"), true)).is_empty());
+        // bcma binds the chip at boot without giving it an interface; wl serves it once loaded.
+        for (driver, network) in [(None, false), (Some("bcma-pci-bridge"), false), (Some("wl"), true)] {
+            let rows = matches(&inventory(driver, network));
+            assert_eq!(rows.len(), 1, "{driver:?}");
+            assert_eq!(rows[0].driver.licence, Licence::Proprietary);
+            assert_eq!(rows[0].driver.policy, Policy::Offered);
+        }
     }
 
     #[test]
@@ -955,7 +999,7 @@ mod tests {
             policy: Policy::Offered,
             licence: Licence::Free,
             condition: Condition::CaptureFormat(b"GREY"),
-            unbound_only: false,
+            unserved_only: false,
         };
         let found = |formats: Vec<[u8; 4]>| {
             select(
