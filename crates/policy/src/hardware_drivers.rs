@@ -15,7 +15,9 @@ use crate::{
 };
 use enzimos_platform::{
     Error, Result, files,
-    hardware_drivers::{self as hw, Build, DRIVERS, Detected, Driver, Kernel, Policy, Source},
+    hardware_drivers::{
+        self as hw, Build, DRIVERS, Detected, Driver, Kernel, KernelBuild, Policy, Source,
+    },
     json, require,
 };
 use serde_json::{Map, Value, json as value};
@@ -214,7 +216,8 @@ struct Facts<'a> {
     running: &'a str,
     building: bool,
     boot: Option<u64>,
-    root: &'a Path,
+    /// Per-kernel DKMS state of a source, as the next boot sees it.
+    builds: &'a dyn Fn(Source) -> Vec<KernelBuild>,
     loaded: &'a dyn Fn(&str) -> bool,
 }
 
@@ -278,9 +281,16 @@ fn row(driver: &Driver, facts: &Facts) -> Option<Value> {
         _ => None,
     };
     let builds = match (installed, dkms) {
-        (Some(Source::Dkms { .. }), Some(source)) => {
-            hw::builds(facts.root, source, facts.kernels, facts.building)
-        }
+        (Some(Source::Dkms { .. }), Some(source)) => (facts.builds)(source)
+            .into_iter()
+            .map(|mut row| {
+                if facts.building && matches!(row.state, Build::Pending | Build::Failed) {
+                    row.state = Build::Building;
+                    row.log = None;
+                }
+                row
+            })
+            .collect(),
         _ => Vec::new(),
     };
     let headers_needed = builds
@@ -427,7 +437,8 @@ fn snapshot(with_sizes: bool) -> Result<Value> {
     let versions = installed_versions();
     let origins = origins()?;
     let attempts = attempts()?;
-    let kernels = hw::kernels(Path::new("/"));
+    let tree = Tree::read();
+    let kernels = tree.kernels.clone();
     let mut names = hw::packages()
         .into_iter()
         .map(str::to_owned)
@@ -445,7 +456,7 @@ fn snapshot(with_sizes: bool) -> Result<Value> {
         running: &running,
         building: hw::dkms_running(),
         boot: boot_time(),
-        root: Path::new("/"),
+        builds: &|source| tree.builds(source),
         loaded: &hw::loaded,
     };
     let mut rows = Vec::<Value>::new();
@@ -466,6 +477,8 @@ fn snapshot(with_sizes: bool) -> Result<Value> {
     Ok(value!({
         "schema": 1,
         "available": ai_components::enabled()?,
+        // A live update is waiting for a restart; no package change is admitted until then.
+        "restart_first": crate::live_update::restart_first().unwrap_or(false),
         "running_kernel": running,
         "kernels": kernels,
         "drivers": rows,
@@ -497,7 +510,10 @@ pub(crate) fn selection_state(selection: &Value) -> Result<Value> {
         "job-plan-invalid",
     )?;
     let snapshot = snapshot(false)?;
-    require(snapshot["available"] == true, "operation-unavailable")?;
+    require(
+        snapshot["available"] == true && snapshot["restart_first"] != true,
+        "operation-unavailable",
+    )?;
     let row = find(&snapshot, package)?;
     let headers = row["headers_needed"]
         .as_array()
@@ -546,7 +562,8 @@ fn removal_headers(row: &Value) -> Vec<String> {
     if others {
         return Vec::new();
     }
-    hw::kernels(Path::new("/"))
+    Tree::read()
+        .kernels
         .iter()
         .filter(|kernel| kernel.headers)
         .map(Kernel::headers_package)
@@ -661,7 +678,7 @@ pub fn rebuild(selection: &Value) -> Result<Value> {
     let Some(Source::Dkms { name, .. }) = driver.dkms() else {
         return Err(Error("job-plan-invalid".into()));
     };
-    let kernels = hw::kernels(Path::new("/"));
+    let kernels = Tree::read().kernels;
     let kernel = kernels
         .iter()
         .find(|kernel| kernel.release == release)
@@ -680,11 +697,12 @@ pub fn rebuild(selection: &Value) -> Result<Value> {
         .max()
         .ok_or_else(|| Error("job-plan-changed".into()))?;
     let module = format!("{name}/{version}");
+    // DKMS and the owner signature must see the tree the next boot uses.
     let result = enzimos_platform::process::run(
-        "/usr/bin/dkms",
-        &["install", "--force", &module, "-k", release],
+        GATE,
+        &["hardware-drivers-build", &module, release],
         &[],
-        Duration::from_secs(20 * 60),
+        Duration::from_secs(25 * 60),
         LIMIT,
     )?;
     if !result.status.success() {
@@ -694,8 +712,146 @@ pub fn rebuild(selection: &Value) -> Result<Value> {
         );
         return Ok(value!({"status":"build-failed","package":package}));
     }
-    crate::secure_modules::sign_current_root()?;
     Ok(value!({"status":"built","package":package}))
+}
+
+const GATE: &str = "/usr/lib/enzimos-native/enzimos-live-gate";
+const MODULES: &str = "/usr/lib/modules";
+
+/// Enter a private mount namespace without the retained module view.
+///
+/// After a live update the running kernel keeps the module tree it booted with, mounted over
+/// `/usr/lib/modules`; kernels, headers and DKMS modules the update installed sit beneath it
+/// until the next boot. Callers run in a child process so the daemon keeps its own view.
+#[allow(unsafe_code, reason = "Linux syscall ABI (unshare, mount, umount2).")]
+fn enter_installed_tree() -> Result<()> {
+    operation::root_only()?;
+    // SAFETY: Plain flag arguments; the string pointers are static NUL-terminated literals.
+    let private = unsafe {
+        libc::unshare(libc::CLONE_NEWNS) == 0
+            && libc::mount(
+                std::ptr::null(),
+                c"/".as_ptr(),
+                std::ptr::null(),
+                libc::MS_REC | libc::MS_PRIVATE,
+                std::ptr::null(),
+            ) == 0
+    };
+    require(private, "private mount namespace for the installed module tree")?;
+    for _ in 0..8 {
+        if !crate::storage_runtime::rows()?
+            .iter()
+            .any(|row| row.target == MODULES)
+        {
+            return Ok(());
+        }
+        // SAFETY: A static NUL-terminated path; detaching affects only this namespace.
+        let detached = unsafe { libc::umount2(c"/usr/lib/modules".as_ptr(), libc::MNT_DETACH) };
+        require(detached == 0, "retained module view")?;
+    }
+    Err(Error("retained module view".into()))
+}
+
+/// Kernels and DKMS builds of the installed tree, for `Tree::read` in the parent.
+///
+/// # Errors
+///
+/// Fails without root or when the private namespace cannot be set up.
+pub fn module_tree() -> Result<Value> {
+    enter_installed_tree()?;
+    let root = Path::new("/");
+    let kernels = hw::kernels(root);
+    let mut builds = Map::new();
+    for source in DRIVERS.iter().filter_map(Driver::dkms) {
+        if let Source::Dkms { name, .. } = source {
+            builds.insert(name.into(), value!(hw::builds(root, source, &kernels, false)));
+        }
+    }
+    Ok(value!({"kernels": kernels, "builds": builds}))
+}
+
+/// Build one DKMS module for one kernel in the installed tree, then sign it with the owner
+/// key when Secure Boot uses one.
+///
+/// # Errors
+///
+/// Fails for invalid names, a failed build or a failed signature.
+pub fn build_in_tree(module: &str, release: &str) -> Result<()> {
+    let safe = |text: &str| {
+        !text.is_empty()
+            && text.len() <= 160
+            && !text.starts_with(['.', '-'])
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._+-/".contains(&b))
+    };
+    require(
+        safe(module) && safe(release) && !release.contains('/'),
+        "job-plan-invalid",
+    )?;
+    enter_installed_tree()?;
+    let result = enzimos_platform::process::run(
+        "/usr/bin/dkms",
+        &["install", "--force", module, "-k", release],
+        &[],
+        Duration::from_secs(20 * 60),
+        LIMIT,
+    )?;
+    require(
+        result.status.success(),
+        &String::from_utf8_lossy(&result.stderr),
+    )?;
+    crate::secure_modules::sign_current_root()
+}
+
+/// Kernels and per-kernel DKMS state as the next boot sees them.
+struct Tree {
+    kernels: Vec<Kernel>,
+    builds: BTreeMap<String, Vec<KernelBuild>>,
+}
+
+impl Tree {
+    fn read() -> Self {
+        let child = enzimos_platform::process::run(
+            GATE,
+            &["hardware-drivers-tree"],
+            &[],
+            Duration::from_secs(20),
+            LIMIT,
+        )
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| serde_json::from_slice::<Value>(&output.stdout).ok())
+        .and_then(|tree| {
+            Some(Self {
+                kernels: serde_json::from_value(tree["kernels"].clone()).ok()?,
+                builds: serde_json::from_value(tree["builds"].clone()).ok()?,
+            })
+        });
+        // Without the helper (tests, the add-on), read this namespace's tree.
+        child.unwrap_or_else(|| {
+            let root = Path::new("/");
+            let kernels = hw::kernels(root);
+            let builds = DRIVERS
+                .iter()
+                .filter_map(Driver::dkms)
+                .filter_map(|source| match source {
+                    Source::Dkms { name, .. } => {
+                        Some((name.to_owned(), hw::builds(root, source, &kernels, false)))
+                    }
+                    _ => None,
+                })
+                .collect();
+            Self { kernels, builds }
+        })
+    }
+
+    fn builds(&self, source: Source) -> Vec<KernelBuild> {
+        match source {
+            Source::Dkms { name, .. } => self.builds.get(name).cloned().unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// Network state from NetworkManager: (connected to the internet, metered).
@@ -774,6 +930,10 @@ pub fn background() -> Result<Value> {
     let work = background_work(json::array(&snapshot["drivers"])?);
     if work.is_empty() {
         return Ok(value!({"status":"idle"}));
+    }
+    // The timer runs again after the next boot.
+    if snapshot["restart_first"] == true {
+        return Ok(value!({"status":"restart-first"}));
     }
     let (online, metered) = network();
     if !online {
@@ -986,10 +1146,10 @@ mod tests {
                 running: "7.3.8-arch1-1",
                 building: false,
                 boot: None,
-                root,
+                builds: &|source| hw::builds(root, source, &self.kernels, false),
                 loaded: &move |_| loaded,
             };
-            row(hw::driver(id).expect("catalog driver"), &facts)
+            row(hw::driver(id)?, &facts)
         }
     }
 

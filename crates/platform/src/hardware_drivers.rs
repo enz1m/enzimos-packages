@@ -4,7 +4,7 @@
 //! Each catalog entry names one signed `enzimos-os` package and the devices it serves. A device
 //! matches through the modalias the kernel exports for it, or through a capability probe when no
 //! identifier says enough (an infrared camera is an ordinary UVC function).
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -311,7 +311,7 @@ pub fn packages() -> Vec<&'static str> {
 }
 
 /// An installed kernel: its module directory and the package that installed it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Kernel {
     /// Release, the directory name under `/usr/lib/modules`.
     pub release: String,
@@ -421,7 +421,7 @@ pub fn plan(driver: &Driver, kernels: &[Kernel], published: &dyn Fn(&str) -> boo
 }
 
 /// The build state of a DKMS module for one kernel.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Build {
     /// Installed into the kernel's module tree.
@@ -437,7 +437,7 @@ pub enum Build {
 }
 
 /// One kernel's state for a DKMS driver.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KernelBuild {
     /// Kernel release.
     pub release: String,

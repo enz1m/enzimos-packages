@@ -446,6 +446,15 @@ fn extends(bytes: &[u8], length: usize, tail: &Value) -> Result<()> {
 
 /// Boot-affecting transactions bind the snapshot's module and firmware trees
 /// over the running system until reboot.
+/// Whether the running kernel's module view is retained, so package changes wait for a restart.
+///
+/// # Errors
+///
+/// Fails if the mount table cannot be read.
+pub(crate) fn restart_first() -> Result<bool> {
+    Ok(running_view_retained(&storage_runtime::rows()?))
+}
+
 fn running_view_retained(rows: &[enzimos_platform::mountinfo::Row]) -> bool {
     rows.iter()
         .any(|row| row.target == "/usr/lib/modules" || row.target == "/usr/lib/firmware")

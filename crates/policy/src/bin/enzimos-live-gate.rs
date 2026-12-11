@@ -15,6 +15,13 @@ fn run() -> Result<()> {
         }
         [action] if action == "ai-first-boot" => enzimos_policy::ai_components::first_boot()?,
         [action] if action == "hardware-drivers" => enzimos_policy::hardware_drivers::status()?,
+        [action] if action == "hardware-drivers-tree" => {
+            enzimos_policy::hardware_drivers::module_tree()?
+        }
+        [action, module, release] if action == "hardware-drivers-build" => {
+            enzimos_policy::hardware_drivers::build_in_tree(module, release)?;
+            return Ok(());
+        }
         [action] if action == "hardware-drivers-background" => {
             enzimos_policy::hardware_drivers::background()?
         }
