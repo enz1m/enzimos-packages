@@ -217,17 +217,21 @@ fn dependency_identity(db: &Path, name: &str, version: &str) -> Result<Option<St
     let Some(desc) = files::optional_relative(&package, Path::new("desc"))? else {
         return Ok(None);
     };
-    let bytes = files::read_file(&desc, LIMIT, Some(0), false)?;
-    let fields = alpm_sections::parse(&bytes)?;
+    desc_identity(&files::read_file(&desc, LIMIT, Some(0), false)?, name, version)
+}
+
+/// The identity of a local database `desc` record when it installs `name` as a dependency.
+fn desc_identity(bytes: &[u8], name: &str, version: &str) -> Result<Option<String>> {
+    let fields = alpm_sections::parse(bytes)?;
     require(
-        fields.get("NAME").is_some_and(|row| row == &[name])
-            && fields.get("VERSION").is_some_and(|row| row == &[version]),
+        fields.get("%NAME%").is_some_and(|row| row == &[name])
+            && fields.get("%VERSION%").is_some_and(|row| row == &[version]),
         "installed dependency identity changed",
     )?;
     Ok(fields
-        .get("REASON")
+        .get("%REASON%")
         .filter(|row| *row == &["1"])
-        .map(|_| json::sha256(&bytes)))
+        .map(|_| json::sha256(bytes)))
 }
 
 fn owned_dependencies(db: &Path, recorded: &Value) -> Result<Value> {
@@ -574,6 +578,19 @@ mod tests {
             "ai-component-trust-refused"
         );
         assert_eq!(commit_refusal("failed to run transaction hooks"), "failed");
+    }
+
+    #[test]
+    fn dependency_identity_reads_local_database_sections() {
+        let dependency = b"%NAME%\nlibfoo\n\n%VERSION%\n1.0-1\n\n%REASON%\n1\n\n";
+        assert_eq!(
+            desc_identity(dependency, "libfoo", "1.0-1").unwrap(),
+            Some(json::sha256(dependency))
+        );
+        let explicit = b"%NAME%\nlibfoo\n\n%VERSION%\n1.0-1\n\n";
+        assert_eq!(desc_identity(explicit, "libfoo", "1.0-1").unwrap(), None);
+        assert!(desc_identity(dependency, "libfoo", "1.0-2").is_err());
+        assert!(desc_identity(dependency, "libbar", "1.0-1").is_err());
     }
 
     #[test]
