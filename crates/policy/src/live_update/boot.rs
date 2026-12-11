@@ -5,7 +5,7 @@ use crate::{
     boot_entries, boot_volume::Volume, loader_default, operation, recovery_activation_runtime,
     recovery_boot, root_rebind_boot, signed_entry, update_plan, update_resources,
 };
-use enzimos_platform::{Error, Result, files, json, publication, require, stream_copy};
+use enzimos_platform::{Error, Result, files, json, process, publication, require, stream_copy};
 use serde_json::{Value, json as value};
 use std::{fs, path::Path, time::Duration};
 
@@ -425,12 +425,22 @@ impl Stage {
             if preview {
                 args.extend(["-A", "enzimos-live-preview"]);
             }
-            operation::query(
+            // mkinitcpio reports each hook. A loaded or slow machine may need
+            // much longer than usual; only a build that stops progressing is
+            // given up.
+            let output = process::run_with_inactivity(
                 "/usr/bin/mkinitcpio",
                 &args,
-                Duration::from_secs(300),
+                Duration::from_secs(2 * 3600),
+                Duration::from_secs(15 * 60),
                 512 * 1024,
-                &[0],
+            )?;
+            require(
+                output.status.success(),
+                &format!(
+                    "fixed command refused: {}",
+                    process::refusal("/usr/bin/mkinitcpio", &output)
+                ),
             )?;
             let initrd = files::open_relative(
                 &files::directory(stage.path(), Some(0))?,
@@ -470,10 +480,11 @@ impl Stage {
             .to_str()
             .ok_or_else(|| Error("boot stage path encoding".into()))?;
         lock.recheck()?;
+        // The child's own image builds are bounded by their progress.
         operation::query(
             super::worker::GATE,
             &["stage-boot", path],
-            Duration::from_secs(900),
+            Duration::from_secs(5 * 3600),
             512 * 1024,
             &[0],
         )?;

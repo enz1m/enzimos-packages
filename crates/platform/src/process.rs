@@ -219,6 +219,40 @@ pub fn run(
 ) -> Result<Output> {
     run_with_fds(program, args, input, timeout, limit, &[])
 }
+/// Run a fixed-path program with a total lifetime and an output-inactivity
+/// limit: a slow machine that keeps reporting progress is not stopped early.
+///
+/// # Errors
+///
+/// Fails as [`run`] does, or when the program prints nothing for `inactivity`.
+pub fn run_with_inactivity(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    inactivity: Duration,
+    limit: usize,
+) -> Result<Output> {
+    require(
+        !inactivity.is_zero() && inactivity < timeout,
+        "invalid command inactivity limit",
+    )?;
+    run_observed_context(
+        program,
+        args,
+        &[],
+        timeout,
+        limit,
+        &[],
+        false,
+        None,
+        None,
+        false,
+        None,
+        None,
+        None,
+        Some(inactivity),
+    )
+}
 /// Pass explicitly borrowed descriptors. An argument `@fd:N` becomes the child
 /// /proc/self/fd path for descriptor N; `@fd-dir:N` selects its directory contents.
 /// Duplicates stay above stdio and Rust's

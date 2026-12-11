@@ -1131,8 +1131,12 @@ fn boot_failed(state: &State, error: Error) -> Error {
     if let Err(record) = recorded {
         eprintln!("managed live update: boot failure not recorded: {record}");
     }
+    // Pacman follows this with its generic "no packages were upgraded"; say
+    // plainly that the packages are installed and what happens next.
     Error(format!(
-        "updates were installed but their boot files could not be published ({}); repair the update before restarting",
+        "updates were installed but their boot files could not be published ({}). \
+         The packages ARE installed, whatever Pacman reports next. Until the update is \
+         repaired in Settings, the system starts the previous version.",
         error.0
     ))
 }
