@@ -1,8 +1,17 @@
 # SPDX-License-Identifier: MIT
+# A failed step is logged and skipped. A managed live update treats any failed
+# scriptlet as an interrupted transaction, which would refuse later updates.
+_enzimos_step() {
+  "$@" && return 0
+  local status=$?
+  printf 'enzimOS: %s failed with status %d; continuing\n' "$*" "$status" >&2
+  logger -t enzimos-package-step -p user.warning -- "$* failed with status $status" 2>/dev/null || :
+  return 0
+}
 post_upgrade() {
   if systemctl is-active --quiet enzimos-live-update.service; then
     # Keep the transaction worker running until it records the update result.
-    systemd-run --quiet --no-block --collect --unit=enzimos-system-backend-refresh \
+    _enzimos_step systemd-run --quiet --no-block --collect --unit=enzimos-system-backend-refresh \
       --property=Type=oneshot --property=TimeoutStartSec=20min \
       /usr/bin/bash -c '
         while systemctl is-active --quiet enzimos-live-update.service; do
@@ -11,4 +20,5 @@ post_upgrade() {
         exec systemctl try-restart enzimos-system-backend.service
       '
   fi
+  return 0
 }

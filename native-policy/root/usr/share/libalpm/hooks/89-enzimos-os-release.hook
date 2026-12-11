@@ -11,4 +11,4 @@ Target = enzimos-native-policy-v2
 [Action]
 Description = Keeping the enzimOS system identity (os-release)...
 When = PostTransaction
-Exec = /usr/bin/sh -c 'rm -f /etc/os-release && install -m0644 /usr/share/enzimos/os-release /etc/os-release'
+Exec = /usr/bin/sh -c 'rm -f /etc/os-release && install -m0644 /usr/share/enzimos/os-release /etc/os-release || { s=$?; echo "enzimOS: os-release update failed with status $s; continuing" >&2; logger -t enzimos-package-step -p user.warning "os-release update failed with status $s" 2>/dev/null; }; exit 0'

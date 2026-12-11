@@ -15,4 +15,4 @@ Target = shadow
 [Action]
 Description = Configure oo7 login unlocking and password changes
 When = PostTransaction
-Exec = /usr/lib/enzimos-keyring/enzimos-keyring-setup --root /
+Exec = /usr/bin/sh -c '/usr/lib/enzimos-keyring/enzimos-keyring-setup --root / || { s=$?; echo "enzimOS: keyring login setup failed with status $s; continuing" >&2; logger -t enzimos-package-step -p user.warning "keyring login setup failed with status $s" 2>/dev/null; }; exit 0'

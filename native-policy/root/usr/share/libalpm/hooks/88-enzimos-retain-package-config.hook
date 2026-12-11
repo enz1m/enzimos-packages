@@ -10,4 +10,4 @@ Target = sane
 [Action]
 Description = Reconciling package defaults and administrator configuration...
 When = PostTransaction
-Exec = /usr/bin/python /usr/share/libalpm/scripts/enzimos-retain-package-config
+Exec = /usr/bin/sh -c '/usr/bin/python /usr/share/libalpm/scripts/enzimos-retain-package-config || { s=$?; echo "enzimOS: package configuration reconciliation failed with status $s; continuing" >&2; logger -t enzimos-package-step -p user.warning "package configuration reconciliation failed with status $s" 2>/dev/null; }; exit 0'

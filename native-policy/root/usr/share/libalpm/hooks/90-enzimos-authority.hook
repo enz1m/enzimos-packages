@@ -9,4 +9,4 @@ Target = archlinux-keyring
 [Action]
 Description = Refreshing the enzimOS package authority (three-master quorum)...
 When = PostTransaction
-Exec = /usr/lib/enzimos-native/enzimos-policy authority hook
+Exec = /usr/bin/sh -c '/usr/lib/enzimos-native/enzimos-policy authority hook || { s=$?; echo "enzimOS: package authority refresh failed with status $s; continuing" >&2; logger -t enzimos-package-step -p user.warning "package authority refresh failed with status $s" 2>/dev/null; }; exit 0'
