@@ -123,7 +123,69 @@ fn installed() -> Result<BTreeMap<String, String>> {
         .collect()
 }
 
-fn enabled() -> Result<bool> {
+/// Whether `name` is an optional package that Settings installs by itself (AI or driver).
+pub fn optional_package(name: &str) -> bool {
+    COMPONENTS.iter().any(|component| component.package == name)
+        || enzimos_platform::hardware_drivers::known(name)
+}
+
+/// Whether an optional package serves hardware present on this boot.
+pub fn optional_detected(name: &str) -> bool {
+    detect().iter().any(|component| component.package == name)
+        || enzimos_platform::hardware_drivers::detected(name)
+}
+
+/// The two allowlisted optional package catalogs that share this transaction.
+#[derive(Clone, Copy)]
+pub(crate) enum Catalog {
+    Ai,
+    Driver,
+}
+
+impl Catalog {
+    fn origins(self) -> &'static str {
+        match self {
+            Self::Ai => ORIGINS,
+            Self::Driver => crate::hardware_drivers::ORIGINS,
+        }
+    }
+
+    fn current(self, selection: &Value) -> Result<Value> {
+        match self {
+            Self::Ai => selection_state(selection),
+            Self::Driver => crate::hardware_drivers::selection_state(selection),
+        }
+    }
+
+    fn detected(self, package: &str) -> bool {
+        match self {
+            Self::Ai => detect().iter().any(|row| row.package == package),
+            Self::Driver => enzimos_platform::hardware_drivers::detected(package),
+        }
+    }
+}
+
+pub(crate) fn installed_version(package: &str) -> Result<Option<String>> {
+    let rows = operation::query(
+        "/usr/bin/pacman",
+        &["-Q", "--", package],
+        Duration::from_secs(5),
+        LIMIT,
+        &[0, 1],
+    )?;
+    Ok(std::str::from_utf8(&rows)
+        .map_err(|error| Error(error.to_string()))?
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .find(|(name, _)| *name == package)
+        .map(|(_, version)| version.to_owned()))
+}
+
+pub(crate) fn optional_record(path: &str) -> Result<Value> {
+    optional(path)
+}
+
+pub(crate) fn enabled() -> Result<bool> {
     Ok(live_update::managed()?
         && !live_update::adoption_retry_needed()?
         && !crate::storage_runtime::live_preview())
@@ -191,7 +253,7 @@ fn selection_state(selection: &Value) -> Result<Value> {
     Ok(row.clone())
 }
 
-fn lock() -> Result<files::Lock> {
+pub(crate) fn lock() -> Result<files::Lock> {
     let directory = Path::new("/run/enzimos");
     files::ensure_directory(directory, 0o700, 0)?;
     files::Lock::try_acquire(&directory.join("ai-components.lock"), 0)?
@@ -249,8 +311,8 @@ fn owned_dependencies(db: &Path, recorded: &Value) -> Result<Value> {
     Ok(Value::Object(owned))
 }
 
-fn resolve(selection: &Value) -> Result<(rolling_update::Check, Value)> {
-    let current = selection_state(selection)?;
+fn resolve(selection: &Value, catalog: Catalog) -> Result<(rolling_update::Check, Value)> {
+    let current = catalog.current(selection)?;
     let action = json::string(&selection["change"])?;
     let package = json::string(&selection["package"])?;
     drop(operation::lock().map_err(|error| {
@@ -340,7 +402,11 @@ fn reviewed_state(row: &Value) -> Value {
 /// # Errors
 /// Fails when the package is unavailable, the repository cannot be trusted, or the state has changed.
 pub fn observation(selection: &Value) -> Result<Value> {
-    Ok(resolve(selection)?.1)
+    Ok(resolve(selection, Catalog::Ai)?.1)
+}
+
+pub(crate) fn observation_in(selection: &Value, catalog: Catalog) -> Result<Value> {
+    Ok(resolve(selection, catalog)?.1)
 }
 
 /// Recheck package state without downloading repositories during consent polling.
@@ -348,8 +414,12 @@ pub fn observation(selection: &Value) -> Result<Value> {
 /// # Errors
 /// Refuses a changed inventory, hardware, or selected package.
 pub fn recheck(selection: &Value, review: &Value) -> Result<()> {
+    recheck_in(selection, review, Catalog::Ai)
+}
+
+pub(crate) fn recheck_in(selection: &Value, review: &Value, catalog: Catalog) -> Result<()> {
     require(
-        review["component"] == reviewed_state(&selection_state(selection)?)
+        review["component"] == reviewed_state(&catalog.current(selection)?)
             && review["package"] == selection["package"]
             && review["change"] == selection["change"]
             && review["inputs"]["inventory_sha256"]
@@ -374,7 +444,16 @@ fn commit_refusal(detail: &str) -> &'static str {
 }
 
 fn install_or_remove(selection: &Value, expected: Option<&Value>, origin: &str) -> Result<()> {
-    let (check, plan) = resolve(selection)?;
+    transact(selection, expected, origin, Catalog::Ai)
+}
+
+pub(crate) fn transact(
+    selection: &Value,
+    expected: Option<&Value>,
+    origin: &str,
+    catalog: Catalog,
+) -> Result<()> {
+    let (check, plan) = resolve(selection, catalog)?;
     require(
         expected.is_none_or(|review| review == &plan),
         "job-plan-changed",
@@ -443,7 +522,7 @@ fn install_or_remove(selection: &Value, expected: Option<&Value>, origin: &str) 
         }));
     }
     require(
-        installed()?.contains_key(package) == installing,
+        installed_version(package)?.is_some() == installing,
         "AI package state differs from the requested change",
     )?;
     let mut owned = optional(OWNED)?.as_object().cloned().unwrap_or_default();
@@ -451,7 +530,7 @@ fn install_or_remove(selection: &Value, expected: Option<&Value>, origin: &str) 
         for row in json::array(&plan["packages"])? {
             let name = json::string(&row["name"])?;
             let version = json::string(&row["version"])?;
-            if !COMPONENTS.iter().any(|component| component.package == name)
+            if !optional_package(name)
                 && let Some(identity) =
                     dependency_identity(Path::new("/var/lib/pacman/local"), name, version)?
             {
@@ -470,16 +549,19 @@ fn install_or_remove(selection: &Value, expected: Option<&Value>, origin: &str) 
         Some(0),
         true,
     )?;
-    let mut origins = optional(ORIGINS)?.as_object().cloned().unwrap_or_default();
+    let mut origins = optional(catalog.origins())?
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
     if installing {
         origins.insert(package.into(), value!(origin));
-    } else if detect().iter().any(|row| row.package == package) {
+    } else if catalog.detected(package) {
         origins.insert(package.into(), value!("user-removed"));
     } else {
         origins.remove(package);
     }
     files::atomic(
-        Path::new(ORIGINS),
+        Path::new(catalog.origins()),
         &json::canonical(&value!(origins))?,
         0o600,
         Some(0),

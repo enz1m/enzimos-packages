@@ -10,6 +10,7 @@ pub mod diagnostic;
 pub mod directory_entry;
 pub mod fd_packet;
 pub mod files;
+pub mod hardware_drivers;
 pub mod flock_identity;
 pub mod fsview;
 pub mod json;

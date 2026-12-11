@@ -12,6 +12,7 @@ enable enzimos-scrub.timer
 enable enzimos-trim.timer
 enable enzimos-deferred.timer
 enable enzimos-generation-retention.timer
+enable enzimos-hardware-drivers-setup.service
 disable systemd-networkd.service
 disable systemd-timesyncd.service
 disable dnsmasq.service

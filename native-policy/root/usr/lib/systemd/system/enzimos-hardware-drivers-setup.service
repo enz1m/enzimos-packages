@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Install free drivers for this computer's hardware
+Wants=network-online.target enzimos-live-adopt.service
+After=network-online.target enzimos-live-adopt.service enzimos-recovery-env-publish.service
+RequiresMountsFor=/var/lib/enzimos-control
+ConditionPathExists=!/var/lib/enzimos-control/hardware-drivers-setup.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/enzimos-native/enzimos-live-gate hardware-drivers-setup
+TimeoutStartSec=30min
+Nice=10
+# Retry while recovery publication or an update is running.
+RestartForceExitStatus=75
+RestartSec=60s
+
+[Install]
+WantedBy=multi-user.target

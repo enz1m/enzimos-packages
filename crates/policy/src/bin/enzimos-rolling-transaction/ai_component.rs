@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 use super::{Session, alpm::*, c_string, package_rows, same_transaction};
-use enzimos_platform::{Error, Result, ai_components, json, require};
+use enzimos_platform::{Error, Result, json, require};
 use serde_json::{Value, json as value};
 use std::{ffi::c_char, os::unix::fs::DirBuilderExt, path::Path, ptr};
 
@@ -141,9 +141,7 @@ fn owned_removals<'a>(name: &'a str, rows: &'a [Value], owned: &Value) -> Result
     for row in rows {
         let candidate = json::string(&row["name"])?;
         if candidate != name
-            && !ai_components::COMPONENTS
-                .iter()
-                .any(|row| row.package == candidate)
+            && !enzimos_policy::ai_components::optional_package(candidate)
             && owned[candidate].is_string()
         {
             selected.push(candidate);
@@ -195,17 +193,13 @@ pub(super) fn commit(configuration: &str, active: &Value) -> Result<()> {
     let plan = &active["plan"];
     let name = json::string(&plan["package"])?;
     require(
-        ai_components::COMPONENTS
-            .iter()
-            .any(|row| row.package == name),
+        enzimos_policy::ai_components::optional_package(name),
         "unknown AI component",
     )?;
     let installing = plan["change"] == "install";
     if installing {
         require(
-            ai_components::detect()
-                .iter()
-                .any(|row| row.package == name),
+            enzimos_policy::ai_components::optional_detected(name),
             "job-plan-changed",
         )?;
         private_sync(Path::new(json::string(&active["sync"])?))?;

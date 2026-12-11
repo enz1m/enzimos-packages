@@ -14,6 +14,16 @@ fn run() -> Result<()> {
                 .map_err(|error| Error(error.to_string()))?
         }
         [action] if action == "ai-first-boot" => enzimos_policy::ai_components::first_boot()?,
+        [action] if action == "hardware-drivers" => enzimos_policy::hardware_drivers::status()?,
+        [action] if action == "hardware-drivers-setup" => {
+            enzimos_policy::hardware_drivers::setup()?
+        }
+        [action, operation] if action == "hardware-drivers-record" => {
+            let mut targets = String::new();
+            io::Read::read_to_string(&mut io::Read::take(io::stdin(), 1 << 20), &mut targets)?;
+            enzimos_policy::hardware_drivers::record(operation, &targets)?;
+            return Ok(());
+        }
         [action] if action == "reconcile" => enzimos_policy::live_update::reconcile()?,
         [action] if action == "resume-at-boot" => enzimos_policy::live_update::resume_at_boot()?,
         [action] if action == "status" => enzimos_policy::live_update::status()?,

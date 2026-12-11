@@ -1,0 +1,12 @@
+[Trigger]
+Type = Package
+Operation = Remove
+Target = enzimos-driver-intel-camera
+Target = enzimos-driver-broadcom-wl
+Target = enzimos-ipts-dkms
+
+[Action]
+Description = Recording hardware driver changes...
+When = PostTransaction
+NeedsTargets
+Exec = /usr/bin/sh -c '/usr/lib/enzimos-native/enzimos-live-gate hardware-drivers-record remove || { s=$?; echo "enzimOS: hardware driver record failed with status $s; continuing" >&2; logger -t enzimos-package-step -p user.warning "hardware driver record failed with status $s" 2>/dev/null; }; exit 0'

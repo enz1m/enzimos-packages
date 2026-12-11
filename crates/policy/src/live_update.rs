@@ -164,14 +164,13 @@ fn pending(record: &Value) -> bool {
 }
 
 fn component_prewrite(record: &Value) -> bool {
-    record["component"].as_str().is_some_and(|name| {
-        enzimos_platform::ai_components::COMPONENTS
-            .iter()
-            .any(|row| row.package == name)
-    }) && matches!(
-        record["phase"].as_str(),
-        Some("intent" | "snapshot-verified" | "boot-ready" | "boot-selected")
-    )
+    record["component"]
+        .as_str()
+        .is_some_and(crate::ai_components::optional_package)
+        && matches!(
+            record["phase"].as_str(),
+            Some("intent" | "snapshot-verified" | "boot-ready" | "boot-selected")
+        )
 }
 
 fn receipt_owner_active(record: &Value) -> bool {
@@ -569,7 +568,7 @@ fn component_change(t: &Transaction, live: &BTreeMap<String, String>) -> Result<
     let Some(name) = t.component.as_ref() else {
         return Ok(None);
     };
-    use enzimos_platform::ai_components::{COMPONENTS, detect};
+    use crate::ai_components::optional_detected;
     let path = Path::new(crate::rolling_update::TRANSACTION);
     let installed = fs::symlink_metadata(path)?;
     let writer = fs::metadata(format!("/proc/{}/exe", t.pid))?;
@@ -579,7 +578,7 @@ fn component_change(t: &Transaction, live: &BTreeMap<String, String>) -> Result<
             && installed.mode() & 0o022 == 0
             && files::identity(&installed) == files::identity(&writer)
             && t.review.is_some()
-            && COMPONENTS.iter().any(|row| row.package == name.as_str()),
+            && crate::ai_components::optional_package(name),
         "AI component request does not match the installed package writer",
     )?;
     let active = crate::ai_components::active_review()?;
@@ -603,7 +602,7 @@ fn component_change(t: &Transaction, live: &BTreeMap<String, String>) -> Result<
             && t.add
                 .iter()
                 .any(|pkg| &pkg.name == name && pkg.repo == "enzimos-os")
-            && detect().iter().any(|row| row.package == name.as_str()),
+            && optional_detected(name),
         "AI installation must add a matching component without changing installed packages",
     )?;
     Ok(Some(active))

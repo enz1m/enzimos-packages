@@ -19,7 +19,7 @@ post_install() {
     return 0
   fi
   _enzimos_step systemd-tmpfiles --create enzimos.conf
-  _enzimos_step systemctl preset earlyoom.service NetworkManager.service systemd-resolved.service chronyd.service firewalld.service apparmor.service linux-modules-cleanup.service snapper-cleanup.timer enzimos-home-history.timer enzimos-history-measure.timer enzimos-scrub.timer enzimos-trim.timer enzimos-deferred.timer enzimos-generation-retention.timer systemd-networkd.service systemd-timesyncd.service dnsmasq.service snapper-timeline.timer fstrim.timer enzimos-backup.service enzimos-backup.timer
+  _enzimos_step systemctl preset earlyoom.service NetworkManager.service systemd-resolved.service chronyd.service firewalld.service apparmor.service linux-modules-cleanup.service snapper-cleanup.timer enzimos-home-history.timer enzimos-history-measure.timer enzimos-scrub.timer enzimos-trim.timer enzimos-deferred.timer enzimos-generation-retention.timer enzimos-hardware-drivers-setup.service systemd-networkd.service systemd-timesyncd.service dnsmasq.service snapper-timeline.timer fstrim.timer enzimos-backup.service enzimos-backup.timer
   return 0
 }
 post_upgrade() {
@@ -35,6 +35,10 @@ post_upgrade() {
   # Preserve administrator timer settings across upgrades.
   if _enzimos_older "$2" 0.1.0-141; then
     _enzimos_step systemctl preset enzimos-generation-retention.timer
+  fi
+  # Enable the one-time driver setup on existing installs when it is first introduced.
+  if _enzimos_older "$2" 0.1.0-232; then
+    _enzimos_step systemctl preset enzimos-hardware-drivers-setup.service
   fi
   # History measurement is preset only on fresh installs.
   if [[ -d /run/systemd/system ]]; then
