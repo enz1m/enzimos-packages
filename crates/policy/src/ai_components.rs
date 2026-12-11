@@ -274,7 +274,14 @@ fn path_string(path: &Path) -> Result<&str> {
         .ok_or_else(|| Error("AI package workspace path encoding".into()))
 }
 
-fn dependency_identity(db: &Path, name: &str, version: &str) -> Result<Option<String>> {
+/// The identity of an installed package this transaction pulled in: a dependency, or an
+/// `explicit` extra the request named (kernel headers for a driver).
+fn dependency_identity(
+    db: &Path,
+    name: &str,
+    version: &str,
+    explicit: bool,
+) -> Result<Option<String>> {
     require(
         !name.contains('/') && !version.contains('/'),
         "invalid dependency package identity",
@@ -288,21 +295,30 @@ fn dependency_identity(db: &Path, name: &str, version: &str) -> Result<Option<St
     let Some(desc) = files::optional_relative(&package, Path::new("desc"))? else {
         return Ok(None);
     };
-    desc_identity(&files::read_file(&desc, LIMIT, Some(0), false)?, name, version)
+    desc_identity(
+        &files::read_file(&desc, LIMIT, Some(0), false)?,
+        name,
+        version,
+        explicit,
+    )
 }
 
-/// The identity of a local database `desc` record when it installs `name` as a dependency.
-fn desc_identity(bytes: &[u8], name: &str, version: &str) -> Result<Option<String>> {
+/// The identity of a local database `desc` record when it installs `name` as a dependency,
+/// or as an `explicit` package. pacman writes no `%REASON%` for explicit packages.
+fn desc_identity(
+    bytes: &[u8],
+    name: &str,
+    version: &str,
+    explicit: bool,
+) -> Result<Option<String>> {
     let fields = alpm_sections::parse(bytes)?;
     require(
         fields.get("%NAME%").is_some_and(|row| row == &[name])
             && fields.get("%VERSION%").is_some_and(|row| row == &[version]),
         "installed dependency identity changed",
     )?;
-    Ok(fields
-        .get("%REASON%")
-        .filter(|row| *row == &["1"])
-        .map(|_| json::sha256(bytes)))
+    let dependency = fields.get("%REASON%").is_some_and(|row| row == &["1"]);
+    Ok((explicit || dependency).then(|| json::sha256(bytes)))
 }
 
 fn owned_dependencies(db: &Path, recorded: &Value) -> Result<Value> {
@@ -310,7 +326,8 @@ fn owned_dependencies(db: &Path, recorded: &Value) -> Result<Value> {
     if let Some(recorded) = recorded.as_object() {
         for (name, row) in recorded {
             let version = json::string(&row["version"])?;
-            if let Some(digest) = dependency_identity(db, name, version)?
+            // Recorded identities cover the whole record, so the reason is already part of them.
+            if let Some(digest) = dependency_identity(db, name, version, true)?
                 && row["identity"] == digest
             {
                 owned.insert(name.clone(), value!(digest));
@@ -561,7 +578,14 @@ pub(crate) fn transact(
             let version = json::string(&row["version"])?;
             if !optional_package(name)
                 && let Some(identity) =
-                    dependency_identity(Path::new("/var/lib/pacman/local"), name, version)?
+                    dependency_identity(
+                        Path::new("/var/lib/pacman/local"),
+                        name,
+                        version,
+                        plan["extras"]
+                            .as_array()
+                            .is_some_and(|extras| extras.iter().any(|extra| extra == name)),
+                    )?
             {
                 owned.insert(name.into(), value!({"version":version,"identity":identity}));
             }
@@ -699,13 +723,18 @@ mod tests {
     fn dependency_identity_reads_local_database_sections() {
         let dependency = b"%NAME%\nlibfoo\n\n%VERSION%\n1.0-1\n\n%REASON%\n1\n\n";
         assert_eq!(
-            desc_identity(dependency, "libfoo", "1.0-1").unwrap(),
+            desc_identity(dependency, "libfoo", "1.0-1", false).unwrap(),
             Some(json::sha256(dependency))
         );
         let explicit = b"%NAME%\nlibfoo\n\n%VERSION%\n1.0-1\n\n";
-        assert_eq!(desc_identity(explicit, "libfoo", "1.0-1").unwrap(), None);
-        assert!(desc_identity(dependency, "libfoo", "1.0-2").is_err());
-        assert!(desc_identity(dependency, "libbar", "1.0-1").is_err());
+        assert_eq!(desc_identity(explicit, "libfoo", "1.0-1", false).unwrap(), None);
+        // Kernel headers a driver request named are explicit and still recorded.
+        assert_eq!(
+            desc_identity(explicit, "libfoo", "1.0-1", true).unwrap(),
+            Some(json::sha256(explicit))
+        );
+        assert!(desc_identity(dependency, "libfoo", "1.0-2", false).is_err());
+        assert!(desc_identity(dependency, "libbar", "1.0-1", false).is_err());
     }
 
     #[test]
