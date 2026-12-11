@@ -3,7 +3,8 @@
 
 A managed live update treats a failed scriptlet or post-transaction hook as an
 interrupted transaction, which selects the restore point and refuses later
-updates. Only the read-only admission guards may abort a transaction.
+updates. Only the read-only admission guards may abort a transaction, and
+only the package authority refresh may fail one.
 """
 import os
 import pathlib
@@ -15,6 +16,8 @@ import unittest
 
 REPOSITORY = pathlib.Path(__file__).resolve().parents[2]
 GUARDS = {'00-enzimos-live-admission.hook', '05-enzimos-owner-boot.hook'}
+# A lost authority refresh is never retried, so its failure stops the update.
+FAIL_CLOSED = {'90-enzimos-authority.hook': '/usr/lib/enzimos-native/enzimos-policy authority hook'}
 FUNCTIONS = ('pre_install', 'post_install', 'pre_upgrade', 'post_upgrade', 'pre_remove', 'post_remove')
 # Upgrades from a release before every vercmp-gated step, and a same-version reinstall.
 VERSIONS = (('0.1.0-300', '0.1.0-1'), ('0.1.0-300', '0.1.0-300'))
@@ -69,6 +72,9 @@ class PackageStepTest(unittest.TestCase):
                 self.assertNotIn('AbortOnFail', text)
                 commands = re.findall(r'^Exec = (.*)$', text, re.M)
                 self.assertEqual(len(commands), 1)
+                if hook.name in FAIL_CLOSED:
+                    self.assertEqual(commands[0], FAIL_CLOSED[hook.name])
+                    continue
                 words = shlex.split(commands[0])
                 self.assertEqual(words[:2], ['/usr/bin/sh', '-c'])
                 self.assertEqual(len(words), 3)
@@ -76,7 +82,7 @@ class PackageStepTest(unittest.TestCase):
 
     def test_hook_wrappers_report_and_ignore_a_failure(self):
         for hook in tracked('*.hook'):
-            if hook.name in GUARDS or 'libalpm/hooks/' not in hook.as_posix():
+            if hook.name in GUARDS | FAIL_CLOSED.keys() or 'libalpm/hooks/' not in hook.as_posix():
                 continue
             with self.subTest(hook=hook.name), tempfile.TemporaryDirectory() as empty:
                 command = shlex.split(re.search(r'^Exec = (.*)$', hook.read_text(), re.M)[1])[2]
