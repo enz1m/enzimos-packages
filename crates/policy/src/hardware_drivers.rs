@@ -432,8 +432,16 @@ fn attempts() -> Result<Map<String, Value>> {
         .unwrap_or_default())
 }
 
+/// Whether cameras may be queried: only once a capture-format driver is installed, or its
+/// package is published so that it could be offered.
+fn capture_probe(versions: &BTreeMap<String, String>, published: &dyn Fn(&str) -> bool) -> bool {
+    hw::packages()
+        .into_iter()
+        .filter(|package| hw::needs_capture_probe(package))
+        .any(|package| versions.contains_key(package) || published(package))
+}
+
 fn snapshot(with_sizes: bool) -> Result<Value> {
-    let detected = hw::detect();
     let versions = installed_versions();
     let origins = origins()?;
     let attempts = attempts()?;
@@ -446,6 +454,9 @@ fn snapshot(with_sizes: bool) -> Result<Value> {
         .collect::<Vec<_>>();
     names.extend(kernels.iter().map(Kernel::headers_package));
     let sync = Sync::read(&names);
+    let detected = hw::detect(capture_probe(&versions, &|name| {
+        sync.known && sync.published(name)
+    }));
     let running = running_release();
     let facts = Facts {
         detected: &detected,
@@ -1072,8 +1083,8 @@ pub fn record(operation: &str, targets: &str) -> Result<()> {
         .take(4096)
         .collect::<Vec<_>>();
     let mut origins = origins()?;
-    let detected = hw::detect();
     let versions = installed_versions();
+    let detected = hw::detect(capture_probe(&versions, &|name| targets.contains(&name)));
     let present = |package: &str| {
         detected.iter().any(|row| row.driver.package() == package)
             // Another source of the same driver is still installed.
@@ -1216,6 +1227,16 @@ mod tests {
         assert_eq!(row_prebuilt["plan"]["headers"], value!([]));
         assert!(background_work(&[row_wl]).is_empty());
         assert!(ipu6.row("broadcom-sta-wifi", root).is_none());
+    }
+
+    #[test]
+    fn cameras_are_queried_only_once_face_unlock_is_installed_or_published() {
+        let none = BTreeMap::new();
+        assert!(!capture_probe(&none, &|_| false));
+        assert!(!capture_probe(&none, &|name| name != "enzimos-face-unlock"));
+        assert!(capture_probe(&none, &|name| name == "enzimos-face-unlock"));
+        let installed = BTreeMap::from([("enzimos-face-unlock".to_owned(), "3.5.0-1".to_owned())]);
+        assert!(capture_probe(&installed, &|_| false));
     }
 
     #[test]

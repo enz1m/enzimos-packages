@@ -685,8 +685,11 @@ fn has_network(device: &Path) -> bool {
         })
 }
 
+// Infrared face cameras are USB video class devices; other capture nodes (the many raw IPU
+// nodes, for example) are never opened.
 fn video_nodes(sys: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(sys.join("class/video4linux")) else {
+    let class = sys.join("class/video4linux");
+    let Ok(entries) = fs::read_dir(&class) else {
         return Vec::new();
     };
     let mut nodes = entries
@@ -695,6 +698,10 @@ fn video_nodes(sys: &Path) -> Vec<PathBuf> {
         .filter(|name| {
             name.strip_prefix("video")
                 .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .filter(|name| {
+            fs::read_link(class.join(name).join("device/driver"))
+                .is_ok_and(|driver| driver.file_name().is_some_and(|d| d == "uvcvideo"))
         })
         .take(64)
         .map(|name| Path::new("/dev").join(name))
@@ -750,15 +757,13 @@ fn capture_formats(node: &Path) -> Vec<[u8; 4]> {
     formats
 }
 
-/// Read this boot's devices and capture formats.
-pub fn inventory() -> Inventory {
+/// Read this boot's devices, and the capture formats of USB cameras when `probe_capture` is
+/// set. Opening a camera only queries it, but callers ask only when a capture-format driver
+/// could be offered or is installed.
+pub fn inventory(probe_capture: bool) -> Inventory {
     let sys = Path::new("/sys");
     let mut capture = Vec::new();
-    // Probe capture nodes only when an entry needs them, so routine checks never open a camera.
-    let probe = DRIVERS
-        .iter()
-        .any(|driver| matches!(driver.condition, Condition::CaptureFormat(_)));
-    for node in video_nodes(sys).into_iter().filter(|_| probe) {
+    for node in video_nodes(sys).into_iter().filter(|_| probe_capture) {
         for format in capture_formats(&node) {
             if !capture.contains(&format) {
                 capture.push(format);
@@ -800,14 +805,23 @@ fn select(catalog: &[Driver], inventory: &Inventory) -> Vec<Detected> {
         .collect()
 }
 
-/// Drivers that serve this boot's hardware.
-pub fn detect() -> Vec<Detected> {
-    matches(&inventory())
+/// Whether a capture-format driver uses `package`.
+pub fn needs_capture_probe(package: &str) -> bool {
+    DRIVERS.iter().any(|driver| {
+        matches!(driver.condition, Condition::CaptureFormat(_))
+            && driver.sources.iter().any(|source| source.package() == package)
+    })
+}
+
+/// Drivers that serve this boot's hardware. Capture-format drivers match only when
+/// `probe_capture` lets the cameras be queried.
+pub fn detect(probe_capture: bool) -> Vec<Detected> {
+    matches(&inventory(probe_capture))
 }
 
 /// Whether some driver that `package` provides serves a device present on this boot.
 pub fn detected(package: &str) -> bool {
-    detect().iter().any(|row| {
+    detect(needs_capture_probe(package)).iter().any(|row| {
         row.driver
             .sources
             .iter()
@@ -1044,15 +1058,42 @@ mod tests {
     }
 
     #[test]
-    fn lists_numbered_capture_nodes() {
+    fn lists_numbered_usb_camera_nodes_only() {
         let root = tempfile::tempdir().unwrap();
         let class = root.path().join("class/video4linux");
-        for name in ["video2", "video0", "v4l-subdev0", "video"] {
-            fs::create_dir_all(class.join(name)).unwrap();
+        let drivers = root.path().join("bus/drivers");
+        for driver in ["uvcvideo", "intel-ipu6-isys"] {
+            fs::create_dir_all(drivers.join(driver)).unwrap();
+        }
+        for (name, driver) in [
+            ("video2", "uvcvideo"),
+            ("video0", "uvcvideo"),
+            ("video7", "intel-ipu6-isys"),
+            ("v4l-subdev0", "uvcvideo"),
+            ("video", "uvcvideo"),
+            ("video9", ""),
+        ] {
+            let device = class.join(name).join("device");
+            fs::create_dir_all(&device).unwrap();
+            if !driver.is_empty() {
+                symlink(drivers.join(driver), device.join("driver")).unwrap();
+            }
         }
         assert_eq!(
             video_nodes(root.path()),
             [Path::new("/dev/video0"), Path::new("/dev/video2")]
+        );
+    }
+
+    #[test]
+    fn only_capture_format_drivers_need_a_camera_probe() {
+        assert!(needs_capture_probe("enzimos-face-unlock"));
+        assert!(!needs_capture_probe("enzimos-driver-intel-camera"));
+        assert!(!needs_capture_probe("broadcom-wl-dkms"));
+        assert!(
+            !detect(false)
+                .iter()
+                .any(|row| matches!(row.driver.condition, Condition::CaptureFormat(_)))
         );
     }
 
