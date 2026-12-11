@@ -1,0 +1,58 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Give this account the app catalogues the system is set up with, as the
+# installer does for the first account. Runs once per account: a catalogue the
+# user later removes is not added again, and existing user remotes are never
+# changed.
+set -u
+PATH=/usr/bin
+export PATH
+flatpak=/usr/bin/flatpak
+state=${XDG_STATE_HOME:-$HOME/.local/state}/enzimos-desktop
+done_file=$state/flatpak-user-remotes
+
+descriptor() {
+    for dir in /usr/share/enzimos /etc/flatpak/remotes.d /usr/share/flatpak/remotes.d; do
+        file=$dir/$1.flatpakrepo
+        [ -f "$file" ] || continue
+        # Only the system's own definition of the published catalogue.
+        [ "$(grep -c '^Url=' "$file")" = 1 ] && grep -qx "Url=$2" "$file" && {
+            printf '%s\n' "$file"
+            return 0
+        }
+    done
+    return 1
+}
+
+listed() {
+    awk -F '\t' -v n="$1" -v u="$2" -v mode="$3" '
+        (mode == "both" && $1 == n && $2 == u) || (mode == "either" && ($1 == n || $2 == u)) { found = 1 }
+        END { exit !found }'
+}
+
+failed=0
+system=$("$flatpak" remotes --system --columns=name,url) || exit 1
+user=$("$flatpak" remotes --user --show-disabled --columns=name,url) || exit 1
+for entry in flathub,https://dl.flathub.org/repo/,org.flathub.Stable \
+    enzimos,https://flatpak.enzim.dev/repo/,org.enzimos.Apps; do
+    IFS=, read -r name url collection <<END
+$entry
+END
+    # The system must already use this catalogue; never shadow a user remote
+    # with the same name or address.
+    printf '%s\n' "$system" | listed "$name" "$url" both || continue
+    printf '%s\n' "$user" | listed "$name" "$url" either && continue
+    file=$(descriptor "$name" "$url") || continue
+    if "$flatpak" remote-add --user --disable --if-not-exists --from \
+        --no-follow_redirect --no-authenticator-install "$name" "$file" &&
+        "$flatpak" remote-modify --user --enable "--collection-id=$collection" \
+            --no-follow-redirect --no-authenticator-install "$name"; then
+        echo "Added the $name catalogue for this account"
+    else
+        "$flatpak" remote-delete --user --force "$name" 2>/dev/null
+        echo "Could not add the $name catalogue for this account" >&2
+        failed=1
+    fi
+done
+[ "$failed" = 0 ] || exit 1
+mkdir -p "$state" && : >"$done_file"

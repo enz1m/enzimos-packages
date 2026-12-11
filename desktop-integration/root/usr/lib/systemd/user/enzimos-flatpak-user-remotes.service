@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Set up the system's app catalogues for this account
+ConditionUser=!@system
+ConditionPathExists=/usr/bin/flatpak
+ConditionPathExists=!%S/enzimos-desktop/flatpak-user-remotes
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/enzimos-desktop/flatpak-user-remotes
+TimeoutStartSec=60s
+
+[Install]
+WantedBy=default.target
