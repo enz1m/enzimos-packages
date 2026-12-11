@@ -664,6 +664,49 @@ fn effect_rows_match(review: &Value, additions: &[Value], removals: &[Value]) ->
     ) && matches(&review["removals"], removals, &["name", "version"])
 }
 
+/// Admission was refused after this transaction recorded its intent, so Pacman
+/// writes nothing. Abandon the intent now: left pending, it would refuse every
+/// later update and keep the login screen from starting.
+fn abandon_admission(t: &Transaction, state: &State, lock: &files::Lock) {
+    let result = (|| -> Result<()> {
+        let Some(mut r) = state.read(CURRENT, LIMIT)? else {
+            return Ok(());
+        };
+        if !(pending(&r)
+            && r["wire_sha256"] == t.digest.as_str()
+            && r["boot_id"] == operation::boot_id()?
+            && matches!(
+                r["phase"].as_str(),
+                Some("intent" | "snapshot-verified" | "boot-ready" | "boot-selected")
+            ))
+        {
+            return Ok(());
+        }
+        if r["bootable"] == true {
+            boot::restore_selector(&r, lock, true)?;
+        }
+        r["phase"] = value!("abandoned");
+        r["result"] = value!("failed-before-writes");
+        state.write(&format!("{}.json", field(&r, "id")?), &r)?;
+        state.write(CURRENT, &r)?;
+        if r["bootable"] != true {
+            let control = state_control()?;
+            if let Err(error) = retention::reclaim_orphans(state, &control, lock) {
+                eprintln!("managed live update: unfinished restore point kept: {error}");
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        eprintln!("managed live update: the refused update still needs review: {error}");
+    }
+}
+
+fn state_control() -> Result<String> {
+    let guard = storage_runtime::Guard::observe()?;
+    Ok(field(&guard.configuration, "control_subvol")?.to_owned())
+}
+
 fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
     restore::idle(state)?;
     // Pacman's lock keeps publishers that start later from copying to the ESP.
@@ -1328,7 +1371,7 @@ pub fn gate(action: &str, input: impl Read) -> Result<()> {
     let state = State::open(action == "begin")?;
     lock.recheck()?;
     if action == "begin" {
-        begin(&t, &state, &lock)
+        begin(&t, &state, &lock).inspect_err(|_| abandon_admission(&t, &state, &lock))
     } else {
         transition(&t, &state, action, lock)
     }

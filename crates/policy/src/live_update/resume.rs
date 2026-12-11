@@ -8,6 +8,14 @@ use std::{os::fd::AsFd, path::Path, time::Duration};
 
 const ATTEMPT: &str = "boot-resume.json";
 
+fn prewrite(record: &Value) -> bool {
+    super::component_prewrite(record)
+        || matches!(
+            record["phase"].as_str(),
+            Some("intent" | "snapshot-verified" | "boot-ready" | "boot-selected")
+        )
+}
+
 /// Complete an observed transaction before boot services need the package lock.
 /// A safe UEFI preview may first request one boot of the verified installed entry.
 ///
@@ -22,8 +30,10 @@ pub fn resume_at_boot() -> Result<Value> {
     let Some(state) = State::optional()? else {
         return Ok(Value::Null);
     };
+    // An admission cut short before Pacman wrote anything is abandoned by
+    // reconcile, which checks that the inventory and Pacman log are unchanged.
     let Some(record) = state.read(CURRENT, LIMIT)?.filter(|record| {
-        (super::component_prewrite(record) && !storage_runtime::live_preview())
+        (prewrite(record) && !storage_runtime::live_preview())
             || matches!(
                 record["phase"].as_str(),
                 Some("packages-observed" | "live-boot-ready")
