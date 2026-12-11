@@ -296,24 +296,33 @@ fn original_kind(pid: u32, flags: i32) -> std::result::Result<OriginalProcess, S
     Ok(OriginalProcess { pid, file })
 }
 // Busy hosts (package hooks forking on several CPUs) can cross a process exit
-// in many consecutive whole scans; back off and keep sampling for a bounded
-// window instead of failing after a few milliseconds.
-const STABLE_ATTEMPTS: u32 = 48;
-const STABLE_WINDOW: Duration = Duration::from_secs(4);
-fn stable<T>(mut sample: impl FnMut() -> std::result::Result<T, ScanError>) -> Result<T> {
+// in many consecutive whole scans, and a slow machine takes longer per scan.
+// Keep taking fresh complete samples, backing off, for a window measured in
+// time rather than attempts; a refusal still ends the observation at once.
+const STABLE_WINDOW: Duration = Duration::from_secs(90);
+const STABLE_PAUSE_LIMIT: Duration = Duration::from_millis(250);
+fn stable<T>(sample: impl FnMut() -> std::result::Result<T, ScanError>) -> Result<T> {
+    stable_within(sample, STABLE_WINDOW, std::thread::sleep)
+}
+fn stable_within<T>(
+    mut sample: impl FnMut() -> std::result::Result<T, ScanError>,
+    window: Duration,
+    mut pause: impl FnMut(Duration),
+) -> Result<T> {
     let start = Instant::now();
-    let mut last = "unavailable original process";
-    for attempt in 0..STABLE_ATTEMPTS {
-        match sample() {
+    let mut delay = Duration::from_millis(5);
+    let last = loop {
+        let reason = match sample() {
             Ok(value) => return Ok(value),
             Err(ScanError::Refused(error)) => return Err(error),
-            Err(ScanError::Departed(reason)) => last = reason,
+            Err(ScanError::Departed(reason)) => reason,
+        };
+        if start.elapsed() >= window {
+            break reason;
         }
-        if attempt + 1 == STABLE_ATTEMPTS || start.elapsed() >= STABLE_WINDOW {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis((5u64 << attempt.min(4)).min(80)));
-    }
+        pause(delay);
+        delay = (delay * 2).min(STABLE_PAUSE_LIMIT);
+    };
     Err(Error(format!(
         "could not retain a complete namespace observation: {last}"
     )))
@@ -648,6 +657,57 @@ mod subtree_tests {
         })
         .unwrap_err();
         assert!(error.to_string().contains("original process 42 mount identity"));
+    }
+
+    #[test]
+    fn exits_during_many_samples_retry_until_the_time_window_ends() {
+        let mut attempts = 0;
+        let mut paused = Vec::new();
+        let observation = stable_within(
+            || {
+                attempts += 1;
+                if attempts <= 500 {
+                    Err(ScanError::Departed(
+                        "process vanished before original pidfd retention",
+                    ))
+                } else {
+                    Ok(attempts)
+                }
+            },
+            Duration::from_secs(60),
+            |delay| paused.push(delay),
+        )
+        .unwrap();
+        assert_eq!(observation, 501);
+        assert_eq!(paused[..3], [5, 10, 20].map(Duration::from_millis));
+        assert!(paused[6..].iter().all(|delay| *delay == STABLE_PAUSE_LIMIT));
+
+        let mut attempts = 0;
+        let error = stable_within::<()>(
+            || {
+                attempts += 1;
+                Err(ScanError::Departed(
+                    "original thread exited during retention",
+                ))
+            },
+            Duration::from_millis(30),
+            |_| std::thread::sleep(Duration::from_millis(5)),
+        )
+        .unwrap_err();
+        assert!(attempts > 1);
+        assert!(error.to_string().contains("could not retain a complete namespace observation: original thread exited during retention"));
+
+        let mut attempts = 0;
+        stable_within::<()>(
+            || {
+                attempts += 1;
+                Err(ScanError::Refused(Error("unreadable live actor".into())))
+            },
+            Duration::from_secs(60),
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(attempts, 1);
     }
 
     #[test]
