@@ -20,14 +20,89 @@ pub enum Policy {
     Offered,
 }
 
-/// The licence class shown next to the driver.
+/// The licence and maintenance class shown next to the driver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Licence {
-    /// Free software throughout, including firmware redistributable under linux-firmware terms.
+    /// Free software maintained by its upstream, with firmware redistributable under
+    /// linux-firmware terms.
     Free,
+    /// Free software maintained outside the device vendor and the distributions.
+    Community,
     /// Contains a proprietary binary component.
     Proprietary,
+}
+
+/// The repository a driver package comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Repository {
+    /// Arch Linux `core` or `extra`.
+    Arch,
+    /// The signed enzimOS system repository.
+    Enzimos,
+}
+
+impl Repository {
+    /// Whether a sync database name belongs to this repository.
+    pub fn serves(self, database: &str) -> bool {
+        match self {
+            Self::Arch => matches!(database, "core" | "extra"),
+            Self::Enzimos => database == "enzimos-os",
+        }
+    }
+}
+
+/// One way to provide a driver, in the catalog's order of preference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// A module package built by the distribution for one kernel package.
+    Prebuilt {
+        /// Kernel `pkgbase`, such as `linux` or `linux-lts`.
+        kernel: &'static str,
+        /// Package that carries the module for that kernel.
+        package: &'static str,
+        /// Origin of the package.
+        repository: Repository,
+    },
+    /// Module source that DKMS builds on this computer for every installed kernel.
+    Dkms {
+        /// Package that installs the source under `/usr/src`.
+        package: &'static str,
+        /// Origin of the package.
+        repository: Repository,
+        /// DKMS module name (`PACKAGE_NAME` in `dkms.conf`).
+        name: &'static str,
+        /// Kernel module that the build produces.
+        module: &'static str,
+    },
+    /// User-space support with no kernel module of its own.
+    Package {
+        /// Package name.
+        package: &'static str,
+        /// Origin of the package.
+        repository: Repository,
+    },
+}
+
+impl Source {
+    /// Package that this source installs.
+    pub fn package(self) -> &'static str {
+        match self {
+            Self::Prebuilt { package, .. }
+            | Self::Dkms { package, .. }
+            | Self::Package { package, .. } => package,
+        }
+    }
+
+    /// Origin of the package.
+    pub fn repository(self) -> Repository {
+        match self {
+            Self::Prebuilt { repository, .. }
+            | Self::Dkms { repository, .. }
+            | Self::Package { repository, .. } => repository,
+        }
+    }
 }
 
 /// How a device is recognised.
@@ -39,35 +114,48 @@ pub enum Condition {
     CaptureFormat(&'static [u8; 4]),
 }
 
-/// One driver package and the hardware it serves.
+/// One driver and the hardware it serves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Driver {
-    /// Stable identifier used in Settings and records.
+    /// Stable identifier used in Settings, records and the System1 request.
     pub id: &'static str,
-    /// Package in the signed enzimOS repository.
-    pub package: &'static str,
+    /// Ways to provide it, most preferred first: an Arch package built for the installed
+    /// kernels, then an Arch DKMS package, then an enzimOS package.
+    pub sources: &'static [Source],
     /// Install policy.
     pub policy: Policy,
-    /// Licence class.
+    /// Licence and maintenance class.
     pub licence: Licence,
     /// Device match.
     pub condition: Condition,
     /// Offer only for devices that no kernel driver has claimed.
     pub unbound_only: bool,
-    /// Approximate installed size in MiB, including dependencies not in the base image. A DKMS
-    /// driver also needs the compiler and the headers of both installed kernels.
-    pub installed_mib: u32,
+}
+
+impl Driver {
+    /// The package that identifies this driver in records and requests: its last source,
+    /// which is available on every kernel.
+    pub fn package(&self) -> &'static str {
+        self.sources.last().map_or("", |source| source.package())
+    }
+
+    /// The DKMS source, if any.
+    pub fn dkms(&self) -> Option<Source> {
+        self.sources
+            .iter()
+            .copied()
+            .find(|source| matches!(source, Source::Dkms { .. }))
+    }
 }
 
 impl Serialize for Driver {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut row = serializer.serialize_struct("Driver", 5)?;
+        let mut row = serializer.serialize_struct("Driver", 4)?;
         row.serialize_field("id", self.id)?;
-        row.serialize_field("package", self.package)?;
+        row.serialize_field("package", self.package())?;
         row.serialize_field("policy", &self.policy)?;
         row.serialize_field("licence", &self.licence)?;
-        row.serialize_field("installed_mib", &self.installed_mib)?;
         row.end()
     }
 }
@@ -105,50 +193,355 @@ const BROADCOM_STA: &[&str] = &[
 ];
 // The Intel Precise Touch MEI client used by Surface touchscreens and pens.
 const IPTS: &[&str] = &["mei:*:3e8d0870-271a-4208-8eb5-9acb9402ae04:*"];
+// Broadcom ControlVault 3 fingerprint reader (BCM58200).
+const CONTROLVAULT3: &[&str] = &["usb:v0A5Cp5843*"];
+
+// The camera stack is Arch's libcamera; our package adds the rule that hides the raw IPU nodes.
+const INTEL_CAMERA: &[Source] = &[Source::Package {
+    package: "enzimos-driver-intel-camera",
+    repository: Repository::Enzimos,
+}];
 
 /// Every driver the desktop and the package transaction may install.
 pub const DRIVERS: &[Driver] = &[
     Driver {
         id: "intel-ipu6-camera",
-        package: "enzimos-driver-intel-camera",
+        sources: INTEL_CAMERA,
         policy: Policy::Automatic,
         licence: Licence::Free,
         condition: Condition::Modalias(IPU6),
         unbound_only: false,
-        installed_mib: 15,
     },
     Driver {
         id: "intel-ipu7-camera",
-        package: "enzimos-driver-intel-camera",
+        sources: INTEL_CAMERA,
         policy: Policy::Offered,
         licence: Licence::Free,
         condition: Condition::Modalias(IPU7),
         unbound_only: false,
-        installed_mib: 15,
     },
     Driver {
         id: "broadcom-sta-wifi",
-        package: "enzimos-driver-broadcom-wl",
+        sources: &[
+            Source::Prebuilt {
+                kernel: "linux",
+                package: "broadcom-wl",
+                repository: Repository::Arch,
+            },
+            Source::Dkms {
+                package: "broadcom-wl-dkms",
+                repository: Repository::Arch,
+                name: "broadcom-wl",
+                module: "wl",
+            },
+        ],
         policy: Policy::Offered,
         licence: Licence::Proprietary,
         condition: Condition::Modalias(BROADCOM_STA),
         unbound_only: true,
-        installed_mib: 850,
     },
+    // Arch has no IPTS package; the source comes from the Linux Surface kernel patches.
     Driver {
         id: "surface-touch",
-        package: "enzimos-ipts-dkms",
+        sources: &[Source::Dkms {
+            package: "enzimos-ipts-dkms",
+            repository: Repository::Enzimos,
+            name: "ipts",
+            module: "ipts",
+        }],
         policy: Policy::Automatic,
         licence: Licence::Free,
         condition: Condition::Modalias(IPTS),
         unbound_only: false,
-        installed_mib: 850,
+    },
+    // Arch's libfprint has no TOD loader; the package brings one with the CV3 plugin.
+    Driver {
+        id: "broadcom-cv3-fingerprint",
+        sources: &[Source::Package {
+            package: "enzimos-driver-cv3-fingerprint",
+            repository: Repository::Enzimos,
+        }],
+        policy: Policy::Offered,
+        licence: Licence::Community,
+        condition: Condition::Modalias(CONTROLVAULT3),
+        unbound_only: false,
+    },
+    // Howdy is not in the Arch repositories.
+    Driver {
+        id: "face-unlock",
+        sources: &[Source::Package {
+            package: "enzimos-face-unlock",
+            repository: Repository::Enzimos,
+        }],
+        policy: Policy::Offered,
+        licence: Licence::Community,
+        condition: Condition::CaptureFormat(b"GREY"),
+        unbound_only: false,
     },
 ];
 
-/// Whether `package` is a catalog driver package.
+/// The catalog driver with this identifier.
+pub fn driver(id: &str) -> Option<&'static Driver> {
+    DRIVERS.iter().find(|driver| driver.id == id)
+}
+
+/// Whether `package` is a package of some catalog driver, from its expected repository.
 pub fn known(package: &str) -> bool {
-    DRIVERS.iter().any(|driver| driver.package == package)
+    repository(package).is_some()
+}
+
+/// The repository a catalog package must come from.
+pub fn repository(package: &str) -> Option<Repository> {
+    DRIVERS
+        .iter()
+        .flat_map(|driver| driver.sources)
+        .find(|source| source.package() == package)
+        .map(|source| source.repository())
+}
+
+/// Every package any catalog driver can install, each once.
+pub fn packages() -> Vec<&'static str> {
+    let mut names = Vec::new();
+    for source in DRIVERS.iter().flat_map(|driver| driver.sources) {
+        if !names.contains(&source.package()) {
+            names.push(source.package());
+        }
+    }
+    names
+}
+
+/// An installed kernel: its module directory and the package that installed it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Kernel {
+    /// Release, the directory name under `/usr/lib/modules`.
+    pub release: String,
+    /// Kernel `pkgbase`, such as `linux`.
+    pub pkgbase: String,
+    /// Whether the kernel's build headers are installed.
+    pub headers: bool,
+}
+
+impl Kernel {
+    /// The package that carries this kernel's build headers.
+    pub fn headers_package(&self) -> String {
+        format!("{}-headers", self.pkgbase)
+    }
+}
+
+fn safe_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+}
+
+/// Kernels installed under `root`: module directories that carry a kernel image and the
+/// `pkgbase` file Arch kernel packages install.
+pub fn kernels(root: &Path) -> Vec<Kernel> {
+    let modules = root.join("usr/lib/modules");
+    let Ok(entries) = fs::read_dir(&modules) else {
+        return Vec::new();
+    };
+    let mut kernels = entries
+        .filter_map(Result::ok)
+        .take(64)
+        .filter_map(|entry| {
+            let release = entry.file_name().into_string().ok()?;
+            let path = modules.join(&release);
+            let pkgbase = read_line(&path.join("pkgbase"))?;
+            (safe_name(&release) && safe_name(&pkgbase) && path.join("vmlinuz").is_file()).then(
+                || Kernel {
+                    headers: path.join("build/include").is_dir(),
+                    release,
+                    pkgbase,
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    kernels.sort_by(|a, b| a.pkgbase.cmp(&b.pkgbase));
+    kernels
+}
+
+/// How a driver is provided on the installed kernels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Plan {
+    /// `prebuilt`, `dkms` or `package`.
+    pub variant: &'static str,
+    /// Packages to install, the identifying package first.
+    pub packages: Vec<&'static str>,
+    /// Kernel header packages DKMS needs and that are not installed yet.
+    pub headers: Vec<String>,
+}
+
+/// Choose the source for these kernels. A prebuilt module is used only when one is
+/// published for every installed kernel, because a prebuilt package and its DKMS
+/// counterpart conflict. `published` says whether a repository carries a package.
+pub fn plan(driver: &Driver, kernels: &[Kernel], published: &dyn Fn(&str) -> bool) -> Option<Plan> {
+    let prebuilt = kernels
+        .iter()
+        .map(|kernel| {
+            driver.sources.iter().find_map(|source| match source {
+                Source::Prebuilt {
+                    kernel: base,
+                    package,
+                    ..
+                } if *base == kernel.pkgbase && published(package) => Some(*package),
+                _ => None,
+            })
+        })
+        .collect::<Option<Vec<_>>>();
+    if let Some(mut packages) = prebuilt.filter(|packages| !packages.is_empty()) {
+        packages.dedup();
+        return Some(Plan {
+            variant: "prebuilt",
+            packages,
+            headers: Vec::new(),
+        });
+    }
+    driver.sources.iter().find_map(|source| match source {
+        Source::Dkms { package, .. } if published(package) => Some(Plan {
+            variant: "dkms",
+            packages: vec![*package],
+            headers: kernels
+                .iter()
+                .filter(|kernel| !kernel.headers)
+                .map(Kernel::headers_package)
+                .filter(|name| published(name))
+                .collect(),
+        }),
+        Source::Package { package, .. } if published(package) => Some(Plan {
+            variant: "package",
+            packages: vec![*package],
+            headers: Vec::new(),
+        }),
+        _ => None,
+    })
+}
+
+/// The build state of a DKMS module for one kernel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Build {
+    /// Installed into the kernel's module tree.
+    Built,
+    /// DKMS is running.
+    Building,
+    /// The kernel's headers are not installed, so DKMS cannot build.
+    HeadersMissing,
+    /// The last build failed; its log is kept.
+    Failed,
+    /// Not built yet.
+    Pending,
+}
+
+/// One kernel's state for a DKMS driver.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct KernelBuild {
+    /// Kernel release.
+    pub release: String,
+    /// Kernel `pkgbase`.
+    pub pkgbase: String,
+    /// Build state.
+    pub state: Build,
+    /// The build log of a failed build.
+    pub log: Option<String>,
+}
+
+const MODULE_SUFFIXES: &[&str] = &[".ko", ".ko.zst", ".ko.xz", ".ko.gz"];
+
+/// The DKMS source versions installed under `/usr/src` for module `name`.
+fn dkms_versions(root: &Path, name: &str) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(root.join("usr/src")) else {
+        return Vec::new();
+    };
+    let prefix = format!("{name}-");
+    let mut versions = entries
+        .filter_map(Result::ok)
+        .take(4096)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter_map(|dir| dir.strip_prefix(&prefix).map(str::to_owned))
+        .filter(|version| {
+            safe_name(version)
+                && root
+                    .join(format!("usr/src/{prefix}{version}/dkms.conf"))
+                    .is_file()
+        })
+        .collect::<Vec<_>>();
+    versions.sort();
+    versions
+}
+
+/// Per-kernel DKMS state of `source` under `root`; `building` says whether DKMS is running.
+pub fn builds(root: &Path, source: Source, kernels: &[Kernel], building: bool) -> Vec<KernelBuild> {
+    let Source::Dkms { name, module, .. } = source else {
+        return Vec::new();
+    };
+    let versions = dkms_versions(root, name);
+    kernels
+        .iter()
+        .map(|kernel| {
+            let modules = root.join("usr/lib/modules").join(&kernel.release);
+            let installed = ["updates/dkms", "updates", "extramodules"]
+                .iter()
+                .any(|dir| {
+                    MODULE_SUFFIXES.iter().any(|suffix| {
+                        modules
+                            .join(dir)
+                            .join(format!("{module}{suffix}"))
+                            .is_file()
+                    })
+                });
+            let log = versions.iter().rev().find_map(|version| {
+                let path = root.join(format!("var/lib/dkms/{name}/{version}/build/make.log"));
+                path.is_file()
+                    .then(|| format!("/var/lib/dkms/{name}/{version}/build/make.log"))
+            });
+            let state = if installed {
+                Build::Built
+            } else if !kernel.headers {
+                Build::HeadersMissing
+            } else if building {
+                Build::Building
+            } else if log.is_some() {
+                Build::Failed
+            } else {
+                Build::Pending
+            };
+            KernelBuild {
+                release: kernel.release.clone(),
+                pkgbase: kernel.pkgbase.clone(),
+                state,
+                log: (state == Build::Failed).then_some(log).flatten(),
+            }
+        })
+        .collect()
+}
+
+/// Whether a DKMS build is running.
+pub fn dkms_running() -> bool {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return false;
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .take(65536)
+        .any(|entry| read_line(&entry.path().join("comm")).is_some_and(|comm| comm == "dkms"))
+}
+
+/// Whether a kernel module is loaded in the running kernel.
+pub fn loaded(module: &str) -> bool {
+    safe_name(module)
+        && Path::new("/sys/module")
+            .join(module.replace('-', "_"))
+            .is_dir()
 }
 
 /// A device the kernel exports, reduced to what matching needs.
@@ -355,9 +748,14 @@ pub fn detect() -> Vec<Detected> {
     matches(&inventory())
 }
 
-/// Whether `package` serves a device present on this boot.
+/// Whether some driver that `package` provides serves a device present on this boot.
 pub fn detected(package: &str) -> bool {
-    detect().iter().any(|row| row.driver.package == package)
+    detect().iter().any(|row| {
+        row.driver
+            .sources
+            .iter()
+            .any(|source| source.package() == package)
+    })
 }
 
 #[cfg(test)]
@@ -506,7 +904,21 @@ mod tests {
             if driver.policy == Policy::Automatic {
                 assert_eq!(driver.licence, Licence::Free, "{}", driver.id);
             }
-            assert!(driver.package.starts_with("enzimos-"), "{}", driver.id);
+            for source in driver.sources {
+                let ours = source.package().starts_with("enzimos-");
+                assert_eq!(
+                    ours,
+                    source.repository() == Repository::Enzimos,
+                    "{}",
+                    driver.id
+                );
+            }
+            // The identifying package must work on every kernel.
+            assert!(
+                !matches!(driver.sources.last(), Some(Source::Prebuilt { .. }) | None),
+                "{}",
+                driver.id
+            );
             if let Condition::Modalias(patterns) = driver.condition {
                 assert!(patterns.iter().all(|p| p.contains(':') && p.is_ascii()));
             }
@@ -517,12 +929,14 @@ mod tests {
     fn capture_format_condition_matches_listed_formats() {
         const GREY: Driver = Driver {
             id: "test-infrared",
-            package: "enzimos-test",
+            sources: &[Source::Package {
+                package: "enzimos-test",
+                repository: Repository::Enzimos,
+            }],
             policy: Policy::Offered,
             licence: Licence::Free,
             condition: Condition::CaptureFormat(b"GREY"),
             unbound_only: false,
-            installed_mib: 1,
         };
         let found = |formats: Vec<[u8; 4]>| {
             select(
@@ -550,5 +964,146 @@ mod tests {
             video_nodes(root.path()),
             [Path::new("/dev/video0"), Path::new("/dev/video2")]
         );
+    }
+
+    fn kernel(root: &Path, release: &str, pkgbase: &str, headers: bool) {
+        let path = root.join("usr/lib/modules").join(release);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("pkgbase"), format!("{pkgbase}\n")).unwrap();
+        fs::write(path.join("vmlinuz"), b"").unwrap();
+        if headers {
+            fs::create_dir_all(path.join("build/include")).unwrap();
+        }
+    }
+
+    #[test]
+    fn lists_installed_kernels_with_their_headers() {
+        let root = tempfile::tempdir().unwrap();
+        kernel(root.path(), "7.3.8-arch1-1", "linux", true);
+        kernel(root.path(), "6.18.67-1-lts", "linux-lts", false);
+        // A leftover module tree from an upgraded kernel has no image.
+        fs::create_dir_all(root.path().join("usr/lib/modules/7.3.7-arch1-1/updates")).unwrap();
+        let found = kernels(root.path());
+        assert_eq!(
+            found
+                .iter()
+                .map(|k| (k.pkgbase.as_str(), k.headers))
+                .collect::<Vec<_>>(),
+            [("linux", true), ("linux-lts", false)]
+        );
+        assert_eq!(found[1].headers_package(), "linux-lts-headers");
+    }
+
+    fn kernels_of(bases: &[(&str, bool)]) -> Vec<Kernel> {
+        bases
+            .iter()
+            .map(|(base, headers)| Kernel {
+                release: format!("1.0-{base}"),
+                pkgbase: (*base).into(),
+                headers: *headers,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn prefers_prebuilt_modules_only_when_every_kernel_has_one() {
+        let wl = driver("broadcom-sta-wifi").unwrap();
+        let all = |_: &str| true;
+        let linux = kernels_of(&[("linux", false)]);
+        let plan_linux = plan(wl, &linux, &all).unwrap();
+        assert_eq!(plan_linux.variant, "prebuilt");
+        assert_eq!(plan_linux.packages, ["broadcom-wl"]);
+        assert!(plan_linux.headers.is_empty());
+
+        // No prebuilt module for the LTS kernel: DKMS serves both, with only the missing headers.
+        let both = kernels_of(&[("linux", true), ("linux-lts", false)]);
+        let plan_both = plan(wl, &both, &all).unwrap();
+        assert_eq!(plan_both.variant, "dkms");
+        assert_eq!(plan_both.packages, ["broadcom-wl-dkms"]);
+        assert_eq!(plan_both.headers, ["linux-lts-headers"]);
+
+        // Arch publishes no prebuilt package today, so DKMS is used for the stock kernel too.
+        let unpublished = |name: &str| name != "broadcom-wl";
+        assert_eq!(plan(wl, &linux, &unpublished).unwrap().variant, "dkms");
+        // A custom kernel without a published headers package still gets the DKMS source.
+        let custom = kernels_of(&[("linux-custom", false)]);
+        let no_custom = |name: &str| name != "linux-custom-headers";
+        assert!(plan(wl, &custom, &no_custom).unwrap().headers.is_empty());
+        assert!(plan(wl, &linux, &|_| false).is_none());
+
+        let camera = driver("intel-ipu6-camera").unwrap();
+        let plan_camera = plan(camera, &both, &all).unwrap();
+        assert_eq!(plan_camera.variant, "package");
+        assert!(plan_camera.headers.is_empty());
+    }
+
+    #[test]
+    fn reports_dkms_state_per_kernel() {
+        let root = tempfile::tempdir().unwrap();
+        let r = root.path();
+        kernel(r, "7.3.8-arch1-1", "linux", true);
+        kernel(r, "6.18.67-1-lts", "linux-lts", true);
+        kernel(r, "7.3.8-zen1-1-zen", "linux-zen", false);
+        fs::create_dir_all(r.join("usr/src/ipts-0.1.0")).unwrap();
+        fs::write(r.join("usr/src/ipts-0.1.0/dkms.conf"), b"").unwrap();
+        let updates = r.join("usr/lib/modules/7.3.8-arch1-1/updates/dkms");
+        fs::create_dir_all(&updates).unwrap();
+        fs::write(updates.join("ipts.ko.zst"), b"").unwrap();
+        let source = driver("surface-touch").unwrap().dkms().unwrap();
+        let found = kernels(r);
+        let states = |building| {
+            builds(r, source, &found, building)
+                .into_iter()
+                .map(|row| (row.pkgbase, row.state, row.log))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            states(false),
+            [
+                ("linux".into(), Build::Built, None),
+                ("linux-lts".into(), Build::Pending, None),
+                ("linux-zen".into(), Build::HeadersMissing, None),
+            ]
+        );
+        assert_eq!(states(true)[1].1, Build::Building);
+        let build = r.join("var/lib/dkms/ipts/0.1.0/build");
+        fs::create_dir_all(&build).unwrap();
+        fs::write(build.join("make.log"), b"error").unwrap();
+        assert_eq!(
+            states(false)[1],
+            (
+                "linux-lts".into(),
+                Build::Failed,
+                Some("/var/lib/dkms/ipts/0.1.0/build/make.log".into())
+            )
+        );
+        assert!(
+            builds(
+                r,
+                driver("intel-ipu6-camera").unwrap().sources[0],
+                &found,
+                false
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn catalog_packages_name_their_repository() {
+        assert_eq!(repository("broadcom-wl-dkms"), Some(Repository::Arch));
+        assert_eq!(repository("enzimos-ipts-dkms"), Some(Repository::Enzimos));
+        assert_eq!(repository("linux-headers"), None);
+        assert!(Repository::Arch.serves("extra") && !Repository::Arch.serves("enzimos-os"));
+        assert_eq!(
+            driver("broadcom-sta-wifi").unwrap().package(),
+            "broadcom-wl-dkms"
+        );
+        assert!(detected_ids_unique());
+    }
+
+    fn detected_ids_unique() -> bool {
+        let mut ids = DRIVERS.iter().map(|d| d.id).collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids.windows(2).all(|pair| pair[0] != pair[1])
     }
 }

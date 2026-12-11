@@ -474,4 +474,14 @@
     <message>Authenticate as an administrator to install or remove an AI acceleration component.</message>
     <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
   </action>
+  <action id="org.enzimos.system.hardware-driver-change">
+    <description>Change hardware drivers</description>
+    <message>Authenticate as an administrator to install or remove a hardware driver.</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
+  </action>
+  <action id="org.enzimos.system.hardware-driver-rebuild">
+    <description>Build a hardware driver again</description>
+    <message>Authenticate as an administrator to build a hardware driver for an installed kernel.</message>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
+  </action>
 </policyconfig>

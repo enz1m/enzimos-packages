@@ -57,15 +57,54 @@ fn private_sync(source: &Path) -> Result<()> {
     }
 }
 
+/// A sync package by name, from the databases that `serves` accepts, in configuration order.
+///
+/// # Safety
+///
+/// The handle must be live; the returned package belongs to it.
+unsafe fn sync_package(
+    handle: *mut Handle,
+    name: &std::ffi::CStr,
+    serves: &dyn Fn(&str) -> bool,
+) -> Result<*mut Pkg> {
+    // SAFETY: The caller guarantees a live handle; the list and databases belong to it.
+    unsafe {
+        let mut cursor = alpm_get_syncdbs(handle);
+        while let Some(node) = cursor.as_ref() {
+            let db = node.data.cast::<Db>();
+            if serves(&super::alpm_text(alpm_db_get_name(db))?) {
+                let package = alpm_db_get_pkg(db, name.as_ptr());
+                if !package.is_null() {
+                    return Ok(package);
+                }
+            }
+            cursor = node.next;
+        }
+    }
+    Ok(ptr::null_mut())
+}
+
+/// Kernel header packages are the only further packages a request may add by name.
+fn extra_allowed(name: &str) -> bool {
+    name.strip_suffix("-headers").is_some_and(|base| {
+        !base.is_empty()
+            && base
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+    }) || enzimos_platform::hardware_drivers::repository(name).is_some()
+}
+
 fn prepare(
     session: &Session,
     configuration: &str,
     install: Option<&str>,
+    extras: &[&str],
     removals: &[&str],
     flags: i32,
 ) -> Result<Value> {
     let handle = session.0.as_ptr();
     let mut manual_intervention = false;
+    let adding = install.is_some() || !extras.is_empty();
     // SAFETY: Package pointers belong to this session. The callback context lives through prepare.
     let result = unsafe {
         session.check(alpm_option_set_questioncb(
@@ -78,15 +117,35 @@ fn prepare(
             let local = alpm_get_localdb(handle);
             require(!local.is_null(), "local package database unavailable")?;
             if let Some(name) = install {
-                let name = c_string(name)?;
+                let cname = c_string(name)?;
                 require(
-                    alpm_db_get_pkg(local, name.as_ptr()).is_null(),
+                    alpm_db_get_pkg(local, cname.as_ptr()).is_null(),
                     "job-plan-changed",
                 )?;
-                let repo = session
-                    .1
-                    .ok_or_else(|| Error("enzimOS repository unavailable".into()))?;
-                let package = alpm_db_get_pkg(repo.as_ptr(), name.as_ptr());
+                let package = match enzimos_platform::hardware_drivers::repository(name) {
+                    Some(repository) => sync_package(handle, &cname, &|db| repository.serves(db))?,
+                    None => {
+                        let repo = session
+                            .1
+                            .ok_or_else(|| Error("enzimOS repository unavailable".into()))?;
+                        alpm_db_get_pkg(repo.as_ptr(), cname.as_ptr())
+                    }
+                };
+                require(!package.is_null(), "ai-component-unpublished")?;
+                session.check(alpm_add_pkg(handle, package))?;
+            }
+            for name in extras {
+                require(extra_allowed(name), "job-plan-invalid")?;
+                let cname = c_string(name)?;
+                require(
+                    alpm_db_get_pkg(local, cname.as_ptr()).is_null(),
+                    "job-plan-changed",
+                )?;
+                let serves = |db: &str| match enzimos_platform::hardware_drivers::repository(name) {
+                    Some(repository) => repository.serves(db),
+                    None => true,
+                };
+                let package = sync_package(handle, &cname, &serves)?;
                 require(!package.is_null(), "ai-component-unpublished")?;
                 session.check(alpm_add_pkg(handle, package))?;
             }
@@ -98,7 +157,7 @@ fn prepare(
             }
             let mut diagnostics = ptr::null_mut();
             if let Err(error) = session.check(alpm_trans_prepare(handle, &mut diagnostics)) {
-                if install.is_some() {
+                if adding {
                     eprintln!("optional component resolution: {error}");
                     return Err(Error("ai-update-required".into()));
                 }
@@ -106,7 +165,7 @@ fn prepare(
             }
             require(!manual_intervention, "ai-update-required")?;
             let removed = package_rows(alpm_trans_get_remove(handle), false)?;
-            if install.is_some() {
+            if adding {
                 require(removed.is_empty(), "ai-update-required")?;
                 let mut cursor = alpm_trans_get_add(handle);
                 while let Some(node) = cursor.as_ref() {
@@ -136,6 +195,19 @@ fn prepare(
     result
 }
 
+fn extras(request: &Value) -> Result<Vec<&str>> {
+    let Some(rows) = request["extras"].as_array() else {
+        return Ok(Vec::new());
+    };
+    require(rows.len() <= 8, "job-plan-invalid")?;
+    rows.iter().map(json::string).collect()
+}
+
+/// The package to name in the transaction, or none when only extras are added.
+fn named<'a>(request: &'a Value, name: &'a str) -> Option<&'a str> {
+    (request["change"] == "install").then_some(name)
+}
+
 fn owned_removals<'a>(name: &'a str, rows: &'a [Value], owned: &Value) -> Result<Vec<&'a str>> {
     let mut selected = vec![name];
     for row in rows {
@@ -152,14 +224,33 @@ fn owned_removals<'a>(name: &'a str, rows: &'a [Value], owned: &Value) -> Result
 
 pub(super) fn resolve(configuration: &str, db: &str, gpg: &str, request: &Value) -> Result<Value> {
     let name = json::string(&request["package"])?;
-    let installing = request["change"] == "install";
-    let setup = || Session::setup(configuration, db, gpg, CACHE, "resolve", false, installing);
-    if installing {
-        return prepare(&setup()?, configuration, Some(name), &[], 0);
+    let extras = extras(request)?;
+    let adding = match request["change"].as_str() {
+        Some("install" | "headers") => true,
+        Some("remove") => false,
+        _ => return Err(Error("job-plan-invalid".into())),
+    };
+    require(
+        request["change"] != "headers" || !extras.is_empty(),
+        "job-plan-invalid",
+    )?;
+    let setup = || Session::setup(configuration, db, gpg, CACHE, "resolve", false, adding);
+    if adding {
+        return prepare(
+            &setup()?,
+            configuration,
+            named(request, name),
+            &extras,
+            &[],
+            0,
+        );
     }
     // Use the recursive result solely to discover unshared dependencies. The reviewed
     // transaction and the live commit both explicitly name the authorized packages.
-    let recursive = prepare(&setup()?, configuration, None, &[name], RECURSE);
+    // Kernel headers the driver brought are removed with it when nothing else needs them.
+    let mut first = vec![name];
+    first.extend(extras.iter().filter(|extra| extra.ends_with("-headers")));
+    let recursive = prepare(&setup()?, configuration, None, &[], &first, RECURSE);
     if let Ok(recursive) = recursive {
         let targets = owned_removals(
             name,
@@ -167,18 +258,26 @@ pub(super) fn resolve(configuration: &str, db: &str, gpg: &str, request: &Value)
             &request["owned"],
         )?;
         if targets.len() > 1
-            && let Ok(plan) = prepare(&setup()?, configuration, None, &targets, 0)
+            && let Ok(plan) = prepare(&setup()?, configuration, None, &[], &targets, 0)
         {
             return Ok(plan);
         }
     }
-    prepare(&setup()?, configuration, None, &[name], 0)
+    prepare(&setup()?, configuration, None, &[], &[name], 0)
 }
 
 pub(super) fn download(configuration: &str, db: &str, gpg: &str, plan: &Value) -> Result<()> {
     let name = json::string(&plan["package"])?;
+    let extras = extras(plan)?;
     let session = Session::setup(configuration, db, gpg, CACHE, "download", false, true)?;
-    let prepared = prepare(&session, configuration, Some(name), &[], DOWNLOAD_ONLY)?;
+    let prepared = prepare(
+        &session,
+        configuration,
+        named(plan, name),
+        &extras,
+        &[],
+        DOWNLOAD_ONLY,
+    )?;
     require(same_transaction(&prepared, plan), "job-plan-changed")?;
     let mut diagnostics = ptr::null_mut();
     // SAFETY: This handle owns the disposable database and the download-only transaction.
@@ -197,22 +296,18 @@ pub(super) fn commit(configuration: &str, active: &Value) -> Result<()> {
         "unknown AI component",
     )?;
     let installing = plan["change"] == "install";
+    let adding = plan["change"] != "remove";
+    let extras = extras(plan)?;
     if installing {
         require(
             enzimos_policy::ai_components::optional_detected(name),
             "job-plan-changed",
         )?;
+    }
+    if adding {
         private_sync(Path::new(json::string(&active["sync"])?))?;
     }
-    let session = Session::setup(
-        configuration,
-        LOCAL_DB,
-        GPG,
-        CACHE,
-        "commit",
-        true,
-        installing,
-    )?;
+    let session = Session::setup(configuration, LOCAL_DB, GPG, CACHE, "commit", true, adding)?;
     let removals = json::array(&plan["removals"])?
         .iter()
         .map(|row| json::string(&row["name"]))
@@ -220,7 +315,8 @@ pub(super) fn commit(configuration: &str, active: &Value) -> Result<()> {
     let prepared = prepare(
         &session,
         configuration,
-        installing.then_some(name),
+        named(plan, name),
+        if adding { &extras } else { &[] },
         &removals,
         0,
     )?;

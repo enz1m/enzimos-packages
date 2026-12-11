@@ -169,6 +169,22 @@ pub(crate) fn sign_live(
     sign_external(root, kernels, owner, true, authorize)
 }
 
+/// Sign the external modules of the running root with the owner key, when it has one, after
+/// DKMS built a module outside a package transaction.
+///
+/// # Errors
+///
+/// Fails as [`sign_live`] does.
+pub(crate) fn sign_current_root() -> Result<()> {
+    let owner = crate::secure_owner_source::Owner::observe()?;
+    let Some(material) = owner.material() else {
+        return Ok(());
+    };
+    let kernels = crate::update_plan::installed_kernels()?;
+    let root = files::directory(Path::new("/"), Some(0))?;
+    sign_live(&root, &kernels, material, &mut || owner.recheck())
+}
+
 fn sign_external(
     root: &File,
     kernels: &serde_json::Value,
@@ -192,7 +208,9 @@ fn sign_external(
         } else {
             BTreeSet::new()
         };
-        if installed("enzimos-ipts-dkms") {
+        // The installer builds IPTS itself and expects it; a live update signs what DKMS
+        // built, so a module that failed to build for one kernel never blocks publication.
+        if !include_dkms && installed("enzimos-ipts-dkms") {
             dkms.insert("ipts".into());
         }
         if !dkms.is_empty() {

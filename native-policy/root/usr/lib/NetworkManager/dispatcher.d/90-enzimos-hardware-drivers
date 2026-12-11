@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Look for missing free drivers once a connection reaches the internet.
+case "$2" in
+    up | connectivity-change)
+        [ "${CONNECTIVITY_STATE:-FULL}" = FULL ] || exit 0
+        systemctl --no-block start enzimos-hardware-drivers.service 2>/dev/null
+        ;;
+esac
+exit 0

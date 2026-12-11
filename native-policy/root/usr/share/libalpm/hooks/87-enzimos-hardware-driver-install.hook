@@ -1,8 +1,11 @@
 [Trigger]
 Type = Package
 Operation = Install
+Target = broadcom-wl
+Target = broadcom-wl-dkms
+Target = enzimos-driver-cv3-fingerprint
 Target = enzimos-driver-intel-camera
-Target = enzimos-driver-broadcom-wl
+Target = enzimos-face-unlock
 Target = enzimos-ipts-dkms
 
 [Action]

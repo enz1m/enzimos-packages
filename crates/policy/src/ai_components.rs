@@ -163,6 +163,15 @@ impl Catalog {
             Self::Driver => enzimos_platform::hardware_drivers::detected(package),
         }
     }
+
+    /// The package the transaction names, and the further packages it adds or removes with
+    /// it: further prebuilt modules and kernel headers for a driver.
+    fn target(self, selection: &Value, current: &Value) -> Result<(String, Vec<String>)> {
+        match self {
+            Self::Ai => Ok((json::string(&selection["package"])?.to_owned(), Vec::new())),
+            Self::Driver => crate::hardware_drivers::target(selection, current),
+        }
+    }
 }
 
 pub(crate) fn installed_version(package: &str) -> Result<Option<String>> {
@@ -314,7 +323,8 @@ fn owned_dependencies(db: &Path, recorded: &Value) -> Result<Value> {
 fn resolve(selection: &Value, catalog: Catalog) -> Result<(rolling_update::Check, Value)> {
     let current = catalog.current(selection)?;
     let action = json::string(&selection["change"])?;
-    let package = json::string(&selection["package"])?;
+    let (package, extras) = catalog.target(selection, &current)?;
+    let adding = action != "remove";
     drop(operation::lock().map_err(|error| {
         if error.0 == operation::BUSY {
             error
@@ -322,7 +332,7 @@ fn resolve(selection: &Value, catalog: Catalog) -> Result<(rolling_update::Check
             Error("ai-component-repair-required".into())
         }
     })?);
-    let check = rolling_update::Check::ai_component(action == "install").map_err(|error| {
+    let check = rolling_update::Check::ai_component(adding).map_err(|error| {
         eprintln!(
             "optional component repository check: {}",
             crate::diagnostic::bounded(&error.0)
@@ -338,7 +348,9 @@ fn resolve(selection: &Value, catalog: Catalog) -> Result<(rolling_update::Check
     let request = check.db.join("component-request.json");
     fs::write(
         &request,
-        json::canonical(&value!({"package":package,"change":action,"owned":owned}))?,
+        json::canonical(
+            &value!({"package":package,"change":action,"owned":owned,"extras":extras}),
+        )?,
     )?;
     let output = process::run(
         rolling_update::TRANSACTION,
@@ -373,15 +385,18 @@ fn resolve(selection: &Value, catalog: Catalog) -> Result<(rolling_update::Check
         packages.len() + removals.len() <= 24,
         "AI component package plan is too large",
     )?;
-    let review = value!({
+    let mut review = value!({
         "package":package,"change":action,"component":reviewed_state(&current),
         "inputs":check.review,"packages":packages,"removals":removals
     });
+    if !extras.is_empty() {
+        review["extras"] = value!(extras);
+    }
     require(
         json::canonical(&review)?.len() <= 6000,
         "AI component review exceeds the job record bound",
     )?;
-    if action == "install" {
+    if adding {
         live_update::component_trust(&review["inputs"]).map_err(|error| {
             eprintln!(
                 "optional component trust: {}",
@@ -394,7 +409,11 @@ fn resolve(selection: &Value, catalog: Catalog) -> Result<(rolling_update::Check
 }
 
 fn reviewed_state(row: &Value) -> Value {
-    value!({"detected":row["detected"],"version":row["version"]})
+    let mut state = value!({"detected":row["detected"],"version":row["version"]});
+    if !row["plan"].is_null() {
+        state["plan"] = row["plan"].clone();
+    }
+    state
 }
 
 /// Resolve the exact changes using disposable package databases.
@@ -418,9 +437,18 @@ pub fn recheck(selection: &Value, review: &Value) -> Result<()> {
 }
 
 pub(crate) fn recheck_in(selection: &Value, review: &Value, catalog: Catalog) -> Result<()> {
+    let current = catalog.current(selection)?;
+    let (package, extras) = catalog.target(selection, &current)?;
     require(
-        review["component"] == reviewed_state(&catalog.current(selection)?)
-            && review["package"] == selection["package"]
+        review["component"] == reviewed_state(&current)
+            && review["package"] == package
+            && review["extras"]
+                .as_array()
+                .map_or(extras.is_empty(), |rows| {
+                    rows.iter()
+                        .map(Value::as_str)
+                        .eq(extras.iter().map(|e| Some(e.as_str())))
+                })
             && review["change"] == selection["change"]
             && review["inputs"]["inventory_sha256"]
                 == json::sha256(rolling_update::inventory()?.as_bytes()),
@@ -460,7 +488,8 @@ pub(crate) fn transact(
     )?;
     let package = json::string(&plan["package"])?;
     let installing = plan["change"] == "install";
-    if installing {
+    let adding = plan["change"] != "remove";
+    if adding {
         let review = check.db.join("component-review.json");
         fs::write(&review, json::canonical(&plan)?)?;
         let download = process::run(
@@ -522,11 +551,11 @@ pub(crate) fn transact(
         }));
     }
     require(
-        installed_version(package)?.is_some() == installing,
+        installed_version(package)?.is_some() == adding,
         "AI package state differs from the requested change",
     )?;
     let mut owned = optional(OWNED)?.as_object().cloned().unwrap_or_default();
-    if installing {
+    if adding {
         for row in json::array(&plan["packages"])? {
             let name = json::string(&row["name"])?;
             let version = json::string(&row["version"])?;
@@ -549,16 +578,20 @@ pub(crate) fn transact(
         Some(0),
         true,
     )?;
+    let selected = json::string(&selection["package"])?;
     let mut origins = optional(catalog.origins())?
         .as_object()
         .cloned()
         .unwrap_or_default();
     if installing {
-        origins.insert(package.into(), value!(origin));
-    } else if catalog.detected(package) {
-        origins.insert(package.into(), value!("user-removed"));
+        origins.insert(selected.into(), value!(origin));
+    } else if adding {
+        // Kernel headers added for an installed driver leave its origin unchanged.
+        return Ok(());
+    } else if catalog.detected(selected) {
+        origins.insert(selected.into(), value!("user-removed"));
     } else {
-        origins.remove(package);
+        origins.remove(selected);
     }
     files::atomic(
         Path::new(catalog.origins()),

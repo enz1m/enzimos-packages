@@ -389,6 +389,11 @@ impl Native {
             }
             "update-recovery" => enzimos_policy::update_interruption::observation()?,
             "ai-component-change" => enzimos_policy::ai_components::observation(selection)?,
+            "hardware-driver-change" => enzimos_policy::hardware_drivers::observation(selection)?,
+            "hardware-driver-rebuild" => value!({
+                "package": selection["package"],
+                "kernel": selection["kernel"],
+            }),
             "live-update-check" => {
                 require(
                     enzimos_policy::live_update::managed()?,
@@ -610,6 +615,8 @@ impl Provider for Native {
             "live-restore-prune",
             "live-adopt",
             "ai-component-change",
+            "hardware-driver-change",
+            "hardware-driver-rebuild",
             "file-restore-deliver",
             "file-restore-grant",
             "delivery-cancel",
@@ -826,7 +833,10 @@ impl Provider for Native {
             .as_str()
             .filter(|s| super::system_wire::hex(s, 32))
             .ok_or_else(|| Error("job-request-invalid".into()))?;
-        if role == "ai-component-change" {
+        if matches!(
+            role,
+            "ai-component-change" | "hardware-driver-change" | "hardware-driver-rebuild"
+        ) {
             let schema = super::system_wire::OPERATIONS
                 .iter()
                 .position(|operation| *operation == role)
@@ -841,10 +851,16 @@ impl Provider for Native {
                     && plan["record_sha256"] == json::fingerprint(&plan["observation"])?,
                 "job-plan-changed",
             )?;
-            return enzimos_policy::ai_components::recheck(
-                &plan["selection"],
-                &plan["observation"],
-            );
+            return match role {
+                "hardware-driver-change" => enzimos_policy::hardware_drivers::recheck(
+                    &plan["selection"],
+                    &plan["observation"],
+                ),
+                "hardware-driver-rebuild" => Ok(()),
+                _ => {
+                    enzimos_policy::ai_components::recheck(&plan["selection"], &plan["observation"])
+                }
+            };
         }
         require(
             self.plan(
@@ -1097,6 +1113,19 @@ impl Provider for Native {
             commit()?;
             return enzimos_policy::ai_components::change(&plan["selection"], &plan["observation"]);
         }
+        if plan["operation"] == "hardware-driver-change" {
+            progress("validating")?;
+            commit()?;
+            return enzimos_policy::hardware_drivers::change(
+                &plan["selection"],
+                &plan["observation"],
+            );
+        }
+        if plan["operation"] == "hardware-driver-rebuild" {
+            progress("validating")?;
+            commit()?;
+            return enzimos_policy::hardware_drivers::rebuild(&plan["selection"]);
+        }
         if let Some(live) = plan["operation"]
             .as_str()
             .filter(|role| role.starts_with("live-"))
@@ -1213,6 +1242,7 @@ impl Provider for Native {
             "system" => enzimos_policy::system_query::system()?,
             "live-updates" => enzimos_policy::live_update::settings_view()?,
             "ai-components" => enzimos_policy::ai_components::status()?,
+            "hardware-drivers" => enzimos_policy::hardware_drivers::status()?,
             "backups" => crate::backup_status_query::query(&self.guard)?,
             "backup-points" => self.backup_points()?,
             "network-trust" => enzimos_policy::network_trust::connections()?,

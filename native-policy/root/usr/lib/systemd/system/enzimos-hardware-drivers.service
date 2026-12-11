@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT
+# Installs free drivers for present hardware, and kernel headers that DKMS drivers need for
+# kernels installed later. Started by its timer, by NetworkManager when a connection comes up,
+# and after kernel changes. Nothing waits for it.
+[Unit]
+Description=Install free drivers for this computer's hardware
+After=network-online.target enzimos-live-adopt.service enzimos-recovery-env-publish.service
+RequiresMountsFor=/var/lib/enzimos /var/lib/enzimos-control
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/enzimos-native/enzimos-live-gate hardware-drivers-background
+TimeoutStartSec=45min
+Nice=10
+IOSchedulingClass=idle
+# Retry while recovery publication, an update or another package change is running.
+RestartForceExitStatus=75
+RestartSec=2min

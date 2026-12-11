@@ -12,7 +12,9 @@ enable enzimos-scrub.timer
 enable enzimos-trim.timer
 enable enzimos-deferred.timer
 enable enzimos-generation-retention.timer
-enable enzimos-hardware-drivers-setup.service
+enable enzimos-hardware-drivers.timer
+# Activated on demand; it runs the driver check when a connection comes up.
+enable NetworkManager-dispatcher.service
 disable systemd-networkd.service
 disable systemd-timesyncd.service
 disable dnsmasq.service

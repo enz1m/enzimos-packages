@@ -15,8 +15,8 @@ fn run() -> Result<()> {
         }
         [action] if action == "ai-first-boot" => enzimos_policy::ai_components::first_boot()?,
         [action] if action == "hardware-drivers" => enzimos_policy::hardware_drivers::status()?,
-        [action] if action == "hardware-drivers-setup" => {
-            enzimos_policy::hardware_drivers::setup()?
+        [action] if action == "hardware-drivers-background" => {
+            enzimos_policy::hardware_drivers::background()?
         }
         [action, operation] if action == "hardware-drivers-record" => {
             let mut targets = String::new();

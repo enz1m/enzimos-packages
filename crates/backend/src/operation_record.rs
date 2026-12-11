@@ -186,7 +186,10 @@ pub(crate) fn public(body: &Value) -> Result<Value> {
             )?),
         );
     }
-    if body["operation"] == "ai-component-change" {
+    if matches!(
+        body["operation"].as_str(),
+        Some("ai-component-change" | "hardware-driver-change")
+    ) {
         result.insert(
             "ai_component_review".into(),
             value!({"packages":observation["packages"],"removals":observation["removals"]}),

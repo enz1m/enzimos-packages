@@ -1,0 +1,11 @@
+# A kernel installed after a DKMS driver needs its headers before DKMS can build for it.
+[Trigger]
+Type = Path
+Operation = Install
+Operation = Upgrade
+Target = usr/lib/modules/*/pkgbase
+
+[Action]
+Description = Checking hardware drivers for the installed kernels...
+When = PostTransaction
+Exec = /usr/bin/sh -c 'systemctl --no-block start enzimos-hardware-drivers.service 2>/dev/null; exit 0'

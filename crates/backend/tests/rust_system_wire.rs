@@ -37,6 +37,8 @@ fn selection(schema: u64) -> Value {
         31 => v!({"automatic":true,"last":3,"daily":14,"weekly":8,"monthly":12,"yearly":2}),
         32 => v!({"mode":"balanced","risk_acknowledged":false}),
         44 => v!({"package":"enzimos-openvino-npu","change":"install"}),
+        45 => v!({"package":"enzimos-ipts-dkms","change":"install"}),
+        46 => v!({"package":"enzimos-ipts-dkms","kernel":"7.3.8-arch1-1"}),
         _ => Value::Null,
     }
 }
@@ -154,6 +156,41 @@ fn malformed_wire_and_restore_or_risk_boundary_inputs_never_become_operations() 
     let mut body = request(31, "plan");
     body["selection"]["last"] = v!(0);
     assert!(!admitted(&body));
+}
+
+#[test]
+fn driver_changes_accept_only_catalog_drivers_and_require_submit_authority() {
+    let mut plan = request(45, "plan");
+    assert!(admitted(&plan));
+    for change in ["remove", "headers"] {
+        plan["selection"]["change"] = v!(change);
+        assert!(admitted(&plan), "{change}");
+    }
+    plan["selection"]["change"] = v!("upgrade");
+    assert!(!admitted(&plan));
+    plan["selection"]["change"] = v!("install");
+    plan["selection"]["package"] = v!("linux-headers");
+    assert!(!admitted(&plan));
+
+    let mut rebuild = request(46, "plan");
+    assert!(admitted(&rebuild));
+    rebuild["selection"]["kernel"] = v!("../../etc");
+    assert!(!admitted(&rebuild));
+    // Only DKMS drivers can be built again.
+    rebuild["selection"] = v!({"package":"enzimos-driver-intel-camera","kernel":"7.3.8-arch1-1"});
+    assert!(!admitted(&rebuild));
+
+    for (schema, operation) in [
+        (45, "hardware-driver-change"),
+        (46, "hardware-driver-rebuild"),
+    ] {
+        let submit = request(schema, "submit");
+        let decoded = wire::Operation::decode(&json::canonical(&submit).unwrap()).unwrap();
+        assert_eq!(
+            decoded.authorization(),
+            (format!("org.enzimos.system.{operation}"), true),
+        );
+    }
 }
 
 #[test]

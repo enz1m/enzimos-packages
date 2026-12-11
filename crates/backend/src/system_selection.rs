@@ -234,6 +234,28 @@ pub(crate) fn validate(schema: u64, v: &Value) -> Result<()> {
                     .iter()
                     .any(|row| row.package == package)
         }
+        45 => {
+            fields(v, "package change")?;
+            let package = text(v, "package")?;
+            matches!(text(v, "change")?, "install" | "remove" | "headers")
+                && enzimos_platform::hardware_drivers::DRIVERS
+                    .iter()
+                    .any(|driver| driver.package() == package)
+        }
+        46 => {
+            fields(v, "package kernel")?;
+            let package = text(v, "package")?;
+            let kernel = text(v, "kernel")?;
+            !kernel.is_empty()
+                && kernel.len() <= 128
+                && !kernel.starts_with('.')
+                && kernel
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+                && enzimos_platform::hardware_drivers::DRIVERS
+                    .iter()
+                    .any(|driver| driver.package() == package && driver.dkms().is_some())
+        }
         _ => false,
     };
     require(valid, "job-plan-invalid")

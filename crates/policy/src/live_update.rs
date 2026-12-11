@@ -595,14 +595,35 @@ fn component_change(t: &Transaction, live: &BTreeMap<String, String>) -> Result<
         )?;
         return Ok(Some(active));
     }
+    let extras = plan["extras"].as_array().map_or(&[][..], Vec::as_slice);
+    let adds_extras = extras.iter().all(|extra| {
+        extra
+            .as_str()
+            .is_some_and(|extra| t.add.iter().any(|pkg| pkg.name == extra))
+    });
+    let repository = enzimos_platform::hardware_drivers::repository(name);
+    let named = match plan["change"].as_str() {
+        Some("install") => {
+            t.add.iter().any(|pkg| {
+                &pkg.name == name
+                    && repository.map_or(pkg.repo == "enzimos-os", |r| r.serves(&pkg.repo))
+            }) && optional_detected(name)
+        }
+        // Kernel headers for a driver that is already installed.
+        Some("headers") => {
+            live.contains_key(name)
+                && !extras.is_empty()
+                && extras
+                    .iter()
+                    .all(|extra| extra.as_str().is_some_and(|e| e.ends_with("-headers")))
+        }
+        _ => false,
+    };
     require(
-        plan["change"] == "install"
+        named
+            && adds_extras
             && t.remove.is_empty()
-            && t.add.iter().all(|pkg| !live.contains_key(&pkg.name))
-            && t.add
-                .iter()
-                .any(|pkg| &pkg.name == name && pkg.repo == "enzimos-os")
-            && optional_detected(name),
+            && t.add.iter().all(|pkg| !live.contains_key(&pkg.name)),
         "AI installation must add a matching component without changing installed packages",
     )?;
     Ok(Some(active))
