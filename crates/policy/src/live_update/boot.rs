@@ -1008,14 +1008,39 @@ pub(super) fn live_intent(intent: &Value) -> Result<Value> {
     Ok(anchors)
 }
 
+/// The members of the initramfs each anchored entry boots, and the digest of
+/// each entry's image file by flavor.
 pub(super) fn initramfs_members(
     intent: &Value,
     anchors: &Value,
-) -> Result<std::collections::BTreeSet<String>> {
+) -> Result<(std::collections::BTreeSet<String>, Value)> {
     use std::collections::BTreeSet;
+    let mut members = BTreeSet::new();
+    let mut images = value!({});
+    visit_initramfs(intent, anchors, &mut |flavor, sha, initrd| {
+        images[flavor] = value!(sha);
+        for (path, entry) in crate::initramfs::inventory(initrd, &BTreeSet::new())? {
+            if matches!(entry.mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFLNK) {
+                members.insert(path);
+            }
+        }
+        Ok(())
+    })?;
+    Ok((members, images))
+}
+
+/// Called with a flavor, its image file digest and its initramfs bytes.
+pub(super) type InitramfsVisitor<'a> = dyn FnMut(&str, &str, &[u8]) -> Result<()> + 'a;
+
+/// Visit the initramfs each anchored kernel entry boots, with the flavor and
+/// the digest of the image file the entry names (a UKI or the initramfs).
+pub(super) fn visit_initramfs(
+    intent: &Value,
+    anchors: &Value,
+    visit: &mut InitramfsVisitor<'_>,
+) -> Result<()> {
     let volume = Volume::observe()?;
     let bios = intent["uefi"] != true;
-    let mut members = BTreeSet::new();
     for flavor in FLAVORS {
         let fields = boot_entries::fields(super::field(&anchors[flavor], "body")?, bios)?;
         let (member, uki) = match fields.get("uki") {
@@ -1042,13 +1067,9 @@ pub(super) fn initramfs_members(
         } else {
             &bytes
         };
-        for (path, entry) in crate::initramfs::inventory(initrd, &BTreeSet::new())? {
-            if matches!(entry.mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFLNK) {
-                members.insert(path);
-            }
-        }
+        visit(flavor, &artifact.sha, initrd)?;
     }
-    Ok(members)
+    Ok(())
 }
 
 /// Boot files the installer or its signer wrote for an entry, outside the

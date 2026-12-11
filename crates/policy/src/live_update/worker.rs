@@ -156,8 +156,15 @@ fn predict(check: &rolling_update::Check, root: &std::fs::File) -> Result<Value>
     crate::recovery_bootstrap::protect_credentials()?;
     let boot = boot::intent()?;
     let anchors = boot::live_intent(&boot)?;
-    let members = boot::initramfs_members(&boot, &anchors)?;
-    Ok(impact::projected(root, &names, &archives, &members)?.prediction())
+    let (members, images) = boot::initramfs_members(&boot, &anchors)?;
+    let mut found = impact::projected(root, &names, &archives, &members)?;
+    super::boot_inputs::observe(
+        &mut found,
+        super::State::optional()?.as_ref(),
+        root,
+        &images,
+    )?;
+    Ok(found.prediction())
 }
 
 pub(super) fn verify_prediction(state: &State, digest: &str, prediction: &Value) -> Result<()> {

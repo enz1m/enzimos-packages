@@ -107,6 +107,12 @@ impl Impact {
         }
     }
 
+    /// Boot inputs changed without a package naming them.
+    pub(super) fn boot_inputs_changed(&mut self) {
+        self.boot_candidates = true;
+        self.reasons.insert("boot-files");
+    }
+
     fn observe(&mut self, path: &str, reason: Option<&'static str>, changed: bool) {
         self.session |= session_path(path);
         if let Some(reason) = reason {
@@ -119,7 +125,7 @@ impl Impact {
 }
 
 #[derive(PartialEq, Eq)]
-enum Payload {
+pub(super) enum Payload {
     File { mode: u32, digest: [u8; 32] },
     Link(PathBuf),
     Other,
@@ -140,7 +146,7 @@ fn hash(mut input: impl Read) -> Result<[u8; 32]> {
     Ok(hasher.finish())
 }
 
-fn installed_payload(root: &File, path: &str) -> Result<Option<Payload>> {
+pub(super) fn installed_payload(root: &File, path: &str) -> Result<Option<Payload>> {
     let path = Path::new(path);
     let parent = path
         .parent()

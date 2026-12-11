@@ -2,6 +2,7 @@
 //! Opt-in live ALPM preflight, Btrfs restore capture and durable status.
 mod adopt;
 mod boot;
+mod boot_inputs;
 mod cleanup;
 mod flatpak;
 mod impact;
@@ -754,8 +755,9 @@ fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
     cleanup::superseded_roots(state, &control, lock)?;
     record["boot"] = boot::intent()?;
     let anchors = boot::live_intent(&record["boot"])?;
-    let members = boot::initramfs_members(&record["boot"], &anchors)?;
-    let impact = impact::projected(root, &transaction_names(t), &archives, &members)?;
+    let (members, images) = boot::initramfs_members(&record["boot"], &anchors)?;
+    let mut impact = impact::projected(root, &transaction_names(t), &archives, &members)?;
+    boot_inputs::observe(&mut impact, Some(state), root, &images)?;
     if let Some(review) = t.review.as_deref()
         && component.is_none()
     {
@@ -765,6 +767,7 @@ fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
     record["affected"] = value!(impact.flags());
     record["boot_guard"] = value!(boot_guard);
     record["boot_members"] = value!(members);
+    record["boot_images"] = images;
     if boot_guard {
         record["live_anchors"] = anchors;
     }
@@ -927,6 +930,12 @@ fn finish_ready(
     });
     state.write(&format!("{}.json", field(&record, "id")?), &record)?;
     state.write(CURRENT, &record)?;
+    // A failed record only makes the next update rebuild the boot images again.
+    if record.get("live_publication").is_some()
+        && let Err(error) = boot_inputs::record(state)
+    {
+        eprintln!("managed live update: boot inputs not recorded: {error}");
+    }
     // The update is complete. A retained payload is retried after the next one.
     if let Err(error) = payloads::retire(state, &record, lock) {
         eprintln!("managed live update: superseded boot files retained: {error}");
@@ -997,13 +1006,18 @@ fn transition(t: &Transaction, state: &State, action: &str, lock: files::Lock) -
         .map(json::string)
         .map(|name| name.map(str::to_owned))
         .collect::<Result<_>>()?;
-    let impact = impact::observed(
+    let mut impact = impact::observed(
         &saved,
         &root,
         &transaction_names(t),
         &members,
         held_boot_view(&r),
     )?;
+    // Publication needs the anchors recorded for a boot-changing intent. A
+    // change made only by this transaction's scriptlets waits for the next update.
+    if held_boot_view(&r) && r.get("boot_images").is_some() {
+        boot_inputs::observe(&mut impact, Some(state), &root, &r["boot_images"])?;
+    }
     r["affected"] = value!(impact.flags());
     r["restart_reasons"] = value!(impact.reasons);
     r["phase"] = value!("packages-observed");
