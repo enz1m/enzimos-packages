@@ -8,4 +8,4 @@ Target = usr/lib/modules/*/pkgbase
 [Action]
 Description = Checking hardware drivers for the installed kernels...
 When = PostTransaction
-Exec = /usr/bin/sh -c 'systemctl --no-block start enzimos-hardware-drivers.service 2>/dev/null; exit 0'
+Exec = /usr/bin/sh -c 'systemctl --no-block start enzimos-hardware-drivers.service 2>/dev/null || { s=$?; echo "enzimOS: hardware driver check start failed with status $s; continuing" >&2; logger -t enzimos-package-step -p user.warning "hardware driver check start failed with status $s" 2>/dev/null; }; exit 0'
