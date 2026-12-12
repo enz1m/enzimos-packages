@@ -54,6 +54,39 @@ pub struct Output {
     /// are observations of a retired command, not usable parent descriptors.
     pub descriptor_aliases: Vec<String>,
 }
+// Include waited-for children so short-lived helpers still count between
+// samples. A missing process or a shrinking total cannot renew the timer.
+fn family_ticks(pid: u32) -> u64 {
+    let mut pending = vec![pid];
+    let mut seen = std::collections::BTreeSet::new();
+    let mut total = 0u64;
+    while let Some(pid) = pending.pop() {
+        if seen.len() >= 512 {
+            break;
+        }
+        if !seen.insert(pid) {
+            continue;
+        }
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            && let Some((_, fields)) = stat.rsplit_once(") ")
+        {
+            // Fields 14 through 17 follow the parenthesized comm and state.
+            for field in fields.split_ascii_whitespace().skip(11).take(4) {
+                total = total.saturating_add(field.parse().unwrap_or_default());
+            }
+        }
+        if let Ok(children) = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")) {
+            pending.extend(
+                children
+                    .split_ascii_whitespace()
+                    .take(512)
+                    .filter_map(|s| s.parse::<u32>().ok()),
+            );
+        }
+    }
+    total
+}
+
 struct OwnedChild(Child, bool);
 impl Drop for OwnedChild {
     #[allow(unsafe_code, reason = "Linux syscall ABI (kill).")]
@@ -85,7 +118,7 @@ impl Watchdog {
             last_activity: start,
         }
     }
-    /// Any stdout or stderr bytes count as progress.
+    /// Refresh only after observing new activity.
     fn activity(&mut self, now: Instant) {
         self.last_activity = self.last_activity.max(now);
     }
@@ -98,7 +131,7 @@ impl Watchdog {
             && now.saturating_duration_since(self.last_activity) >= stall
         {
             return Err(Error(format!(
-                "command stalled: no output for {} s; outcome requires inspection",
+                "command stalled: no progress for {} s; outcome requires inspection",
                 stall.as_secs()
             )));
         }
@@ -219,18 +252,34 @@ pub fn run(
 ) -> Result<Output> {
     run_with_fds(program, args, input, timeout, limit, &[])
 }
-/// Run a fixed-path program with a total lifetime and an output-inactivity
-/// limit: a slow machine that keeps reporting progress is not stopped early.
+/// Bound a command by elapsed time and inactivity. Output and CPU work
+/// (including quiet compression in a descendant) renew the inactivity limit.
 ///
 /// # Errors
 ///
-/// Fails as [`run`] does, or when the program prints nothing for `inactivity`.
+/// Fails as [`run`] does, or after no observed work for `inactivity`.
 pub fn run_with_inactivity(
     program: &str,
     args: &[&str],
     timeout: Duration,
     inactivity: Duration,
     limit: usize,
+) -> Result<Output> {
+    run_with_fds_and_inactivity(program, args, timeout, inactivity, limit, &[])
+}
+
+/// Like [`run_with_inactivity`] with explicitly inherited descriptors.
+///
+/// # Errors
+///
+/// Fails as [`run_with_fds`] does or on inactivity.
+pub fn run_with_fds_and_inactivity(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    inactivity: Duration,
+    limit: usize,
+    descriptors: &[BorrowedFd<'_>],
 ) -> Result<Output> {
     require(
         !inactivity.is_zero() && inactivity < timeout,
@@ -242,7 +291,7 @@ pub fn run_with_inactivity(
         &[],
         timeout,
         limit,
-        &[],
+        descriptors,
         false,
         None,
         None,
@@ -444,6 +493,37 @@ pub fn run_pinned_with_checkpoint(
         None,
         Some(checkpoint),
         None,
+    )?;
+    checkpoint()?;
+    Ok(output)
+}
+/// Keep checking authority while a quiet signing or verification tool works.
+///
+/// # Errors
+///
+/// Fails on inactivity, failed authorization or a pinned execution error.
+pub fn run_boot_tool(
+    program: &str,
+    image: &std::fs::File,
+    args: &[&str],
+    limit: usize,
+    descriptors: &[BorrowedFd<'_>],
+    checkpoint: &mut dyn FnMut() -> Result<()>,
+) -> Result<Output> {
+    checkpoint()?;
+    let output = run_pinned_observed(
+        program,
+        image,
+        args,
+        &[],
+        Duration::from_secs(2 * 3600),
+        limit,
+        descriptors,
+        None,
+        false,
+        None,
+        Some(checkpoint),
+        Some(Duration::from_secs(15 * 60)),
     )?;
     checkpoint()?;
     Ok(output)

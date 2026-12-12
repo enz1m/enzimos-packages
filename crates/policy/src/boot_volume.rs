@@ -9,11 +9,11 @@ use std::{
     time::Duration,
 };
 fn probe_uuid(device: &File) -> Result<String> {
-    let output = process::run_with_fds(
+    let output = process::run_with_fds_and_inactivity(
         "/usr/bin/blkid",
         &["-p", "-s", "UUID", "-o", "value", "@fd:0"],
-        &[],
-        Duration::from_secs(30),
+        Duration::from_secs(3600),
+        Duration::from_secs(300),
         4096,
         &[device.as_fd()],
     )?;

@@ -4,16 +4,15 @@ use super::{CURRENT, LIMIT, State, boot, field, inventory_digest, reconcile_lock
 use crate::{operation, storage_runtime, subvolume};
 use enzimos_platform::{Result, files, require};
 use serde_json::{Value, json};
-use std::{os::fd::AsFd, path::Path, time::Duration};
+use std::{os::fd::AsFd, path::Path};
 
 const ATTEMPT: &str = "boot-resume.json";
 
-fn prewrite(record: &Value) -> bool {
-    super::component_prewrite(record)
-        || matches!(
-            record["phase"].as_str(),
-            Some("intent" | "snapshot-verified" | "boot-ready" | "boot-selected")
-        )
+pub(super) fn prewrite(record: &Value) -> bool {
+    matches!(
+        record["phase"].as_str(),
+        Some("intent" | "snapshot-verified" | "boot-ready" | "boot-selected")
+    )
 }
 
 /// Complete an observed transaction before boot services need the package lock.
@@ -26,7 +25,11 @@ pub fn resume_at_boot() -> Result<Value> {
     if !super::enabled()? || crate::graphical_recovery::requested()? {
         return Ok(Value::Null);
     }
-    let lock = operation::lock_for_live_update()?;
+    let lock = operation::lock_for_live_publication()?;
+    if !storage_runtime::live_preview() {
+        // The last receipt may already be terminal when power was lost.
+        crate::pacman_lock::PacmanLock::retire_reconcile(&lock)?;
+    }
     let Some(state) = State::optional()? else {
         return Ok(Value::Null);
     };
@@ -91,12 +94,33 @@ pub fn resume_at_boot() -> Result<Value> {
     crate::rolling_boot::arm_entry(&entry, &volume)?;
     // The system bus and logind start after this unit. Queue the target
     // directly with PID 1 so the reboot does not wait for them.
-    operation::query(
+    operation::update_query(
         "/usr/bin/systemctl",
         &["--no-block", "start", "reboot.target"],
-        Duration::from_secs(30),
         4096,
-        &[0],
     )?;
     Ok(json!({"status":"resuming", "id":id, "entry":entry}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_admission_can_be_abandoned_after_interrupt() {
+        for phase in ["intent", "snapshot-verified", "boot-ready", "boot-selected"] {
+            assert!(prewrite(&json!({"phase":phase})));
+        }
+        for phase in [
+            "commit-entered",
+            "repair-required",
+            "packages-observed",
+            "live-boot-ready",
+            "applied",
+            "unknown",
+        ] {
+            assert!(!prewrite(&json!({"phase":phase})));
+        }
+        assert!(!prewrite(&Value::Null));
+    }
 }

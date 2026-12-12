@@ -4,9 +4,15 @@ Description=Resume a verified interrupted live update
 DefaultDependencies=no
 After=local-fs.target enzimos-live-adopt-lock.service
 Before=basic.target
+ConditionKernelCommandLine=!enzimos.live-preview=1
 ConditionPathExists=/var/lib/enzimos-control/live-update-v1/transaction.json
 
 [Service]
-Type=oneshot
+# A verified publication can rebuild both boot images. Let login proceed
+# while the gate holds the operation and package locks.
+Type=exec
 ExecStart=/usr/lib/enzimos-native/enzimos-live-gate resume-at-boot
-TimeoutStartSec=5min
+RuntimeMaxSec=6h
+# Retry only operation-lock contention. Evidence failures require review.
+RestartForceExitStatus=75
+RestartSec=15s

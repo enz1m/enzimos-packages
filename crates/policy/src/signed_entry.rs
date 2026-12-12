@@ -5,7 +5,7 @@ use crate::{
 };
 use enzimos_platform::{Error, Result, files, json, memfile, require};
 use serde_json::json as value;
-use std::{collections::BTreeMap, os::fd::AsFd, path::Path, time::Duration};
+use std::{collections::BTreeMap, os::fd::AsFd, path::Path};
 type Fields = BTreeMap<String, String>;
 fn field<'a>(fields: &'a Fields, key: &str) -> Result<&'a str> {
     fields
@@ -145,9 +145,8 @@ impl Binding {
         )?;
         let verify =
             crate::settings_command::Command::open_boot(crate::settings_command::BootTool::Verify)?;
-        let result = verify.run_fds_authorized(
+        let result = verify.run_signing_tool(
             &["--cert", "@fd:0", "@fd:1"],
-            Duration::from_secs(600),
             16384,
             &[cert.as_fd(), output.file.as_fd()],
             &mut || {

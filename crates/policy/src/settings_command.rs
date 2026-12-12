@@ -241,6 +241,27 @@ impl Command {
         self.recheck()?;
         Ok(&self.file)
     }
+    pub(crate) fn run_signing_tool(
+        &self,
+        args: &[&str],
+        limit: usize,
+        fds: &[std::os::fd::BorrowedFd<'_>],
+        authorize: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<process::Output> {
+        process::run_boot_tool(
+            self.path
+                .to_str()
+                .ok_or_else(|| Error("boot command path encoding".into()))?,
+            self.descriptor()?,
+            args,
+            limit,
+            fds,
+            &mut || {
+                authorize()?;
+                self.recheck()
+            },
+        )
+    }
     pub(crate) fn run_fds_authorized(
         &self,
         args: &[&str],

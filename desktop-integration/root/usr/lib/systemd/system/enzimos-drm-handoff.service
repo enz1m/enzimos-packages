@@ -8,7 +8,7 @@ PartOf=greetd.service
 [Service]
 Type=notify
 NotifyAccess=all
-TimeoutStartSec=3s
+TimeoutStartSec=60s
 RuntimeDirectory=enzimos-drm-handoff
 ExecCondition=/usr/lib/enzimos-desktop/hold-render-node --check
 ExecStart=/usr/lib/enzimos-desktop/hold-render-node

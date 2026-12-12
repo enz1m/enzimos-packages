@@ -53,6 +53,10 @@ pub(super) fn run_observed_context(
     complete_boot: Option<crate::recovery_boot_child::Context>,
     stall: Option<Duration>,
 ) -> Result<Output> {
+    // Pinned backup commands have their own progress protocol.
+    let sample_interval = stall
+        .filter(|_| image.is_none() || (boundary.is_some() && local_restic.is_none()))
+        .map(|limit| (limit / 4).clamp(Duration::from_millis(50), Duration::from_secs(5)));
     require(
         (program.starts_with("/usr/bin/") && !program.contains("/../"))
             || program == "/usr/lib/systemd/ukify"
@@ -367,6 +371,8 @@ pub(super) fn run_observed_context(
     let mut exited_at: Option<std::time::Instant> = None;
     let mut group_killed = false;
     let mut last_boundary = Instant::now();
+    let mut last_sample = Instant::now();
+    let mut ticks = 0;
     let mut progress_from = 0;
     loop {
         if last_boundary.elapsed() >= Duration::from_millis(200) {
@@ -375,7 +381,17 @@ pub(super) fn run_observed_context(
             }
             last_boundary = Instant::now();
         }
-        watchdog.check(Instant::now())?;
+        if sample_interval.is_some_and(|interval| last_sample.elapsed() >= interval) {
+            let current = family_ticks(child.0.id());
+            last_sample = Instant::now();
+            // A waiting supervisor polls its pipes. Do not let occasional
+            // scheduler ticks keep a sleeping transaction alive.
+            let minimum = (sample_interval.unwrap_or_default().as_millis() / 500).max(1) as u64;
+            if current.saturating_sub(ticks) >= minimum {
+                watchdog.activity(last_sample);
+            }
+            ticks = current;
+        }
         if let Some(s) = &mut stdin {
             if sent < input.len() {
                 match s.write(&input[sent..]) {
@@ -429,6 +445,8 @@ pub(super) fn run_observed_context(
         if out.len() + err.len() > produced {
             watchdog.activity(Instant::now());
         }
+        // Drain output before testing inactivity after a scheduling delay.
+        watchdog.check(Instant::now())?;
         if !exited {
             // Keep the exited leader unreaped until group cleanup, preventing its
             // PID from being reused between observation and the final signal.

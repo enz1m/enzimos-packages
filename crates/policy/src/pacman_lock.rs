@@ -15,12 +15,86 @@ pub(crate) struct PacmanLock {
     mount: u64,
     owner: u32,
     retain_on_drop: bool,
+    reconcile: bool,
 }
 impl PacmanLock {
     pub(crate) fn acquire() -> Result<Self> {
         crate::storage_runtime::initial_namespace()?;
         Self::under(Path::new("/var/lib/pacman"), 0)
     }
+    // A crash between acquiring db.lck and writing a receipt must not
+    // leave an unidentifiable lock. Publish an exclusive hard link to a
+    // durable private inode. Only reconciliation uses it, always under the
+    // operation lock. Never infer ownership from a lock's age or mode.
+    pub(crate) fn reconcile(lock: &files::Lock) -> Result<Self> {
+        crate::storage_runtime::initial_namespace()?;
+        lock.recheck()?;
+        Self::linked(Path::new("/var/lib/pacman"), 0, true)?
+            .ok_or_else(|| enzimos_platform::Error("missing reconciliation lock".into()))
+    }
+
+    pub(crate) fn retire_reconcile(lock: &files::Lock) -> Result<()> {
+        crate::storage_runtime::initial_namespace()?;
+        lock.recheck()?;
+        Self::linked(Path::new("/var/lib/pacman"), 0, false)?;
+        Ok(())
+    }
+
+    fn linked(path: &Path, owner: u32, acquire: bool) -> Result<Option<Self>> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let parent = files::directory(path, Some(owner))?;
+        let base = format!("/proc/self/fd/{}", parent.as_raw_fd());
+        let anchor = Path::new(&base).join(".enzimos-reconcile");
+        let target = Path::new(&base).join("db.lck");
+        let file = match File::options()
+            .read(true)
+            .write(true)
+            .create(acquire)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&anchor)
+        {
+            Ok(file) => file,
+            Err(e) if !acquire && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let m = file.metadata()?;
+        require(
+            m.is_file()
+                && m.uid() == owner
+                && m.mode() & 0o7777 == 0o600
+                && m.len() == 0
+                && matches!(m.nlink(), 1 | 2),
+            "invalid reconciliation lock",
+        )?;
+        if m.nlink() == 2 {
+            let named = std::fs::symlink_metadata(&target)?;
+            require(
+                files::identity(&named) == files::identity(&m),
+                "unrelated package lock",
+            )?;
+            std::fs::remove_file(&target)?;
+            parent.sync_all()?;
+        }
+        if !acquire {
+            return Ok(None);
+        }
+        file.sync_all()?;
+        parent.sync_all()?;
+        std::fs::hard_link(&anchor, &target)?;
+        let this = Self {
+            mount: mount_identity::id(file.as_fd(), true)?,
+            parent,
+            file: Some(file),
+            owner,
+            retain_on_drop: false,
+            reconcile: true,
+        };
+        this.parent.sync_all()?;
+        this.recheck()?;
+        Ok(Some(this))
+    }
+
     #[allow(unsafe_code, reason = "Linux syscall ABI (fchmod, openat).")]
     fn under(path: &Path, owner: u32) -> Result<Self> {
         require(
@@ -56,6 +130,7 @@ impl PacmanLock {
             file: Some(file),
             owner,
             retain_on_drop: false,
+            reconcile: false,
         };
         this.recheck()?;
         Ok(this)
@@ -71,7 +146,7 @@ impl PacmanLock {
             m.is_file()
                 && m.uid() == self.owner
                 && m.mode() & 0o7777 == 0o600
-                && m.nlink() == 1
+                && m.nlink() == if self.reconcile { 2 } else { 1 }
                 && m.len() == 0
                 && files::identity(&named.metadata()?) == files::identity(&m)
                 && mount_identity::id(named.as_fd(), true)? == self.mount
@@ -108,5 +183,31 @@ impl Drop for PacmanLock {
         if !self.retain_on_drop {
             let _ = self.close();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_reconciliation_retires_only_its_own_link() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let owner = enzimos_platform::process_identity::effective_uid();
+        let path = dir.path();
+        let db = path.join("db.lck");
+        let mut held = PacmanLock::linked(path, owner, true).unwrap().unwrap();
+        held.retain_on_failure().unwrap();
+        drop(held);
+        assert!(db.exists());
+        PacmanLock::linked(path, owner, false).unwrap();
+        assert!(!db.exists());
+        let other = PacmanLock::under(path, owner).unwrap();
+        PacmanLock::linked(path, owner, false).unwrap();
+        assert!(PacmanLock::linked(path, owner, true).is_err());
+        other.recheck().unwrap();
+        drop(other);
+        drop(PacmanLock::linked(path, owner, true).unwrap());
+        assert!(!db.exists());
     }
 }

@@ -1,8 +1,17 @@
 use super::*;
 use std::{fs::File, os::unix::fs::PermissionsExt, path::Path};
 #[test]
-#[allow(unsafe_code, reason = "Linux syscall ABI (poll, syscall).")]
 fn idle_child_observes_revocation_and_retires_original_process() {
+    check_revocation(false);
+}
+
+#[test]
+fn boot_tool_observes_revocation_during_inactivity() {
+    check_revocation(true);
+}
+
+#[allow(unsafe_code, reason = "Linux syscall ABI (poll, syscall).")]
+fn check_revocation(boot: bool) {
     let work = Path::new(
         &std::env::var_os("ENZIMOS_TEST_TMPDIR")
             .unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into()),
@@ -48,7 +57,9 @@ fn idle_child_observes_revocation_and_retires_original_process() {
         Ok(())
     };
     let started = Instant::now();
-    assert!(
+    let output = if boot {
+        run_boot_tool("/usr/bin/sleep", &image, &["60"], 64, &[], &mut boundary)
+    } else {
         run_pinned_with_checkpoint(
             "/usr/bin/sleep",
             &image,
@@ -57,10 +68,10 @@ fn idle_child_observes_revocation_and_retires_original_process() {
             Duration::from_secs(5),
             64,
             &[],
-            &mut boundary
+            &mut boundary,
         )
-        .is_err()
-    );
+    };
+    assert!(output.is_err());
     assert!(started.elapsed() < Duration::from_secs(3));
     let original = original.expect("revocation must observe the actual idle child");
     let mut poll = libc::pollfd {

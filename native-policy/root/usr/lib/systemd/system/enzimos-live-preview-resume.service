@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Resume a verified interrupted live update
+DefaultDependencies=no
+After=local-fs.target enzimos-live-adopt-lock.service
+Before=basic.target
+ConditionKernelCommandLine=enzimos.live-preview=1
+ConditionPathExists=/var/lib/enzimos-control/live-update-v1/transaction.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/enzimos-native/enzimos-live-gate resume-at-boot
+TimeoutStartSec=5min

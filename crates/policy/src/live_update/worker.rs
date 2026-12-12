@@ -264,7 +264,7 @@ pub fn enqueue(expected: &str) -> Result<Value> {
         )?;
         job(&state, expected, "queued", Value::Null)?;
     }
-    let started = operation::query(
+    let started = operation::update_query(
         "/usr/bin/systemd-run",
         &[
             "--quiet",
@@ -276,9 +276,7 @@ pub fn enqueue(expected: &str) -> Result<Value> {
             "apply-worker",
             expected,
         ],
-        Duration::from_secs(20),
         65536,
-        &[0],
     );
     if let Err(error) = started {
         job(
@@ -335,8 +333,7 @@ pub fn apply(expected: &str) -> Result<Value> {
         }
         Err(error) => {
             if state.read(super::CURRENT, LIMIT)?.is_some_and(|row| {
-                row["review_sha256"] == effective.as_str()
-                    && matches!(row["phase"].as_str(), Some("intent" | "snapshot-verified"))
+                row["review_sha256"] == effective.as_str() && super::resume::prewrite(&row)
             }) && let Err(recovery) = super::reconcile()
             {
                 eprintln!("managed live update: failed admission still needs review: {recovery}");
@@ -417,7 +414,7 @@ fn apply_reviewed(expected: &str) -> Result<Value> {
         .to_str()
         .ok_or_else(|| Error("live configuration path encoding".into()))?;
     // Refresh never authorizes writes. The transaction verifies exactly these DB bytes under its own lock.
-    rolling_update::sync_result(process::run(
+    rolling_update::sync_result(process::run_with_inactivity(
         "/usr/bin/bash",
         &[
             "-c",
@@ -429,19 +426,19 @@ fn apply_reviewed(expected: &str) -> Result<Value> {
             "--noconfirm",
             "-Sy",
         ],
-        &[],
-        Duration::from_secs(600),
+        Duration::from_secs(2 * 3600),
+        Duration::from_secs(15 * 60),
         LIMIT,
     ))?;
     require(
         trust::databases(&repos)? == recorded_databases(&review)?,
         DATABASES_CHANGED,
     )?;
-    let output = process::run(
+    let output = process::run_with_inactivity(
         rolling_update::TRANSACTION,
         &["live-commit", path, DB, GPG, CACHE, REVIEW_PATH, expected],
-        &[],
-        Duration::from_secs(3600),
+        Duration::from_secs(12 * 3600),
+        Duration::from_secs(30 * 60),
         LIMIT,
     )?;
     if !output.status.success() {

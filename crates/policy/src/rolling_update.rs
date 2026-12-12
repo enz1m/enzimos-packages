@@ -95,7 +95,13 @@ fn command(args: &[&str]) -> Result<process::Output> {
     // directories created by Pacman inaccessible to that unprivileged user.
     let mut child = vec!["-c", PACMAN_CHILD, "pacman", PACMAN];
     child.extend(args);
-    process::run("/usr/bin/bash", &child, &[], Duration::from_secs(600), MAX)
+    process::run_with_inactivity(
+        "/usr/bin/bash",
+        &child,
+        Duration::from_secs(2 * 3600),
+        Duration::from_secs(15 * 60),
+        MAX,
+    )
 }
 
 fn success(output: process::Output) -> Result<Vec<u8>> {
@@ -247,13 +253,7 @@ fn repositories(configuration: &str) -> Result<Vec<String>> {
 }
 
 pub(crate) fn config() -> Result<(Vec<u8>, Vec<String>)> {
-    let bytes = operation::query(
-        "/usr/bin/pacman-conf",
-        &[],
-        Duration::from_secs(15),
-        MAX,
-        &[0],
-    )?;
+    let bytes = operation::update_query("/usr/bin/pacman-conf", &[], MAX)?;
     let names = repositories(text(&bytes)?)?;
     Ok((bytes, names))
 }
@@ -415,11 +415,11 @@ impl Check {
         if self.migration.is_some() {
             args.push("migration");
         }
-        process::run(
+        process::run_with_inactivity(
             self.transaction_path(),
             &args,
-            &[],
-            Duration::from_secs(1800),
+            Duration::from_secs(6 * 3600),
+            Duration::from_secs(30 * 60),
             MAX,
         )
     }

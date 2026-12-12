@@ -7,7 +7,7 @@ use crate::{
 };
 use enzimos_platform::{Error, Result, files, json, require};
 use serde_json::{Value, json as value};
-use std::{collections::BTreeMap, fs::File, path::Path, time::Duration};
+use std::{collections::BTreeMap, fs::File, path::Path};
 pub(crate) fn kernel_listing(body: &str) -> Result<String> {
     require(
         body.len() <= 2 * 1024 * 1024 && !body.contains('\0'),
@@ -26,13 +26,7 @@ pub(crate) fn kernel_listing(body: &str) -> Result<String> {
 pub(crate) fn installed_kernels() -> Result<Value> {
     let mut result = value!({});
     for flavor in ["linux", "linux-lts"] {
-        let body = operation::query(
-            "/usr/bin/pacman",
-            &["-Qlq", flavor],
-            Duration::from_secs(30),
-            2 * 1024 * 1024,
-            &[0],
-        )?;
+        let body = operation::update_query("/usr/bin/pacman", &["-Qlq", flavor], 2 * 1024 * 1024)?;
         result[flavor] = value!(kernel_listing(
             std::str::from_utf8(&body).map_err(|_| Error("kernel listing encoding".into()))?
         )?);

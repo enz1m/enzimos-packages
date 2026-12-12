@@ -9,7 +9,6 @@ use std::{
         unix::fs::{MetadataExt, PermissionsExt},
     },
     path::Path,
-    time::Duration,
 };
 
 const SHARED: &str = "/var/lib/enzimos-control/flatpak-system";
@@ -102,7 +101,7 @@ pub(super) fn attach(guard: &storage_runtime::Guard, lock: &files::Lock) -> Resu
         if source.try_exists()? {
             let directory = files::directory(source, Some(0))?;
             let source = format!("{}/.", source.display());
-            operation::query(
+            operation::update_query(
                 "/usr/bin/cp",
                 &[
                     "--archive",
@@ -114,9 +113,7 @@ pub(super) fn attach(guard: &storage_runtime::Guard, lock: &files::Lock) -> Resu
                         .to_str()
                         .ok_or_else(|| Error("Flatpak staging path encoding".into()))?,
                 ],
-                Duration::from_secs(300),
                 65536,
-                &[0],
             )?;
             require(
                 directory.metadata()?.is_dir(),
@@ -135,13 +132,7 @@ pub(super) fn attach(guard: &storage_runtime::Guard, lock: &files::Lock) -> Resu
     }
     let saved = files::directory(shared, Some(0))?;
     configure(Path::new("/"))?;
-    operation::query(
-        "/usr/bin/mount",
-        &["--bind", SHARED, INSTALLATION],
-        Duration::from_secs(20),
-        65536,
-        &[0],
-    )?;
+    operation::update_query("/usr/bin/mount", &["--bind", SHARED, INSTALLATION], 65536)?;
     let actual = files::directory(Path::new(INSTALLATION), Some(0))?;
     require(
         (saved.metadata()?.dev(), saved.metadata()?.ino())

@@ -10,7 +10,7 @@ use crate::{
 };
 use enzimos_platform::{Error, Result, files, json, publication, require};
 use serde_json::Value;
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{collections::BTreeMap, path::Path};
 
 const LOADER: &str = "loader/loader.conf";
 const BIOS: &str = "limine/limine.conf";
@@ -147,12 +147,10 @@ pub(crate) fn arm_entry(id: &str, volume: &Volume) -> Result<()> {
         Path::new(&format!("loader/entries/{id}")),
         boot_entries::MAX_TEXT as u64,
     )?;
-    operation::query(
+    operation::update_query(
         "/usr/bin/bootctl",
         &["--esp-path=/boot", "set-oneshot", id],
-        Duration::from_secs(15),
         65536,
-        &[0],
     )?;
     require(
         variable("LoaderEntryOneShot")? == id,

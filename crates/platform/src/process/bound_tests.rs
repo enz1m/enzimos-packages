@@ -60,3 +60,23 @@ fn command_without_progress_expires_at_the_inactivity_limit() {
             .contains("stalled")
     );
 }
+
+#[test]
+fn silent_child_work_renews_the_limit_but_sleep_does_not() {
+    let run = |script| {
+        run_with_inactivity(
+            "/usr/bin/sh",
+            &["-c", script],
+            Duration::from_secs(8),
+            Duration::from_millis(800),
+            4096,
+        )
+    };
+    let output =
+        run("sh -c 'while :; do :; done' & pid=$!; sleep 2; kill $pid; wait $pid || :").unwrap();
+    assert!(output.status.success());
+    let Err(error) = run("sleep 4") else {
+        panic!("sleep outlived inactivity limit")
+    };
+    assert!(error.0.contains("stalled"));
+}

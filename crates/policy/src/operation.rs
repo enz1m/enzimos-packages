@@ -142,6 +142,21 @@ pub fn boot_id() -> Result<String> {
         .trim();
     Ok(crate::identity::uuid(s)?.into())
 }
+/// Bound update probes independently of the speed of the underlying storage.
+pub(crate) fn update_query(program: &str, args: &[&str], bound: usize) -> Result<Vec<u8>> {
+    use enzimos_platform::process;
+    use std::time::Duration;
+    let output = process::run_with_inactivity(
+        program,
+        args,
+        Duration::from_secs(3600),
+        Duration::from_secs(300),
+        bound,
+    )?;
+    require(output.status.success(), &process::refusal(program, &output))?;
+    Ok(output.stdout)
+}
+
 /// Run a fixed program and return its stdout when it exits with one of `codes`.
 ///
 /// # Errors

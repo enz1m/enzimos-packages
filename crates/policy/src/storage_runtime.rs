@@ -7,7 +7,6 @@ use std::{
     fs::File,
     os::{fd::AsFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
-    time::Duration,
 };
 /// Mount table of the current process.
 ///
@@ -351,7 +350,7 @@ impl TopMount {
             "UUID={}",
             enzimos_platform::json::string(&guard.configuration["filesystem_uuid"])?
         );
-        operation::query(
+        operation::update_query(
             "/usr/bin/mount",
             &[
                 "-t",
@@ -362,9 +361,7 @@ impl TopMount {
                 path.to_str()
                     .ok_or_else(|| enzimos_platform::Error("path encoding".into()))?,
             ],
-            Duration::from_secs(30),
             65536,
-            &[0],
         )?;
         // A failed observation retains this unadopted mount for explicit review.
         let mounted = Mounted::open(&path)?;
@@ -458,15 +455,13 @@ impl TopMount {
             original.filesystem.clone(),
         );
         drop(self.mounted.take());
-        let outcome = operation::query(
+        let outcome = operation::update_query(
             "/usr/bin/umount",
             &[self
                 .path
                 .to_str()
                 .ok_or_else(|| enzimos_platform::Error("path encoding".into()))?],
-            Duration::from_secs(15),
             65536,
-            &[0],
         );
         if let Err(error) = outcome {
             // A refused normal unmount must not erase the retained mount state.

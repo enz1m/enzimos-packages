@@ -48,11 +48,11 @@ pub(crate) fn inventory(root: &File) -> Result<String> {
             == b"[options]\nArchitecture = x86_64\nSigLevel = Required TrustedOnly\n",
         "recovery query configuration changed",
     )?;
-    let result = process::run_with_fds(
+    let result = process::run_with_fds_and_inactivity(
         "/usr/bin/pacman",
         &["--config", config, "--root", "@fd:0", "-Q"],
-        &[],
-        Duration::from_secs(30),
+        Duration::from_secs(3600),
+        Duration::from_secs(300),
         catalog::MAX_CATALOG,
         &[root.as_fd()],
     )?;

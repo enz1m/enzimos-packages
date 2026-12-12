@@ -32,7 +32,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
     os::{fd::AsFd, unix::fs::MetadataExt},
     path::Path,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use wire::{Add, Transaction};
 
@@ -168,10 +168,7 @@ fn component_prewrite(record: &Value) -> bool {
     record["component"]
         .as_str()
         .is_some_and(crate::ai_components::optional_package)
-        && matches!(
-            record["phase"].as_str(),
-            Some("intent" | "snapshot-verified" | "boot-ready" | "boot-selected")
-        )
+        && resume::prewrite(record)
 }
 
 fn receipt_owner_active(record: &Value) -> bool {
@@ -196,7 +193,11 @@ pub(crate) fn external_writer_idle(lock: &files::Lock) -> Result<()> {
         let current = state.read(CURRENT, LIMIT)?;
         if let Some(record) = current.as_ref().filter(|r| pending(r)) {
             require(!receipt_owner_active(record), operation::BUSY)?;
-            if component_prewrite(record) && !storage_runtime::live_preview() {
+            if resume::prewrite(record)
+                && !storage_runtime::live_preview()
+                && (component_prewrite(record) || !lock_present()?)
+                && !restore::trial_running(&state)?
+            {
                 reconcile_locked(lock)?;
             } else {
                 return Err(Error(
@@ -338,36 +339,45 @@ fn log_identity() -> Result<Value> {
         m.uid() == 0 && m.mode() & 0o022 == 0 && m.nlink() == 1,
         "unsafe Pacman transaction log",
     )?;
-    Ok(value!({"device":m.dev(),"inode":m.ino(),"offset":m.len()}))
+    let mut log = value!({"device":m.dev(),"inode":m.ino(),"offset":m.len()});
+    // Device numbers can change across boots. Bind the log to its containing
+    // subvolume when available, retaining strict device checks for old receipts.
+    if parent.metadata()?.dev() == m.dev()
+        && let Ok(root) = subvolume::containing_identity(parent.as_fd())
+        && root["uuid"].is_string()
+    {
+        log["subvolume"] = root["uuid"].clone();
+    }
+    Ok(log)
+}
+
+fn same_log(before: &Value, after: &Value) -> bool {
+    before["inode"] == after["inode"]
+        && match before.get("subvolume") {
+            Some(uuid) => uuid.is_string() && uuid == &after["subvolume"],
+            None => before["device"] == after["device"],
+        }
+}
+
+// Legacy receipts recorded device numbers only. Admission proved that the
+// package database was on the root subvolume. A log on that same device
+// therefore has the root UUID, which the caller revalidates before use.
+// Keep the original inode and offset, and never rebind a separate log mount.
+fn reconciliation_log(record: &Value) -> Value {
+    let mut log = record["log"].clone();
+    if log.get("subvolume").is_none()
+        && log["device"].is_u64()
+        && log["device"] == record["lock"]["device"]
+        && record["root"]["uuid"].is_string()
+    {
+        log["subvolume"] = record["root"]["uuid"].clone();
+    }
+    log
 }
 
 fn log_observation(before: &Value) -> Result<Value> {
-    let after = log_identity()?;
-    let offset = before["offset"]
-        .as_u64()
-        .ok_or_else(|| Error("missing Pacman log offset".into()))?;
-    let end = after["offset"].as_u64().unwrap_or_default();
-    require(
-        before["device"] == after["device"]
-            && before["inode"] == after["inode"]
-            && end >= offset
-            && end - offset <= LIMIT as u64,
-        "Pacman log rotated or exceeds bound",
-    )?;
-    let parent = files::directory(Path::new("/var/log"), Some(0))?;
-    let mut file = files::open_relative(&parent, Path::new("pacman.log"))?;
-    let m = file.metadata()?;
-    require(
-        value!(m.dev()) == after["device"] && value!(m.ino()) == after["inode"],
-        "Pacman log changed while being opened",
-    )?;
-    file.seek(SeekFrom::Start(offset))?;
-    let mut bytes = Vec::new();
-    file.take(end - offset).read_to_end(&mut bytes)?;
-    require(
-        bytes.len() as u64 == end - offset,
-        "short Pacman log readback",
-    )?;
+    let (offset, bytes) = log_text(before)?;
+    let end = offset + bytes.len() as u64;
     let text = String::from_utf8_lossy(&bytes);
     Ok(value!({"tail_sha256":json::sha256(&bytes), "end":end,
         "started":text.lines().any(|line| line.ends_with("[ALPM] transaction started")),
@@ -384,17 +394,23 @@ fn log_text(before: &Value) -> Result<(u64, Vec<u8>)> {
         .ok_or_else(|| Error("missing Pacman log offset".into()))?;
     let end = after["offset"].as_u64().unwrap_or_default();
     require(
-        before["device"] == after["device"]
-            && before["inode"] == after["inode"]
-            && end >= offset
-            && end - offset <= LIMIT as u64,
+        same_log(before, &after) && end >= offset && end - offset <= LIMIT as u64,
         "Pacman log rotated or exceeds bound",
     )?;
     let parent = files::directory(Path::new("/var/log"), Some(0))?;
     let mut file = files::open_relative(&parent, Path::new("pacman.log"))?;
+    let m = file.metadata()?;
+    require(
+        value!(m.dev()) == after["device"] && value!(m.ino()) == after["inode"],
+        "Pacman log changed while being opened",
+    )?;
     file.seek(SeekFrom::Start(offset))?;
     let mut bytes = Vec::new();
     file.take(end - offset).read_to_end(&mut bytes)?;
+    require(
+        bytes.len() as u64 == end - offset,
+        "short Pacman log readback",
+    )?;
     Ok((offset, bytes))
 }
 
@@ -512,13 +528,8 @@ fn require_layout(guard: &storage_runtime::Guard, installed_bytes: u64) -> Resul
         update_resources::available(root)? >= needed,
         "insufficient Btrfs space for live update",
     )?;
-    let report = operation::query(
-        "/usr/bin/btrfs",
-        &["filesystem", "usage", "-b", "/"],
-        Duration::from_secs(10),
-        65536,
-        &[0],
-    )?;
+    let report =
+        operation::update_query("/usr/bin/btrfs", &["filesystem", "usage", "-b", "/"], 65536)?;
     let usage = std::str::from_utf8(&report).map_err(|_| Error("Btrfs usage encoding".into()))?;
     let unallocated = usage
         .lines()
@@ -675,10 +686,7 @@ fn abandon_admission(t: &Transaction, state: &State, lock: &files::Lock) {
         if !(pending(&r)
             && r["wire_sha256"] == t.digest.as_str()
             && r["boot_id"] == operation::boot_id()?
-            && matches!(
-                r["phase"].as_str(),
-                Some("intent" | "snapshot-verified" | "boot-ready" | "boot-selected")
-            ))
+            && resume::prewrite(&r))
         {
             return Ok(());
         }
@@ -1410,7 +1418,7 @@ fn reconcile_locked(operation_lock: &files::Lock) -> Result<Value> {
     release_interrupted_lock(&guard)?;
     // Own the normal Pacman lock while inspecting the previous transaction.
     // Creating it is nonblocking, so the opposite ordering cannot deadlock.
-    let mut pacman_lock = crate::pacman_lock::PacmanLock::acquire()?;
+    let mut pacman_lock = crate::pacman_lock::PacmanLock::reconcile(operation_lock)?;
     let state = State::open(false)?;
     let control = field(&guard.configuration, "control_subvol")?.to_owned();
     retention::resume(&state, &control, operation_lock)?;
@@ -1429,7 +1437,7 @@ fn reconcile_locked(operation_lock: &files::Lock) -> Result<Value> {
                 && inventory_digest(guard.root_descriptor()?)? == r["actual_sha256"],
             "live root or package inventory changed since the verified transaction",
         )?;
-        log_extends(&r["log"], &r["log_observation"])?;
+        log_extends(&reconciliation_log(&r), &r["log_observation"])?;
         guard.recheck()?;
         pacman_lock.recheck()?;
         if observed && boot_changed {
@@ -1449,10 +1457,7 @@ fn reconcile_locked(operation_lock: &files::Lock) -> Result<Value> {
         return status();
     }
     require(
-        matches!(
-            r["phase"].as_str(),
-            Some("intent" | "snapshot-verified" | "boot-ready" | "boot-selected")
-        ),
+        resume::prewrite(&r),
         "commit may have written packages; retain evidence for repair or restore",
     )?;
     require(
@@ -1460,7 +1465,7 @@ fn reconcile_locked(operation_lock: &files::Lock) -> Result<Value> {
             && inventory_digest(guard.root_descriptor()?)? == r["old_sha256"],
         "running root or local inventory differs from the original intent",
     )?;
-    let log = log_observation(&r["log"])?;
+    let log = log_observation(&reconciliation_log(&r))?;
     require(
         log["started"] == false && log["changed"] == false,
         "Pacman log contains transaction writes",
@@ -1951,6 +1956,33 @@ mod tests {
             before,
             tree_listing(&root, "usr/lib/modules", &none).unwrap()
         );
+    }
+
+    #[test]
+    fn legacy_log_rebinding_requires_the_original_package_device() {
+        let mut record = value!({"log":{"device":39,"inode":42,"offset":199},
+            "root":{"uuid":"root"},"lock":{"device":39}});
+        let now = value!({"device":40,"inode":42,"subvolume":"root"});
+        assert!(same_log(&reconciliation_log(&record), &now));
+        assert_eq!(reconciliation_log(&record)["offset"], 199);
+        record["lock"]["device"] = value!(41);
+        assert!(!same_log(&reconciliation_log(&record), &now));
+        record["lock"]["device"] = value!(39);
+        record["log"]["subvolume"] = value!("separate");
+        assert!(!same_log(&reconciliation_log(&record), &now));
+    }
+
+    #[test]
+    fn log_identity_survives_renumbering_but_not_rotation() {
+        let old = value!({"device":1,"inode":42,"subvolume":"root"});
+        let mut current = value!({"device":2,"inode":42,"subvolume":"root"});
+        assert!(same_log(&old, &current));
+        assert!(!same_log(&value!({"device":1,"inode":42}), &current));
+        current["subvolume"] = value!("other");
+        assert!(!same_log(&old, &current));
+        current["subvolume"] = value!("root");
+        current["inode"] = value!(43);
+        assert!(!same_log(&old, &current));
     }
 
     #[test]

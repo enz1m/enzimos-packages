@@ -4,7 +4,7 @@ use super::{LIMIT, State, boot, field, restore, retention};
 use crate::{boot_entries, boot_volume::Volume, namespaces, storage_runtime};
 use enzimos_platform::{Error, Result, files, json, require};
 use serde_json::{Value, json as value};
-use std::{collections::BTreeMap, fs, os::fd::AsFd, path::Path, time::Duration};
+use std::{collections::BTreeMap, fs, os::fd::AsFd, path::Path};
 
 const RECEIPT: &str = "retirement.json";
 const MENU: &str = "limine/limine.conf";
@@ -171,12 +171,10 @@ fn nested_subvolumes(top: &Path, id: &str) -> Result<Option<Vec<Value>>> {
         let text = absolute
             .to_str()
             .ok_or_else(|| Error("restored root path encoding".into()))?;
-        let listing = crate::operation::query(
+        let listing = crate::operation::update_query(
             "/usr/bin/btrfs",
             &["subvolume", "list", "-o", text],
-            Duration::from_secs(10),
             1024 * 1024,
-            &[0],
         )?;
         for child in listed_paths(&String::from_utf8_lossy(&listing)) {
             if !snapper_member(id, &child) || found.len() >= 4096 {

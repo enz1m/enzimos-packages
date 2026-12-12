@@ -1,0 +1,22 @@
+#!/usr/bin/sh
+# SPDX-License-Identifier: MIT
+set -eu
+
+# After switch-root, udev can still be starting when the default device
+# timeout expires. Allow the installed system volumes to be rediscovered.
+[ ! -e /etc/initrd-release ] && [ -r /etc/fstab ] || exit 0
+while read -r source target type options rest; do
+    case "$target:$type" in
+        /:btrfs|/var/lib/enzimos-control:btrfs|/boot:vfat) ;;
+        *) continue ;;
+    esac
+    case ",$options," in
+        *,noauto,*|*,nofail,*|*,x-systemd.device-timeout=*) continue ;;
+    esac
+    case "$source" in UUID=*) uuid=${source#UUID=} ;; *) continue ;; esac
+    case "$uuid" in ''|*[!0-9a-fA-F-]*) continue ;; esac
+    unit=$(/usr/bin/systemd-escape --path --suffix=device "/dev/disk/by-uuid/$uuid")
+    dir="$3/$unit.d"
+    /usr/bin/mkdir -p "$dir"
+    printf '%s\n' '[Unit]' 'JobRunningTimeoutSec=5min' >"$dir/10-enzimos-boot.conf"
+done < /etc/fstab

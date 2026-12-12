@@ -5,6 +5,13 @@ set -eu
 plymouth=/usr/bin/plymouth
 "$plymouth" --ping || exit 0
 
+# If startup timed out before deactivation, Plymouth may still own DRM.
+# Preserve the first-frame handoff on a successful graphical boot.
+if [[ ${1:-} == --check ]]; then
+    systemctl is-failed --quiet plymouth-quit.service || exit 0
+    set -- --fallback
+fi
+
 if [[ ${1:-} == --fallback ]]; then
     # The compositor can retire Plymouth after the ping and before we quit.
     "$plymouth" quit || ! "$plymouth" --ping

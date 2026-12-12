@@ -619,11 +619,10 @@ fn sign_in(
     let sign =
         crate::settings_command::Command::open_boot(crate::settings_command::BootTool::Sign)?;
     eprintln!("Signing the boot artifact");
-    let result = sign.run_fds_authorized(
+    let result = sign.run_signing_tool(
         &[
             "--key", "@fd:0", "--cert", "@fd:1", "--output", &output, "@fd:2",
         ],
-        Duration::from_secs(1200),
         16384,
         &[key.as_fd(), cert.as_fd(), source.file.as_fd()],
         &mut || {
@@ -640,9 +639,8 @@ fn sign_in(
     let verify =
         crate::settings_command::Command::open_boot(crate::settings_command::BootTool::Verify)?;
     eprintln!("Verifying the boot artifact signature");
-    let result = verify.run_fds_authorized(
+    let result = verify.run_signing_tool(
         &["--cert", "@fd:0", "@fd:1"],
-        Duration::from_secs(1200),
         16384,
         &[cert.as_fd(), signed.file.as_fd()],
         &mut || {
@@ -969,11 +967,11 @@ fn build_uki_from_sources(
     }
     permission()?;
     eprintln!("Assembling the unified kernel image");
-    let result = process::run(
+    let result = process::run_with_inactivity(
         "/usr/lib/systemd/ukify",
         &arguments,
-        &[],
-        Duration::from_secs(1200),
+        Duration::from_secs(2 * 3600),
+        Duration::from_secs(15 * 60),
         16384,
     )?;
     kernel_copy.recheck(&mut || permission())?;

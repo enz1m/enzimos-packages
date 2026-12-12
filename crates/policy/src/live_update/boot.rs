@@ -113,13 +113,7 @@ fn observe_selector(volume: &Volume) -> Result<Value> {
         boot_next_absent()?;
     }
     if !uefi {
-        let version = operation::query(
-            "/usr/bin/pacman",
-            &["-Q", "limine"],
-            Duration::from_secs(10),
-            4096,
-            &[0],
-        )?;
+        let version = operation::update_query("/usr/bin/pacman", &["-Q", "limine"], 4096)?;
         let version =
             std::str::from_utf8(&version).map_err(|_| Error("Limine version encoding".into()))?;
         require(
@@ -481,12 +475,16 @@ impl Stage {
             .ok_or_else(|| Error("boot stage path encoding".into()))?;
         lock.recheck()?;
         // The child's own image builds are bounded by their progress.
-        operation::query(
+        let output = process::run_with_inactivity(
             super::worker::GATE,
             &["stage-boot", path],
             Duration::from_secs(5 * 3600),
+            Duration::from_secs(30 * 60),
             512 * 1024,
-            &[0],
+        )?;
+        require(
+            output.status.success(),
+            &process::refusal(super::worker::GATE, &output),
         )?;
         lock.recheck()?;
         let directory = files::directory(stage.path(), Some(0))?;
@@ -837,8 +835,7 @@ pub(super) fn publish_clone(record: &Value, point: &Value, lock: &files::Lock) -
         &crate::boot_options::root_options(super::field(&point["boot"], "options")?, id)?,
         &format!("enzimos.live-restored={id}"),
     )?;
-    let options =
-        kernel_arguments::bounded(crate::display_handoff::for_running_system(&options))?;
+    let options = kernel_arguments::bounded(crate::display_handoff::for_running_system(&options))?;
     let relative = format!("/enzimos/live-restore/{point_id}");
     let mut artifacts = value!({});
     let mut entries = value!({});
