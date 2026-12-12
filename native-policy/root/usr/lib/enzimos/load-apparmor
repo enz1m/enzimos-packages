@@ -1,0 +1,105 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+"""Reuse compiled boot profiles only while policy and compiler bytes match."""
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+CONFIG = Path('/etc/apparmor/parser.conf')
+PROFILES = Path('/etc/apparmor.d')
+CACHE = Path('/var/cache/enzimos-apparmor')
+LOADER = ['/lib/apparmor/apparmor.systemd', 'reload']
+
+
+def digest(directory, extra=()):
+    result = hashlib.sha256()
+    for path in [*extra, *sorted(directory.rglob('*'))]:
+        mode = path.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            continue
+        if not stat.S_ISREG(mode):
+            raise ValueError(f'non-regular input {path}')
+        result.update(os.fsencode(path) + b'\0')
+        result.update(hashlib.sha256(path.read_bytes()).digest())
+    return result.hexdigest()
+
+
+def policy_key():
+    # Leave administrator parser settings entirely to the vendor loader.
+    if any(line.split(b'#', 1)[0].strip() for line in CONFIG.read_bytes().splitlines()):
+        raise ValueError('custom parser configuration')
+    key = digest(PROFILES, [CONFIG, Path('/usr/bin/apparmor_parser'),
+                            Path('/usr/lib/libapparmor.so.1').resolve(strict=True)])
+    # Preprocessing also covers optional includes and their resolution order.
+    expanded = subprocess.check_output(
+        ['apparmor_parser', '--skip-cache', '--preprocess', '-j1', str(PROFILES)])
+    return key + hashlib.sha256(expanded).hexdigest()
+
+
+def features_dir(directory):
+    path = subprocess.check_output(
+        ['apparmor_parser', '--print-cache-dir', f'--cache-loc={directory}'], text=True)
+    path = Path(path.strip())
+    if path.parent != directory:
+        raise ValueError(f'unexpected cache directory {path}')
+    return path
+
+
+def load(directory, cold):
+    # Only the vendor loader sees this config. Keep its container checks, userns
+    # handling, error propagation and the normal kernel feature cache selection.
+    with tempfile.NamedTemporaryFile(dir='/run') as config:
+        config.write(f'cache-loc={directory}\n'.encode())
+        if cold:
+            config.write(b'skip-read-cache\nwrite-cache\n')
+        config.flush()
+        subprocess.run(['unshare', '--mount', '--propagation', 'private',
+                        'sh', '-ec', 'mount --bind "$1" "$2"; shift 2; exec "$@"',
+                        'load-apparmor', config.name, str(CONFIG), *LOADER], check=True)
+
+
+def start():
+    key = policy_key()
+    CACHE.mkdir(mode=0o700, exist_ok=True)
+    info = CACHE.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise ValueError('unsafe cache directory')
+    current = CACHE / 'profiles'
+    marker = CACHE / 'verified'
+    valid = (marker.is_file() and current.is_dir() and not current.is_symlink()
+             and marker.read_text() == key + digest(current))
+    if not valid:
+        # Never accept a partial write or carry profiles across policy revisions.
+        marker.unlink(missing_ok=True)
+        if current.exists():
+            shutil.rmtree(current)
+        current.mkdir(mode=0o700)
+    # A cached run never writes, so add the running kernel's feature set once.
+    if valid and (features_dir(current) / '.features').is_file():
+        load(current, False)
+        return
+    marker.unlink(missing_ok=True)
+    load(current, True)
+    try:
+        if policy_key() == key:
+            marker.write_text(key + digest(current))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        # The loader already succeeded. An unwritable marker only costs a miss.
+        print(f'Could not verify AppArmor cache: {error}', file=sys.stderr)
+
+
+def main():
+    try:
+        start()
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f'Using standard AppArmor loader: {error}', file=sys.stderr)
+        os.execv(LOADER[0], LOADER)
+
+
+if __name__ == '__main__':
+    main()

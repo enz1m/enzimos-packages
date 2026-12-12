@@ -17,6 +17,18 @@ avoids source scans. Retention changes set future policy without immediately
 running cleanup/pruning. Background maintenance uses bounded existing services;
 there is no new process-scanning scheduler.
 
+## Boot profile loading
+
+AppArmor still completes before system initialization. On service start the
+vendor loader uses a private cache of compiled profiles. The first start
+compiles from source. Subsequent starts check the compiler, policy files,
+expanded includes and compiled files by content. The parser keeps one compiled
+set per kernel feature ABI, and a kernel with a new feature set compiles once to
+add its own. Changing a profile without changing its timestamp invalidates
+the cache. A custom parser configuration, symlinked policy or cache setup
+failure uses the standard loader. Service reloads and the explicit restic
+profile replacement keep their existing behavior.
+
 ## Location
 
 `/etc/geoclue/conf.d/90-enzimos.conf` keeps location off until the user turns
