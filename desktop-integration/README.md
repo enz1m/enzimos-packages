@@ -79,8 +79,9 @@ does not authorize disabling TLS validation or entering credentials automaticall
 
 ### Scanning
 
-Install **Document Scanner** (`org.gnome.SimpleScan`) from Store. It bundles
-SANE and AirScan for supported USB and network scanners. For a compatible
+Settings lists scanners under Printers & Scanners and opens the desktop scan
+dialog. SANE and AirScan support USB and network scanners, and other SANE
+applications use the same backends. For a compatible
 USB multifunction device, the system's IPP-over-USB service is already
 available. Scanner discovery and access depend on the device and connection.
 

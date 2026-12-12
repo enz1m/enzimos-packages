@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Document Scanner
+Exec=simple-scan
+NoDisplay=true
+Terminal=false
