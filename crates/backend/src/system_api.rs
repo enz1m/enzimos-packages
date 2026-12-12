@@ -207,6 +207,7 @@ impl<P: Provider> Api<P> {
             "disk-unlock",
             "network-trust",
             "memory-policy",
+            "memory-events",
             "tmp-storage",
             "power-policy",
             "history",
@@ -379,7 +380,11 @@ impl<P: Provider> Api<P> {
             runtime.block_on(authority.recheck(&grant))?;
             let system = query == "system";
             let updating_at_start = system && jobs.update_in_progress()?;
-            let mut result = provider.query(&query)?;
+            let mut result = if query == "memory-events" {
+                super::memory_events::read(grant.peer.uid)?
+            } else {
+                provider.query(&query)?
+            };
             if system {
                 result["update_in_progress"] =
                     json!(updating_at_start || jobs.update_in_progress()?);

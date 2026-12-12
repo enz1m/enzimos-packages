@@ -57,6 +57,8 @@ pub mod history;
 #[cfg(feature = "update-worker")]
 mod history_jobs;
 mod jobs;
+#[cfg(feature = "update-worker")]
+mod memory_events;
 mod operation_record;
 mod operation_result;
 mod operation_store;

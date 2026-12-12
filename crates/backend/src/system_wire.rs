@@ -9,7 +9,7 @@ pub const PATH: &str = "/org/enzimos/System1";
 pub(crate) const MAX_REQUEST: usize = 4096;
 /// Operation names in their stable wire order.
 pub const OPERATIONS: [&str; 44] = enzimos_platform::system_contract::OPERATIONS;
-pub(crate) const QUERIES: [&str; 14] = [
+pub(crate) const QUERIES: [&str; 15] = [
     "system",
     "live-updates",
     "ai-components",
@@ -23,6 +23,7 @@ pub(crate) const QUERIES: [&str; 14] = [
     "backup-points",
     "backup-candidates",
     "memory-policy",
+    "memory-events",
     "tmp-storage",
 ];
 fn error(code: &str) -> Error {
