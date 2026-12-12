@@ -378,6 +378,7 @@ pub fn public_failure(e: &Error) -> &'static str {
         "background-broker-unavailable",
         "service-busy",
         "update-efi-space-insufficient",
+        "update-restart-required",
         "disk-unlock-unavailable",
         "invalid-disk-unlock-input",
         "disk-passphrase-refused",

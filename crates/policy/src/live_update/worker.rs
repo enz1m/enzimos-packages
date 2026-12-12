@@ -199,6 +199,10 @@ fn approved(expected: &str) -> Result<Value> {
 }
 
 pub(super) fn reviewed(expected: &str) -> Result<Value> {
+    require(
+        !super::running_view_retained(&crate::storage_runtime::rows()?),
+        "update-restart-required",
+    )?;
     let review = approved(expected)?;
     super::space::recheck_review(&review)?;
     Ok(value!({"review_sha256":expected,"status":review["status"]}))
@@ -220,11 +224,17 @@ pub(super) fn status(state: &State) -> Result<Value> {
     Ok(job)
 }
 
-fn job(state: &State, review: &str, phase: &str, result: Value) -> Result<()> {
+fn job(
+    state: &State,
+    review: &str,
+    request_id: Option<&str>,
+    phase: &str,
+    result: Value,
+) -> Result<()> {
     state.write(
         "job.json",
         &value!({"schema":1,"boot_id":operation::boot_id()?,
-        "review_sha256":review,"phase":phase,"pid":std::process::id(),"utc_seconds":clock()?,
+        "request_id":request_id,"review_sha256":review,"phase":phase,"pid":std::process::id(),"utc_seconds":clock()?,
         "result":result}),
     )
 }
@@ -235,6 +245,17 @@ fn job(state: &State, review: &str, phase: &str, result: Value) -> Result<()> {
 ///
 /// Refuses a stale review, an active operation or an unavailable service manager.
 pub fn enqueue(expected: &str) -> Result<Value> {
+    enqueue_reviewed(expected, None)
+}
+
+/// Carry the admitting operation identity through worker and backend replacement.
+///
+/// # Errors
+/// Returns an error if admission fails or the request identity is invalid.
+pub fn enqueue_reviewed(expected: &str, request_id: Option<&str>) -> Result<Value> {
+    if let Some(id) = request_id {
+        crate::identity::safe_id(id)?;
+    }
     operation::root_only()?;
     require(
         !crate::storage_runtime::live_preview(),
@@ -262,7 +283,7 @@ pub fn enqueue(expected: &str) -> Result<Value> {
             !matches!(current["phase"].as_str(), Some("queued" | "running")),
             "a live update job is already active",
         )?;
-        job(&state, expected, "queued", Value::Null)?;
+        job(&state, expected, request_id, "queued", Value::Null)?;
     }
     let started = operation::update_query(
         "/usr/bin/systemd-run",
@@ -282,6 +303,7 @@ pub fn enqueue(expected: &str) -> Result<Value> {
         job(
             &state,
             expected,
+            request_id,
             "refused",
             value!(enzimos_platform::diagnostic::bounded(&error.0)),
         )?;
@@ -304,7 +326,8 @@ pub fn apply(expected: &str) -> Result<Value> {
         queued["phase"] == "queued" && queued["review_sha256"] == expected,
         "no queued live update matches approval",
     )?;
-    job(&state, expected, "running", Value::Null)?;
+    let request_id = queued["request_id"].as_str();
+    job(&state, expected, request_id, "running", Value::Null)?;
     let _inhibitor;
     // The approved review, or its automatic re-check after routine mirror churn.
     let mut effective = expected.to_owned();
@@ -328,7 +351,13 @@ pub fn apply(expected: &str) -> Result<Value> {
             // Pacman removes its lock after the transaction exits. Commit that
             // and the package database before reporting the update complete.
             files::sync_filesystem(&std::fs::File::open(DB)?)?;
-            job(&state, expected, "complete", result["result"].clone())?;
+            job(
+                &state,
+                expected,
+                request_id,
+                "complete",
+                result["result"].clone(),
+            )?;
             super::status()
         }
         Err(error) => {
@@ -341,6 +370,7 @@ pub fn apply(expected: &str) -> Result<Value> {
             job(
                 &state,
                 expected,
+                request_id,
                 "failed",
                 value!(enzimos_platform::diagnostic::bounded(&error.0)),
             )?;

@@ -240,7 +240,16 @@ impl Native {
                 }
             }),
             "live-update-apply" => {
-                let queued = live_update::enqueue(text("review_sha256")?)?;
+                let queued =
+                    match live_update::enqueue_reviewed(text("review_sha256")?, Some(request_id)) {
+                        Ok(queued) => queued,
+                        // No worker was admitted. Return a terminal result instead of leaving
+                        // the caller waiting for a worker receipt that will never exist.
+                        Err(error) => {
+                            return Ok(value!({"status":"failed","id":null,"interrupted":false,
+                        "message":enzimos_policy::diagnostic::bounded(&error.0)}));
+                        }
+                    };
                 if queued["result"] == "nothing-to-do" {
                     return Ok(value!({"status":"nothing-to-do"}));
                 }
@@ -250,7 +259,9 @@ impl Native {
                     std::thread::sleep(std::time::Duration::from_secs(2));
                     let status = live_update::status()?;
                     let job = &status["job"];
-                    if job["review_sha256"] != selection["review_sha256"] {
+                    if job["request_id"] != request_id
+                        || job["review_sha256"] != selection["review_sha256"]
+                    {
                         return Err(Error(
                             "backend-result-unknown-do-not-retry-automatically".into(),
                         ));
