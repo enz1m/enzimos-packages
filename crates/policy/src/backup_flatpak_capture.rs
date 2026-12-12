@@ -29,7 +29,10 @@ fn shape(file: &File, owner: u32) -> Result<Shape> {
 }
 fn version(bytes: &[u8]) -> Result<String> {
     require(
-        matches!(bytes, b"flatpak 1:1.18.2-1\n" | b"flatpak 1:1.18.3-1\n"),
+        matches!(
+            bytes,
+            b"flatpak 1:1.18.2-1\n" | b"flatpak 1:1.18.3-1\n" | b"flatpak 1:1.18.6-1\n"
+        ),
         "unqualified Flatpak capture protocol version",
     )?;
     Ok(std::str::from_utf8(bytes)
@@ -271,5 +274,15 @@ impl<'a, 'g> Capture<'a, 'g> {
     }
     pub(crate) fn close(self) -> Result<()> {
         self.recheck()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn accepts_the_qualified_lock_protocol_only() {
+        assert_eq!(version(b"flatpak 1:1.18.6-1\n").unwrap(), "1:1.18.6-1");
+        assert!(version(b"flatpak 1:1.18.6-2\n").is_err());
     }
 }

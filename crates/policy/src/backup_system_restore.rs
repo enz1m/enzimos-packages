@@ -358,7 +358,7 @@ impl Target {
         )
     }
 }
-fn selected(code: Option<i32>, bytes: &[u8], snapshot: &str) -> Result<String> {
+fn selected(code: Option<i32>, bytes: &[u8], snapshot: &str) -> Result<(String, Vec<String>)> {
     require(code == Some(0), "restore snapshot authentication failed")?;
     let rows = json::decode(bytes, 4 * 1024 * 1024)?;
     let rows = rows
@@ -373,11 +373,34 @@ fn selected(code: Option<i32>, bytes: &[u8], snapshot: &str) -> Result<String> {
         require(ids.insert(id), "duplicate restore snapshot ID")?;
         if id == snapshot {
             crate::backup_points::scope(row, id)?;
-            selected = Some(json::fingerprint(row)?);
+            let roots = json::array(&row["paths"])?
+                .iter()
+                .map(|path| json::string(path).map(str::to_owned))
+                .collect::<Result<Vec<_>>>()?;
+            selected = Some((json::fingerprint(row)?, roots));
         }
     }
     selected.ok_or_else(|| Error("explicit restore snapshot not found".into()))
 }
+// Snapshot metadata records the requested sources even if a source was
+// excluded. Verify the actual directories before issuing a staged receipt.
+fn staged_roots(target: &File, roots: &[String], complete: bool) -> Result<()> {
+    for root in roots {
+        if !complete && root == "/backup-source/home" {
+            continue;
+        }
+        let relative = Path::new(root)
+            .strip_prefix("/")
+            .map_err(|_| Error("absolute restore source required".into()))?;
+        files::directory_relative(target, relative, None).map_err(|_| {
+            Error(format!(
+                "missing restored source {root}; prepared receipt retained"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
 fn validate(v: &Value, id: &str) -> Result<()> {
     json::fields(v, "schema phase snapshot target_uuid target")?;
     crate::identity::uuid(id)?;
@@ -700,6 +723,7 @@ fn stage(
         selected(after.status.code(), &after.stdout, snapshot)? == snapshot_binding,
         "original authenticated restore snapshot changed",
     )?;
+    staged_roots(&target.directory, &snapshot_binding.1, complete)?;
     subvolume::sync(target.directory.as_fd())?;
     entered()?;
     record["phase"] = value!("staged");
@@ -715,6 +739,28 @@ fn stage(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn staging_requires_real_directories_for_each_requested_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = File::open(dir.path()).unwrap();
+        let roots = [
+            "/backup-source/system",
+            "/backup-source/home",
+            "/backup-source/additional/data",
+        ]
+        .map(str::to_owned);
+        let base = dir.path().join("backup-source");
+        std::fs::create_dir_all(base.join("system")).unwrap();
+        assert!(staged_roots(&target, &roots, false).is_err());
+        std::fs::create_dir_all(base.join("additional/data")).unwrap();
+        staged_roots(&target, &roots, false).unwrap();
+        assert!(staged_roots(&target, &roots, true).is_err());
+        std::os::unix::fs::symlink("system", base.join("home")).unwrap();
+        assert!(staged_roots(&target, &roots, true).is_err());
+        std::fs::remove_file(base.join("home")).unwrap();
+        std::fs::create_dir(base.join("home")).unwrap();
+        staged_roots(&target, &roots, true).unwrap();
+    }
     #[test]
     fn selected_snapshot_must_authenticate_exact_whole_system_scope() {
         let id = "a".repeat(64);

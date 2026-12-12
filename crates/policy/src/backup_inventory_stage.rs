@@ -420,7 +420,13 @@ fn skipped_document(capture: &Released<'_, '_, '_>) -> Result<Vec<u8>> {
             ));
         }
     }
-    Ok(backup_rules::exclude_file("/backup-source/home", &homes))
+    let mut skipped = backup_rules::exclude_file("/backup-source/home", &homes);
+    if capture.shared_flatpak()? {
+        // The root snapshot sees the old, covered deployment, not the live
+        // shared installation. Keep app data in home, never replay stale apps.
+        skipped.extend_from_slice(b"\n/backup-source/system/var/lib/flatpak/**\n");
+    }
+    Ok(skipped)
 }
 fn inventory_scope(
     capture: &Released<'_, '_, '_>,
@@ -449,6 +455,7 @@ fn inventory_scope(
         "authority_restore":"current control/keyring state must be preserved; never replay from backup",
         "native_package_capture":"libalpm transaction lock plus coordinator operation lock",
         "application_consistency":"sequential crash-consistent datasets, not atomic app or user Flatpak transactions",
+        "shared_system_flatpak_excluded":capture.shared_flatpak()?,
         "system_flatpak_capture":evidence["receipt"]["flatpak_capture"],"sqlite_exports":sqlite,
         "inactive_swap_excluded":true,"backup_worker_activation_restored":false,
         "database_exports_staged":true,"boot_staged":true,"boot_capture":boot.evidence()?,"source_mounts_admitted":false,

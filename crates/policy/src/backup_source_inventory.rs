@@ -65,8 +65,37 @@ fn qualify_nested(body: &str, physical: &str, source: &Dataset, all: &[Dataset])
     }
     Ok(json!(rows))
 }
+// Live updates keep system deployments in control storage. Admit only
+// the exact bind from that mount, never arbitrary storage at the same name.
+fn shared_flatpak(rows: &[mountinfo::Row]) -> Result<bool> {
+    let mut mounts = rows.iter().filter(|row| row.target == "/var/lib/flatpak");
+    let Some(bind) = mounts.next() else {
+        return Ok(false);
+    };
+    let mut controls = rows
+        .iter()
+        .filter(|row| row.target == crate::operation::CONTROL);
+    let control = controls
+        .next()
+        .ok_or_else(|| enzimos_platform::Error("missing control mount".into()))?;
+    require(
+        mounts.next().is_none()
+            && controls.next().is_none()
+            && control.filesystem == "btrfs"
+            && bind.filesystem == "btrfs"
+            && (control.major, control.minor) == (bind.major, bind.minor)
+            && bind.root == format!("{}/flatpak-system", control.root),
+        "unexpected system Flatpak mount",
+    )?;
+    Ok(true)
+}
+
 fn qualify_mounts(rows: &[mountinfo::Row], datasets: &[Dataset], filesystem: &str) -> Result<()> {
+    let shared = shared_flatpak(rows)?;
     for row in rows {
+        if shared && row.target == "/var/lib/flatpak" {
+            continue;
+        }
         if row.target == "/swap" {
             require(
                 row.filesystem == "btrfs" && row.root == "/enzimos-swap",
@@ -357,6 +386,9 @@ impl<'a, 'g> Inventory<'a, 'g> {
         )?;
         self.recheck()
     }
+    pub(crate) fn shared_flatpak(&self) -> Result<bool> {
+        shared_flatpak(&self.mounts)
+    }
     pub(crate) fn guard(&self) -> &'g Guard {
         self.guard
     }
@@ -374,6 +406,28 @@ impl<'a, 'g> Inventory<'a, 'g> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_shared_system_installation_is_a_known_bind() {
+        let mounts = mountinfo::parse(concat!(
+            "8 1 0:37 /enzimos-control /var/lib/enzimos-control rw - btrfs root rw\n",
+            "9 1 0:37 /enzimos-control/flatpak-system /var/lib/flatpak rw - btrfs root rw\n",
+        ))
+        .unwrap();
+        qualify_mounts(&mounts, &[], "").unwrap();
+        assert!(qualify_mounts(&mounts[1..], &[], "").is_err());
+        for case in 0..5 {
+            let mut rows = mounts.clone();
+            match case {
+                0 => rows[1].minor += 1,
+                1 => rows[1].root.push_str("-other"),
+                2 => rows[1].target.push_str("/other"),
+                3 => rows[1].filesystem = "ext4".into(),
+                _ => rows.push(rows[1].clone()),
+            }
+            assert!(qualify_mounts(&rows, &[], "").is_err());
+        }
+    }
 
     fn row(path: &str, id: u64) -> Value {
         json!({"path":path,"id":id,"uuid":format!("00000000-0000-4000-8000-{id:012}"),"parent_uuid":null})
