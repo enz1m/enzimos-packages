@@ -1,0 +1,31 @@
+#!/usr/bin/sh
+# SPDX-License-Identifier: MIT
+# Keep resolver fallback off the uplink, including when a tunnel supplies no DNS.
+set -eu
+case "$2" in
+    vpn-pre-up|vpn-up)
+        iface=${VPN_IP_IFACE:-$1}
+        [ -n "$(ip -o link show dev "$iface" type tun 2>/dev/null)" ] ||
+            [ -n "$(ip -o link show dev "$iface" type ovpn 2>/dev/null)" ] || exit 0 ;;
+    pre-up|up)
+        [ -n "$(ip -o link show dev "$1" type wireguard 2>/dev/null)" ] || exit 0 ;;
+    down|vpn-down)
+        # Another tunnel may still be active. A failed query must not unlock DNS.
+        types=$(LC_ALL=C nmcli -t -f TYPE connection show --active)
+        if ! printf '%s\n' "$types" | grep -Eq '^(wireguard|vpn)$'; then
+            nft destroy table inet enzimos_vpn_dns
+        fi
+        exit 0 ;;
+    *) exit 0 ;;
+esac
+nft -f - <<'RULES'
+destroy table inet enzimos_vpn_dns
+table inet enzimos_vpn_dns {
+    chain output {
+        type filter hook output priority -6; policy accept;
+        oifname "lo" accept
+        meta oifkind { "wireguard", "tun", "ovpn" } accept
+        meta l4proto { tcp, udp } th dport { 53, 853 } reject
+    }
+}
+RULES

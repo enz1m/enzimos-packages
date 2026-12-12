@@ -1,0 +1,11 @@
+#!/usr/bin/sh
+# SPDX-License-Identifier: MIT
+set -eu
+# NetworkManager gets a new cgroup ID on restart. Its helper
+# sockets carry the VPN transport over the physical interface.
+test -d /sys/fs/cgroup/system.slice/NetworkManager.service || exit 0
+/usr/bin/nft list chain inet enzimos_vpn_lock transport >/dev/null 2>&1 || exit 0
+exec /usr/bin/nft -f - <<'RULES'
+flush chain inet enzimos_vpn_lock transport
+add rule inet enzimos_vpn_lock transport meta l4proto { tcp, udp } socket cgroupv2 level 2 "system.slice/NetworkManager.service" ct mark set 0x45565a01 accept
+RULES

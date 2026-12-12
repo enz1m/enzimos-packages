@@ -1,0 +1,27 @@
+#!/usr/bin/nft -f
+# SPDX-License-Identifier: MIT
+destroy table inet enzimos_vpn_lock
+table inet enzimos_vpn_lock {
+    chain transport {
+    }
+    chain output {
+        type filter hook output priority -5; policy drop;
+        oifname "lo" accept
+        meta oifkind { "wireguard", "tun", "ovpn" } accept
+        udp sport 68 udp dport 67 accept
+        udp sport 546 udp dport 547 accept
+        ip6 hoplimit 255 icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } accept
+        meta l4proto { tcp, udp } th dport { 53, 853 } drop
+        ct mark 0x45565a01 ct state established accept
+        jump transport
+        # WireGuard can preserve the inner socket owner after the handshake.
+        meta mark != 0 meta l4proto udp ct state established accept
+        meta skuid 0-4294967294 drop
+        meta mark != 0 meta l4proto udp accept
+    }
+    chain forward {
+        type filter hook forward priority -5; policy drop;
+        meta oifkind { "wireguard", "tun", "ovpn" } accept
+        meta iifkind { "wireguard", "tun", "ovpn" } ct state established,related accept
+    }
+}

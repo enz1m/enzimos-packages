@@ -1,0 +1,13 @@
+[Unit]
+Description=Block network traffic outside VPN tunnels
+Before=NetworkManager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/nft -f /usr/lib/enzimos/vpn-lock.nft
+ExecStart=/usr/lib/enzimos/vpn-lock-transport
+ExecStop=/usr/bin/nft destroy table inet enzimos_vpn_lock
+
+[Install]
+RequiredBy=NetworkManager.service
