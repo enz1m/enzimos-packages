@@ -1,0 +1,14 @@
+#!/usr/bin/bash
+# SPDX-License-Identifier: MIT
+# Ordering dependencies cannot be subtracted in a drop-in. Adjust only the
+# known vendor ordering, at normal generator priority so local units win.
+set -eu
+unit=systemd-user-sessions.service
+vendor=/usr/lib/systemd/system/$unit
+[[ ! -e /etc/initrd-release && -f $vendor &&
+   /etc/systemd/system/display-manager.service -ef /usr/lib/systemd/system/greetd.service ]] || exit 0
+order='After=remote-fs.target nss-user-lookup.target network.target home.mount'
+contents=$(<"$vendor")
+[[ $'\n'$contents$'\n' == *$'\n'"$order"$'\n'* ]] || exit 0
+# Keep remote mounts, identity lookup, home and all vendor/admin drop-ins.
+printf '%s\n' "${contents/"$order"/"${order/ network.target/}"}" > "$1/$unit"

@@ -1,7 +1,8 @@
 [Unit]
 Description=Keep the DRM framebuffer through graphical session changes
 ConditionKernelCommandLine=fbcon=vc:2-63,nodefer
-After=systemd-udev-trigger.service plymouth-quit.service enzimos-lapis-graphics.service
+# Holding the render node does not require Plymouth to release DRM master.
+After=systemd-udev-trigger.service enzimos-lapis-graphics.service
 Before=greetd.service
 PartOf=greetd.service
 
