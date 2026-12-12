@@ -22,6 +22,8 @@ disable snapper-timeline.timer
 disable fstrim.timer
 disable enzimos-backup.timer
 disable enzimos-backup.service
+# Opt-in from Settings; it blocks traffic outside VPN tunnels.
+disable enzimos-vpn-lock.service
 enable earlyoom.service
 disable systemd-oomd.service
 disable systemd-oomd.socket
