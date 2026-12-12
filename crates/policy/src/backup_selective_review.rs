@@ -74,6 +74,7 @@ pub fn measure(
     // Server-generated job IDs differ between plan observation and execution;
     // selection and all actual original input observations remain bound.
     enzimos_platform::json::object_mut(&mut original)?.remove("id");
+    stable_caller(&mut original)?;
     // The plan and the job may each own a separate temporary mount of the same
     // destination; bind the repository, not one mount epoch.
     crate::backup_destination::stable_context(&mut original)?;
@@ -84,4 +85,36 @@ pub fn measure(
     }
     context.recheck(authorize)?;
     Ok(review)
+}
+
+// Standalone review and export run in separate backend processes. Keep
+// binding the installed image and uid. The live handoff checks the full caller.
+fn stable_caller(original: &mut Value) -> Result<()> {
+    let caller = json::object_mut(&mut original["caller"])?;
+    caller.remove("pid");
+    caller.remove("start_ticks");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn separate_invocations_review_the_same_executable() {
+        let mut a = value!({"caller":{"pid":31,"start_ticks":125,"uid":0,
+            "executable_sha256":"first","image_epoch":[1,2]}});
+        let mut b = a.clone();
+        b["caller"]["pid"] = value!(57);
+        b["caller"]["start_ticks"] = value!(186);
+        stable_caller(&mut a).unwrap();
+        stable_caller(&mut b).unwrap();
+        assert_eq!(a, b);
+        for key in ["executable_sha256", "image_epoch", "uid"] {
+            let mut changed = b.clone();
+            changed["caller"][key] = Value::Null;
+            stable_caller(&mut changed).unwrap();
+            assert_ne!(a, changed);
+        }
+    }
 }
