@@ -90,12 +90,70 @@ fn text(bytes: &[u8]) -> Result<&str> {
 
 pub(crate) const PACMAN_CHILD: &str = "umask 022; LC_ALL=C exec \"$@\"";
 
+fn update_proxy(config: &[u8]) -> Result<String> {
+    let invalid = || Error("invalid system update proxy".into());
+    let text = std::str::from_utf8(config).map_err(|_| invalid())?.trim();
+    let url = url::Url::parse(text).map_err(|_| invalid())?;
+    require(
+        matches!(url.scheme(), "http" | "https")
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && !text.chars().any(char::is_whitespace),
+        "invalid system update proxy",
+    )?;
+    Ok(format!("https_proxy={url}"))
+}
+
+pub(crate) fn network_command(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    inactivity: Duration,
+    limit: usize,
+) -> Result<process::Output> {
+    let Some(config) = files::read_optional(
+        Path::new("/etc/enzimos-update-proxy.conf"),
+        1024,
+        Some(0),
+        true,
+    )?
+    else {
+        return process::run_with_inactivity(program, args, timeout, inactivity, limit);
+    };
+    let proxy = update_proxy(&config)?;
+    // The process runner clears the environment before launching each child.
+    let mut command = vec![proxy.as_str(), program];
+    command.extend_from_slice(args);
+    process::run_with_inactivity("/usr/bin/env", &command, timeout, inactivity, limit)
+}
+
+#[test]
+fn proxy_passes_only_a_canonical_https_proxy_assignment() {
+    assert_eq!(
+        update_proxy(b"http://[::1]:3128\n").unwrap(),
+        "https_proxy=http://[::1]:3128/"
+    );
+    for endpoint in [
+        "file:///etc",
+        "http://a:b@host",
+        "http://host/pac",
+        "http://host\nfoo",
+        "",
+    ] {
+        assert!(update_proxy(endpoint.as_bytes()).is_err());
+    }
+}
+
 fn command(args: &[&str]) -> Result<process::Output> {
     // Pacman hands downloads to alpm. The backend's private umask would make
     // directories created by Pacman inaccessible to that unprivileged user.
     let mut child = vec!["-c", PACMAN_CHILD, "pacman", PACMAN];
     child.extend(args);
-    process::run_with_inactivity(
+    network_command(
         "/usr/bin/bash",
         &child,
         Duration::from_secs(2 * 3600),
@@ -415,7 +473,7 @@ impl Check {
         if self.migration.is_some() {
             args.push("migration");
         }
-        process::run_with_inactivity(
+        network_command(
             self.transaction_path(),
             &args,
             Duration::from_secs(6 * 3600),

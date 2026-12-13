@@ -444,7 +444,7 @@ fn apply_reviewed(expected: &str) -> Result<Value> {
         .to_str()
         .ok_or_else(|| Error("live configuration path encoding".into()))?;
     // Refresh never authorizes writes. The transaction verifies exactly these DB bytes under its own lock.
-    rolling_update::sync_result(process::run_with_inactivity(
+    rolling_update::sync_result(rolling_update::network_command(
         "/usr/bin/bash",
         &[
             "-c",
@@ -464,7 +464,7 @@ fn apply_reviewed(expected: &str) -> Result<Value> {
         trust::databases(&repos)? == recorded_databases(&review)?,
         DATABASES_CHANGED,
     )?;
-    let output = process::run_with_inactivity(
+    let output = rolling_update::network_command(
         rolling_update::TRANSACTION,
         &["live-commit", path, DB, GPG, CACHE, REVIEW_PATH, expected],
         Duration::from_secs(12 * 3600),
