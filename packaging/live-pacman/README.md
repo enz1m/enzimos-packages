@@ -6,7 +6,7 @@ The adapter targets Pacman revision
 `enzimos-os` repository from a checkout of Arch's pacman packaging at that tag:
 it verifies the signed upstream tag, applies `adapter.patch` with
 `git apply --unidiff-zero`, copies `enzimos_live.c` and `enzimos_live.h` into
-`lib/libalpm/` and releases `7.1.0.r9.g54d9411-4.3`. The package provides
+`lib/libalpm/` and releases `7.1.0.r9.g54d9411-4.4`. The package provides
 `enzimos-live-alpm`, which `enzimos-rust-packages-v2` requires, so a stock
 pacman cannot replace it. The `enzimos-os` repository precedes core, which
 keeps this package selected; rebuild it for each new Arch pacman release.
@@ -40,3 +40,8 @@ while the running system uses the snapshot's modules and firmware until
 reboot. An interrupted write leaves the safe selection and a durable receipt
 requiring review. A pre-commit interruption can be reconciled after verified
 Pacman-lock cleanup.
+
+Local database queries skip sync repository registration. This avoids opening
+the system signing keyring to validate unrelated sync databases during an
+unprivileged inventory. Native, foreign, upgrade and package-file queries keep
+their existing setup, as do all synchronization and transaction operations.

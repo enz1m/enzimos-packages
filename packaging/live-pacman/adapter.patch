@@ -174,3 +174,16 @@ diff --git a/scripts/pacman-key.sh.in b/scripts/pacman-key.sh.in
 +	exit 0
 +fi
 +
+diff --git a/src/pacman/conf.c b/src/pacman/conf.c
+index e391735a..e94beff2 100644
+--- a/src/pacman/conf.c
++++ b/src/pacman/conf.c
+@@ -964,2 +964,6 @@ static int setup_libalpm(void)
+-	for(i = config->repos; i; i = alpm_list_next(i)) {
+-		register_repo(i->data);
++	/* Local inventory does not consult the signed sync databases. */
++	if(config->op != PM_OP_QUERY || config->op_q_locality
++			|| config->op_q_upgrade || config->op_q_isfile) {
++		for(i = config->repos; i; i = alpm_list_next(i)) {
++			register_repo(i->data);
++		}
