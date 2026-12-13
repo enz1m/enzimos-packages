@@ -1,0 +1,22 @@
+[Unit]
+Description=Wake desktop memory notifications on journal events
+After=systemd-journald.service
+Before=systemd-user-sessions.service
+
+[Service]
+DynamicUser=yes
+SupplementaryGroups=systemd-journal
+RuntimeDirectory=enzimos-memory-events
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+# Share only a wakeup. The backend checks ownership before returning any details.
+ExecStart=/usr/bin/bash -o pipefail -c 'journalctl --quiet --boot --follow --lines=0 --output=json --output-fields=MESSAGE --grep="^(sending SIG(TERM|KILL) to process |oom-kill:|inference-memory: )" _TRANSPORT=kernel + _SYSTEMD_UNIT=earlyoom.service + _SYSTEMD_USER_UNIT=enzimos-inference.service | while IFS= read -r event; do : > /run/enzimos-memory-events/changed; done'
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
