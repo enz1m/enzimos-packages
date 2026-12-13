@@ -17,6 +17,9 @@ sha2 = "0.10"
 [profile.dev]
 debug = "line-tables-only"
 
+[profile.test]
+debug = 0
+
 [profile.release]
 opt-level = 2
 debug = 0

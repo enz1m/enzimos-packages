@@ -56,7 +56,7 @@ fn authority_can_dispatch_the_same_debt_after_an_interrupted_boot() {
 #[test]
 fn authority_unit_waits_for_dispatch_and_retries_only_typed_contention() {
     let unit = include_str!(
-        "../../../native-policy/root/usr/lib/systemd/system/enzimos-authority-refresh.service"
+        "../../../../native-policy/root/usr/lib/systemd/system/enzimos-authority-refresh.service"
     );
     for setting in [
         "After=enzimos-deferred.service",
@@ -74,7 +74,7 @@ fn authority_unit_waits_for_dispatch_and_retries_only_typed_contention() {
 #[test]
 fn authority_unit_limits_contention_to_sixty_delayed_retries() {
     let unit = include_str!(
-        "../../../native-policy/root/usr/lib/systemd/system/enzimos-authority-refresh.service"
+        "../../../../native-policy/root/usr/lib/systemd/system/enzimos-authority-refresh.service"
     );
     let (_, settings) = unit.split_once("[Unit]\n").unwrap();
     let (unit_settings, service_settings) = settings.split_once("[Service]\n").unwrap();

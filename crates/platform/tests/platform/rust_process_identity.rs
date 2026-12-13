@@ -55,7 +55,7 @@ fn retained_pidfd_detects_owned_child_exit_and_refuses_wrong_start_time() {
     )
     .unwrap();
     let stat = parse_stat(std::str::from_utf8(&stat).unwrap(), pid).unwrap();
-    let fixed = vec![std::path::PathBuf::from("/usr/bin/sleep")];
+    let fixed = [std::fs::canonicalize("/usr/bin/sleep").unwrap()];
     let retained =
         enzimos_platform::process_identity::Retained::open(pid, stat.start_ticks, uid, &fixed)
             .unwrap();

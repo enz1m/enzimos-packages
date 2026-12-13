@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Offline Flatpak plan and remote policy validation.
 use enzimos_policy::flatpak_plan::{self as plan, Source};
-const REMOTE: &str = include_str!("fixtures/flathub.flatpakrepo");
+const REMOTE: &str = include_str!("../fixtures/flathub.flatpakrepo");
 #[test]
 fn actual_public_flathub_export_is_accepted_but_signing_and_routing_overrides_refuse() {
     let reviewed = plan::remote(Source::Flathub, REMOTE.as_bytes()).unwrap();
