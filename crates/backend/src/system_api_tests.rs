@@ -163,6 +163,9 @@ struct Fake {
     state: State,
 }
 impl Provider for Fake {
+    fn check_recovery_idle(&self) -> Result<()> {
+        Err(Error("service-busy".into()))
+    }
     fn backup_supported(&self) -> bool {
         true
     }
@@ -735,6 +738,19 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
     assert!(!provider.entered.load(Ordering::SeqCst));
     state.actions.lock().unwrap().clear();
     let id = "11111111111111111111111111111111";
+    // Publication can begin between review and submission.
+    for (schema, name) in [(36, "live-update-check"), (37, "live-update-apply")] {
+        let mut submit = json!({"schema":schema,"operation":name,"request_id":id,
+            "action":"submit","plan_sha256":"a".repeat(64),"allow_interaction":true});
+        if schema == 37 {
+            submit["selection"] = Value::Null;
+        }
+        assert!(matches!(
+            proxy.call::<_, _, String>("Operation", &submit.to_string()).await,
+            Err(zbus::Error::MethodError(_, Some(reason), _)) if reason == "service-busy"
+        ));
+        assert!(state.actions.lock().unwrap().is_empty());
+    }
     let plan = operation(&proxy, id, "plan", Value::Null).await;
     assert_eq!(
         state.actions.lock().unwrap()[0],

@@ -9,6 +9,10 @@ use std::{
 };
 pub(crate) const EXECUTABLE: &str = "/usr/lib/enzimos-backend/enzimos-system-backend";
 pub trait Provider: Send + Sync + 'static {
+    /// Probe the publisher again when a reviewed plan is submitted.
+    fn check_recovery_idle(&self) -> Result<()> {
+        enzimos_policy::live_update::check_recovery_idle()
+    }
     /// Whether this native provider serves the owner-bound appearance publisher.
     /// Whether this provider serves authenticated disk unlock changes.
     fn disk_unlock_supported(&self) -> bool {
@@ -413,11 +417,12 @@ impl Native {
                     enzimos_policy::live_update::managed()?,
                     "operation-unavailable",
                 )?;
-                // Refuse before admission while other system work holds the lock.
+                self.check_recovery_idle()?;
                 drop(enzimos_policy::operation::lock()?);
                 value!({"mode":"managed"})
             }
             "live-update-apply" => {
+                self.check_recovery_idle()?;
                 drop(enzimos_policy::operation::lock()?);
                 enzimos_policy::live_update::reviewed(enzimos_platform::json::string(
                     &selection["review_sha256"],

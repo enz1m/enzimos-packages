@@ -36,6 +36,15 @@ use std::{
 };
 use wire::{Add, Transaction};
 
+/// Check for recovery publication without holding a lock during approval.
+///
+/// # Errors
+/// Returns busy if the publisher is active or an error if its lock is unsafe.
+pub fn check_recovery_idle() -> Result<()> {
+    drop(space::recovery_lock()?);
+    Ok(())
+}
+
 const LIMIT: usize = 8 * 1024 * 1024;
 const MODE: &str = "/var/lib/enzimos-control/live-update-mode";
 const STATE: &str = "/var/lib/enzimos-control/live-update-v1";

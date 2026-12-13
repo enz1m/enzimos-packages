@@ -262,6 +262,12 @@ impl<P: Provider> Api<P> {
             .unwrap_or("")
             .to_owned();
         let (action, interaction) = request.authorization();
+        if interaction && matches!(operation, "live-update-check" | "live-update-apply") {
+            let provider = Arc::clone(&self.provider);
+            tokio::task::spawn_blocking(move || provider.check_recovery_idle())
+                .await
+                .map_err(|_| Error("service-busy".into()))??;
+        }
         let grant = Arc::new(
             self.authority
                 .authorize(&call.sender, &action, interaction, call.arrived, 150000)
