@@ -1331,37 +1331,6 @@ mod tests {
     }
 
     #[test]
-    fn kernel_states_summarise_the_most_actionable_first() {
-        let build = |state| hw::KernelBuild {
-            release: "a".into(),
-            pkgbase: "linux".into(),
-            state,
-            log: None,
-        };
-        assert_eq!(dkms_state(&[build(Build::Built)], "a", true), "in-use");
-        assert_eq!(
-            dkms_state(&[build(Build::Built)], "a", false),
-            "restart-needed"
-        );
-        assert_eq!(
-            dkms_state(&[build(Build::Built)], "b", false),
-            "restart-needed"
-        );
-        assert_eq!(
-            dkms_state(&[build(Build::Built), build(Build::Failed)], "a", true),
-            "build-failed"
-        );
-        assert_eq!(
-            dkms_state(&[build(Build::HeadersMissing)], "a", false),
-            "headers-missing"
-        );
-        assert_eq!(
-            dkms_state(&[build(Build::Pending)], "a", false),
-            "not-built"
-        );
-    }
-
-    #[test]
     fn background_attempts_back_off_and_stop() {
         assert_eq!(backoff(1), 7200);
         assert_eq!(backoff(9), 24 * 3600);

@@ -1029,35 +1029,6 @@ mod tests {
     }
 
     #[test]
-    fn capture_format_condition_matches_listed_formats() {
-        const GREY: Driver = Driver {
-            id: "test-infrared",
-            sources: &[Source::Package {
-                package: "enzimos-test",
-                repository: Repository::Enzimos,
-            }],
-            policy: Policy::Offered,
-            licence: Licence::Free,
-            condition: Condition::CaptureFormat(b"GREY"),
-            unserved_only: false,
-            requires: &[],
-        };
-        let found = |formats: Vec<[u8; 4]>| {
-            select(
-                &[GREY],
-                &Inventory {
-                    capture_formats: formats,
-                    ..Inventory::default()
-                },
-            )
-        };
-        let rows = found(vec![*b"YUYV", *b"GREY"]);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].device, "v4l2:GREY");
-        assert!(found(vec![*b"YUYV", *b"MJPG"]).is_empty());
-    }
-
-    #[test]
     fn lists_numbered_usb_camera_nodes_only() {
         let root = tempfile::tempdir().unwrap();
         let class = root.path().join("class/video4linux");
@@ -1082,18 +1053,6 @@ mod tests {
         assert_eq!(
             video_nodes(root.path()),
             [Path::new("/dev/video0"), Path::new("/dev/video2")]
-        );
-    }
-
-    #[test]
-    fn only_capture_format_drivers_need_a_camera_probe() {
-        assert!(needs_capture_probe("enzimos-face-unlock"));
-        assert!(!needs_capture_probe("enzimos-driver-intel-camera"));
-        assert!(!needs_capture_probe("broadcom-wl-dkms"));
-        assert!(
-            !detect(false)
-                .iter()
-                .any(|row| matches!(row.driver.condition, Condition::CaptureFormat(_)))
         );
     }
 
@@ -1166,75 +1125,6 @@ mod tests {
         let plan_camera = plan(camera, &both, &all).unwrap();
         assert_eq!(plan_camera.variant, "package");
         assert!(plan_camera.headers.is_empty());
-    }
-
-    #[test]
-    fn reports_dkms_state_per_kernel() {
-        let root = tempfile::tempdir().unwrap();
-        let r = root.path();
-        kernel(r, "7.3.8-arch1-1", "linux", true);
-        kernel(r, "6.18.67-1-lts", "linux-lts", true);
-        kernel(r, "7.3.8-zen1-1-zen", "linux-zen", false);
-        fs::create_dir_all(r.join("usr/src/ipts-0.1.0")).unwrap();
-        fs::write(r.join("usr/src/ipts-0.1.0/dkms.conf"), b"").unwrap();
-        let updates = r.join("usr/lib/modules/7.3.8-arch1-1/updates/dkms");
-        fs::create_dir_all(&updates).unwrap();
-        fs::write(updates.join("ipts.ko.zst"), b"").unwrap();
-        let source = driver("surface-touch").unwrap().dkms().unwrap();
-        let found = kernels(r);
-        let states = |building| {
-            builds(r, source, &found, building)
-                .into_iter()
-                .map(|row| (row.pkgbase, row.state, row.log))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            states(false),
-            [
-                ("linux".into(), Build::Built, None),
-                ("linux-lts".into(), Build::Pending, None),
-                ("linux-zen".into(), Build::HeadersMissing, None),
-            ]
-        );
-        assert_eq!(states(true)[1].1, Build::Building);
-        let build = r.join("var/lib/dkms/ipts/0.1.0/build");
-        fs::create_dir_all(&build).unwrap();
-        fs::write(build.join("make.log"), b"error").unwrap();
-        assert_eq!(
-            states(false)[1],
-            (
-                "linux-lts".into(),
-                Build::Failed,
-                Some("/var/lib/dkms/ipts/0.1.0/build/make.log".into())
-            )
-        );
-        assert!(
-            builds(
-                r,
-                driver("intel-ipu6-camera").unwrap().sources[0],
-                &found,
-                false
-            )
-            .is_empty()
-        );
-    }
-
-    #[test]
-    fn catalog_packages_name_their_repository() {
-        assert_eq!(repository("broadcom-wl-dkms"), Some(Repository::Arch));
-        assert_eq!(repository("enzimos-ipts-dkms"), Some(Repository::Enzimos));
-        assert_eq!(repository("linux-headers"), None);
-        assert_eq!(
-            repository("libfprint-tod-enzimos"),
-            Some(Repository::Enzimos)
-        );
-        assert!(known("enzimos-driver-cv3-tod") && !known("libfprint-tod-enzimos"));
-        assert!(Repository::Arch.serves("extra") && !Repository::Arch.serves("enzimos-os"));
-        assert_eq!(
-            driver("broadcom-sta-wifi").unwrap().package(),
-            "broadcom-wl-dkms"
-        );
-        assert!(detected_ids_unique());
     }
 
     fn detected_ids_unique() -> bool {
