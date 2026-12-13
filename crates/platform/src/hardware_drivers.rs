@@ -1126,10 +1126,4 @@ mod tests {
         assert_eq!(plan_camera.variant, "package");
         assert!(plan_camera.headers.is_empty());
     }
-
-    fn detected_ids_unique() -> bool {
-        let mut ids = DRIVERS.iter().map(|d| d.id).collect::<Vec<_>>();
-        ids.sort_unstable();
-        ids.windows(2).all(|pair| pair[0] != pair[1])
-    }
 }
