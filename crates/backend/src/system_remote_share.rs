@@ -33,9 +33,9 @@ impl<P: Provider> Api<P> {
                 &call.sender,
                 // A test only checks the share; its prompt says so.
                 if request["action"] == "test" {
-                    "org.enzimos.system.backup-remote-check"
+                    "dev.enzim.system.backup-remote-check"
                 } else {
-                    "org.enzimos.system.backup-setup"
+                    "dev.enzim.system.backup-setup"
                 },
                 enzimos_platform::json::boolean(&request["allow_interaction"])?,
                 call.arrived,
@@ -83,7 +83,7 @@ impl<P: Provider> Api<P> {
             .authority
             .authorize(
                 &call.sender,
-                "org.enzimos.system.query",
+                "dev.enzim.system.query",
                 false,
                 Instant::now(),
                 10000,

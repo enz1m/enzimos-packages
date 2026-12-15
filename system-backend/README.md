@@ -1,6 +1,6 @@
 # Authenticated system backend
 
-The `enzimos-system-backend` binary provides `org.enzimos.System1` on the system
+The `enzimos-system-backend` binary provides `dev.enzim.System1` on the system
 bus. This directory supplies activation, polkit policy and an Arch package recipe.
 The activation package and unit are named `enzimos-system-backend`.
 Install it alongside the matching `enzimos-rust-packages-v2` runtime. Package

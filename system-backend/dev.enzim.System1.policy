@@ -3,7 +3,7 @@
 <!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN" "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
 <policyconfig>
   <vendor>enzimOS</vendor>
-  <action id="org.enzimos.system.light-bar">
+  <action id="dev.enzim.system.light-bar">
     <description>Change the Googlebook lid light bar</description>
     <message>Allow the active local session to control the lid light bar.</message>
     <defaults>
@@ -12,7 +12,7 @@
       <allow_active>yes</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.disk-unlock">
+  <action id="dev.enzim.system.disk-unlock">
     <description>Change how the enzimOS disk unlocks</description>
     <message>Authenticate as an administrator to change disk unlock.</message>
     <defaults>
@@ -21,7 +21,7 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.login-appearance">
+  <action id="dev.enzim.system.login-appearance">
     <description>Publish your selected login appearance for the sign-in screen</description>
     <description xml:lang="es">Publicar la apariencia elegida para la pantalla de inicio de sesión</description>
     <message>Authenticate to publish or clear your public sign-in appearance and image.</message>
@@ -32,7 +32,7 @@
       <allow_active>auth_self</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.home-history-create">
+  <action id="dev.enzim.system.home-history-create">
     <description>Create a local home-history snapshot</description>
     <description xml:lang="es">Crear una instantánea del historial de la carpeta personal</description>
     <message>The active local session can create a home-history snapshot.</message>
@@ -43,7 +43,7 @@
       <allow_active>yes</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.backup-create">
+  <action id="dev.enzim.system.backup-create">
     <description>Create an encrypted backup at the configured destination</description>
     <description xml:lang="es">Crear una copia cifrada en el destino configurado</description>
     <message>The active local session can start an encrypted backup at the configured destination.</message>
@@ -54,7 +54,7 @@
       <allow_active>yes</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.recovery-preparation-retry">
+  <action id="dev.enzim.system.recovery-preparation-retry">
     <description>Retry recovery preparation</description>
     <message>Administrator authentication is required to retry recovery preparation.</message>
     <defaults>
@@ -63,7 +63,7 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.update-recovery">
+  <action id="dev.enzim.system.update-recovery">
     <description>Discard an interrupted system update</description>
     <message>Administrator authentication is required to clean up an interrupted system update.</message>
     <defaults>
@@ -72,7 +72,7 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.recovery-prepare">
+  <action id="dev.enzim.system.recovery-prepare">
     <description>Prepare a recovery plan from a recorded source</description>
     <description xml:lang="es">Preparar un plan de recuperación desde un origen registrado</description>
     <message>Administrator authentication is required to prepare this recovery plan.</message>
@@ -83,7 +83,7 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.update-apply">
+  <action id="dev.enzim.system.update-apply">
     <description>Apply the admitted local system update</description>
     <description xml:lang="es">Aplicar la actualización local del sistema autorizada</description>
     <message>Administrator authentication is required to install this system update.</message>
@@ -94,7 +94,7 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.delivery-cancel">
+  <action id="dev.enzim.system.delivery-cancel">
     <description>Cancel an unused administrator-approved file delivery grant</description>
     <description xml:lang="es">Cancelar una autorización de entrega de archivos aprobada y sin usar</description>
     <message>Administrator authentication is required to manage this lifecycle receipt.</message>
@@ -105,7 +105,7 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.credential-review">
+  <action id="dev.enzim.system.credential-review">
     <description>Review an interrupted recovery-password enrollment</description>
     <description xml:lang="es">Revisar un registro interrumpido de contraseña de recuperación</description>
     <message>Administrator authentication is required to manage this lifecycle receipt.</message>
@@ -116,7 +116,7 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.credential-complete">
+  <action id="dev.enzim.system.credential-complete">
     <description>Complete a verified recovery-password enrollment receipt</description>
     <description xml:lang="es">Completar el registro verificado de una contraseña de recuperación</description>
     <message>Administrator authentication is required to manage this lifecycle receipt.</message>
@@ -127,7 +127,7 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.boot-retire">
+  <action id="dev.enzim.system.boot-retire">
     <description>Retire an old reviewed boot generation (its root subvolume is kept)</description>
     <description xml:lang="es">Retirar una generación de arranque revisada y antigua (se conserva su subvolumen raíz)</description>
     <message>Administrator authentication is required to change system lifecycle state.</message>
@@ -138,7 +138,7 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.rotation-review">
+  <action id="dev.enzim.system.rotation-review">
     <description>Review a backup repository compromise rotation</description>
     <description xml:lang="es">Revisar la rotación de un repositorio de copias comprometido</description>
     <message>Administrator authentication is required to change system lifecycle state.</message>
@@ -149,7 +149,7 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.rotation-advance">
+  <action id="dev.enzim.system.rotation-advance">
     <description>Advance a reviewed backup repository compromise rotation</description>
     <description xml:lang="es">Continuar la rotación revisada de un repositorio de copias comprometido</description>
     <message>Administrator authentication is required to change system lifecycle state.</message>
@@ -160,7 +160,7 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.root-retire-prepare">
+  <action id="dev.enzim.system.root-retire-prepare">
     <description>Prepare offline retirement of an unused fallback root</description>
     <description xml:lang="es">Preparar la retirada sin conexión de un sistema raíz de reserva sin usar</description>
     <message>Administrator authentication is required to change system lifecycle state.</message>
@@ -171,7 +171,7 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.root-retire-stage">
+  <action id="dev.enzim.system.root-retire-stage">
     <description>Stage the offline root-retirement coordinator as the next boot</description>
     <description xml:lang="es">Preparar el coordinador de retirada del sistema raíz para el próximo arranque</description>
     <message>Administrator authentication is required to change system lifecycle state.</message>
@@ -182,7 +182,7 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.root-retire-finish">
+  <action id="dev.enzim.system.root-retire-finish">
     <description>Finish an offline root retirement after the coordinator ran</description>
     <description xml:lang="es">Finalizar la retirada del sistema raíz después de ejecutar el coordinador</description>
     <message>Administrator authentication is required to change system lifecycle state.</message>
@@ -193,7 +193,7 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.remote-rotation-review">
+  <action id="dev.enzim.system.remote-rotation-review">
     <description>Review a remote backup replica compromise rotation</description>
     <description xml:lang="es">Revisar la rotación de una réplica remota de copias comprometida</description>
     <message>Administrator authentication is required to change system lifecycle state.</message>
@@ -204,7 +204,7 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.remote-rotation-advance">
+  <action id="dev.enzim.system.remote-rotation-advance">
     <description>Advance a reviewed remote backup replica compromise rotation</description>
     <description xml:lang="es">Continuar la rotación revisada de una réplica remota comprometida</description>
     <message>Administrator authentication is required to change system lifecycle state.</message>
@@ -215,7 +215,7 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.recovery-run-stage">
+  <action id="dev.enzim.system.recovery-run-stage">
     <description>Stage a loader-started independent recovery run as the next boot</description>
     <description xml:lang="es">Preparar una recuperación independiente iniciada por el cargador para el próximo arranque</description>
     <message>Administrator authentication is required to change system lifecycle state.</message>
@@ -226,7 +226,7 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.recovery-run-finish">
+  <action id="dev.enzim.system.recovery-run-finish">
     <description>Finish an independent recovery run after the restored boot</description>
     <description xml:lang="es">Finalizar la recuperación independiente tras arrancar el sistema restaurado</description>
     <message>Administrator authentication is required to change system lifecycle state.</message>
@@ -237,7 +237,7 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.file-restore-export">
+  <action id="dev.enzim.system.file-restore-export">
     <description>Export one backed-up home file to private administrator staging</description>
     <description xml:lang="es">Exportar un archivo personal de una copia a un área privada de administrador</description>
     <message>Administrator authentication is required to restore files from backups.</message>
@@ -248,7 +248,7 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.file-restore-grant">
+  <action id="dev.enzim.system.file-restore-grant">
     <description>Grant a privately exported backup file to a current local account</description>
     <description xml:lang="es">Autorizar la entrega de un archivo exportado de una copia a una cuenta local actual</description>
     <message>Administrator authentication is required to restore files from backups.</message>
@@ -259,7 +259,7 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.file-restore-deliver">
+  <action id="dev.enzim.system.file-restore-deliver">
     <description>Deliver a granted backup file as a new private file in the recipient home</description>
     <description xml:lang="es">Entregar el archivo autorizado como una copia privada nueva en la carpeta del destinatario</description>
     <message>Administrator authentication is required to restore files from backups.</message>
@@ -270,7 +270,7 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.remote-replicate">
+  <action id="dev.enzim.system.remote-replicate">
     <description>Copy a local recovery point to the pinned remote backup destination</description>
     <description xml:lang="es">Copiar un punto de recuperación local al destino remoto de copias fijado</description>
     <message>Administrator authentication is required to change backup destinations.</message>
@@ -281,7 +281,7 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.remote-retrieve">
+  <action id="dev.enzim.system.remote-retrieve">
     <description>Retrieve a recovery point from the pinned remote backup destination</description>
     <description xml:lang="es">Obtener un punto de recuperación del destino remoto de copias fijado</description>
     <message>Administrator authentication is required to restore files from backups.</message>
@@ -292,7 +292,7 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.tree-restore-export">
+  <action id="dev.enzim.system.tree-restore-export">
     <description>Export one backed-up home directory tree as a private archive</description>
     <description xml:lang="es">Exportar un árbol de carpetas personales de una copia como archivo privado</description>
     <message>Administrator authentication is required to restore files from backups.</message>
@@ -303,7 +303,7 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.query">
+  <action id="dev.enzim.system.query">
     <description>Read enzimOS system status (versions, generations, history, backup and network trust state)</description>
     <description xml:lang="es">Leer el estado de enzimOS (versiones, generaciones, historial, copias y confianza de red)</description>
     <message>Reading system status is limited to the active local session.</message>
@@ -314,7 +314,7 @@
       <allow_active>yes</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.network-trust-set">
+  <action id="dev.enzim.system.network-trust-set">
     <description>Mark a network as trusted or untrusted (local discovery allowed only on trusted networks)</description>
     <description xml:lang="es">Marcar una red como de confianza o no (solo se permite la detección local en redes de confianza)</description>
     <message>Administrator authentication is required to change which networks are trusted.</message>
@@ -325,7 +325,7 @@
       <allow_active>auth_admin_keep</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.home-history-set">
+  <action id="dev.enzim.system.home-history-set">
     <description>Pause or resume automatic home history</description>
     <description xml:lang="es">Pausar o reanudar el historial personal automático</description>
     <message>Administrator authentication is required to change system history and backup settings.</message>
@@ -336,7 +336,7 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.backup-schedule-set">
+  <action id="dev.enzim.system.backup-schedule-set">
     <description>Turn the automatic backup schedule on or off</description>
     <description xml:lang="es">Activar o desactivar las copias de seguridad programadas</description>
     <message>Administrator authentication is required to change system history and backup settings.</message>
@@ -347,7 +347,7 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.battery-action-set">
+  <action id="dev.enzim.system.battery-action-set">
     <description>Change the critical battery action for the next boot</description>
     <description xml:lang="es">Cambiar la acción de batería crítica para el próximo arranque</description>
     <message>Administrator authentication is required to change critical battery protection.</message>
@@ -358,7 +358,7 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.own-file-restore">
+  <action id="dev.enzim.system.own-file-restore">
     <description>Restore one backed-up file to your current home</description>
     <description xml:lang="es">Restaurar un archivo de una copia en tu carpeta personal actual</description>
     <message>Administrator authentication is required to restore this file as a new private copy.</message>
@@ -369,42 +369,42 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.home-retention-set">
+  <action id="dev.enzim.system.home-retention-set">
     <description>Change home snapshot retention</description>
     <description xml:lang="es">Cambiar la conservación de instantáneas personales</description>
     <message>Administrator authentication is required to change future retention. Existing history will not be removed now.</message>
     <message xml:lang="es">Se requiere autenticación de administrador para cambiar la conservación futura. No se eliminará el historial existente ahora.</message>
     <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
   </action>
-  <action id="org.enzimos.system.backup-retention-set">
+  <action id="dev.enzim.system.backup-retention-set">
     <description>Change encrypted backup retention</description>
     <description xml:lang="es">Cambiar la conservación de copias cifradas</description>
     <message>Administrator authentication is required to change future retention. Existing history will not be removed now.</message>
     <message xml:lang="es">Se requiere autenticación de administrador para cambiar la conservación futura. No se eliminará el historial existente ahora.</message>
     <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
   </action>
-  <action id="org.enzimos.system.backup-setup">
+  <action id="dev.enzim.system.backup-setup">
     <description>Set up an encrypted backup repository on the reviewed drive</description>
     <description xml:lang="es">Configurar un repositorio de copias cifradas en la unidad revisada</description>
     <message>Administrator authentication is required to configure this backup destination.</message>
     <message xml:lang="es">Se requiere autenticación de administrador para configurar este destino de copias de seguridad.</message>
     <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
   </action>
-  <action id="org.enzimos.system.backup-remote-check">
+  <action id="dev.enzim.system.backup-remote-check">
     <description>Check the network share for encrypted backups</description>
     <description xml:lang="es">Comprobar el recurso de red de las copias cifradas</description>
     <message>Administrator authentication is required to check the network share used for backups.</message>
     <message xml:lang="es">Se requiere autenticación de administrador para comprobar el recurso de red de las copias de seguridad.</message>
     <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
   </action>
-  <action id="org.enzimos.system.backup-export">
+  <action id="dev.enzim.system.backup-export">
     <description>Export the encrypted backup recovery password</description>
     <description xml:lang="es">Exportar la contraseña de recuperación de las copias cifradas</description>
     <message>Administrator authentication is required to export this backup recovery password.</message>
     <message xml:lang="es">Se requiere autenticación de administrador para exportar esta contraseña de recuperación de copias.</message>
     <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
   </action>
-  <action id="org.enzimos.system.backup-confirm-copy">
+  <action id="dev.enzim.system.backup-confirm-copy">
     <description>Confirm an independent backup recovery copy</description>
     <description xml:lang="es">Confirmar una copia independiente de la contraseña de recuperación</description>
     <message>Administrator authentication is required to confirm that you saved this backup recovery password outside this computer.</message>
@@ -415,71 +415,71 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
-  <action id="org.enzimos.system.memory-policy-set">
+  <action id="dev.enzim.system.memory-policy-set">
     <description>Change memory exhaustion protection</description>
     <description xml:lang="es">Cambiar la protección contra agotamiento de memoria</description>
     <message>Administrator authentication is required to change memory protection</message>
     <message xml:lang="es">Se requiere autenticación de administrador para cambiar la protección de memoria</message>
     <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
   </action>
-  <action id="org.enzimos.system.tmp-storage-set">
+  <action id="dev.enzim.system.tmp-storage-set">
     <description>Change temporary file storage</description>
     <description xml:lang="es">Cambiar el almacenamiento de archivos temporales</description>
     <message>Administrator authentication is required to change temporary file storage</message>
     <message xml:lang="es">Se requiere autenticación de administrador para cambiar el almacenamiento de archivos temporales</message>
     <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
   </action>
-  <action id="org.enzimos.system.live-update-check">
+  <action id="dev.enzim.system.live-update-check">
     <description>Check for system updates</description>
     <message>Checking for system updates requires a local session.</message>
     <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>yes</allow_active></defaults>
   </action>
-  <action id="org.enzimos.system.live-update-apply">
+  <action id="dev.enzim.system.live-update-apply">
     <description>Install system updates</description>
     <message>Authenticate as an administrator to install system updates.</message>
     <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
   </action>
-  <action id="org.enzimos.system.live-restore-try">
+  <action id="dev.enzim.system.live-restore-try">
     <description>Start a restore point once</description>
     <message>Authenticate as an administrator to start a saved version of the system once.</message>
     <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
   </action>
-  <action id="org.enzimos.system.live-restore-keep">
+  <action id="dev.enzim.system.live-restore-keep">
     <description>Go back to a restore point</description>
     <message>Authenticate as an administrator to go back to a saved version of the system.</message>
     <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
   </action>
-  <action id="org.enzimos.system.live-restore-confirm">
+  <action id="dev.enzim.system.live-restore-confirm">
     <description>Keep the restored system</description>
     <message>Authenticate as an administrator to keep the restored version of the system.</message>
     <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
   </action>
-  <action id="org.enzimos.system.live-update-repair">
+  <action id="dev.enzim.system.live-update-repair">
     <description>Repair an interrupted update</description>
     <message>Authenticate as an administrator to repair an interrupted system update.</message>
     <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
   </action>
-  <action id="org.enzimos.system.live-restore-prune">
+  <action id="dev.enzim.system.live-restore-prune">
     <description>Remove older restore points</description>
     <message>Authenticate as an administrator to remove older restore points.</message>
     <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
   </action>
-  <action id="org.enzimos.system.live-adopt">
+  <action id="dev.enzim.system.live-adopt">
     <description>Switch to live system updates</description>
     <message>Authenticate as an administrator to switch this system to live updates with dated restore points.</message>
     <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
   </action>
-  <action id="org.enzimos.system.ai-component-change">
+  <action id="dev.enzim.system.ai-component-change">
     <description>Change AI acceleration components</description>
     <message>Authenticate as an administrator to install or remove an AI acceleration component.</message>
     <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
   </action>
-  <action id="org.enzimos.system.hardware-driver-change">
+  <action id="dev.enzim.system.hardware-driver-change">
     <description>Change hardware drivers</description>
     <message>Authenticate as an administrator to install or remove a hardware driver.</message>
     <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>
   </action>
-  <action id="org.enzimos.system.hardware-driver-rebuild">
+  <action id="dev.enzim.system.hardware-driver-rebuild">
     <description>Build a hardware driver again</description>
     <message>Authenticate as an administrator to build a hardware driver for an installed kernel.</message>
     <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults>

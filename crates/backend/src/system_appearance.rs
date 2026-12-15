@@ -30,7 +30,7 @@ impl<P: Provider> Api<P> {
             .authority
             .authorize(
                 &call.sender,
-                "org.enzimos.system.login-appearance",
+                "dev.enzim.system.login-appearance",
                 request["allow_interaction"].as_bool().unwrap_or(false),
                 call.arrived,
                 150000,

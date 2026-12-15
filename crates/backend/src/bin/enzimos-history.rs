@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! enzimOS home history: previous versions service and maintenance commands.
 //!
-//! - no arguments: the D-Bus activated `org.enzimos.History1` service
+//! - no arguments: the D-Bus activated `dev.enzim.History1` service
 //! - `guard`: before a new snapshot, make room by removing the oldest home
 //!   history snapshots; exits 1 (skip the snapshot) when there is still no room.
 //!   While the operation lock is held it removes nothing and records no room

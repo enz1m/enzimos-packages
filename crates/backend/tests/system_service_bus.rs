@@ -185,7 +185,7 @@ async fn exact_frames_descriptor_lifetime_redaction_and_owned_work_idle_gate() {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     match proxy.call::<_, _, String>("Operation", &"{}").await {
         Err(zbus::Error::MethodError(name, Some(message), _)) => {
-            assert_eq!(name.as_str(), "org.enzimos.System1.Refused");
+            assert_eq!(name.as_str(), "dev.enzim.System1.Refused");
             assert_eq!(
                 message,
                 "internal-result-unknown-do-not-retry-automatically"

@@ -3,9 +3,9 @@
 use enzimos_platform::{Error, Result, json, require};
 use serde_json::Value;
 /// Well-known bus name of the system service.
-pub const BUS: &str = "org.enzimos.System1";
+pub const BUS: &str = "dev.enzim.System1";
 /// Object path of the system service.
-pub const PATH: &str = "/org/enzimos/System1";
+pub const PATH: &str = "/dev/enzim/System1";
 pub(crate) const MAX_REQUEST: usize = 4096;
 /// Operation names in their stable wire order.
 pub const OPERATIONS: [&str; 44] = enzimos_platform::system_contract::OPERATIONS;
@@ -349,13 +349,13 @@ impl Operation {
     pub fn authorization(&self) -> (String, bool) {
         if self.action == "submit" {
             (
-                format!("org.enzimos.system.{}", self.operation),
+                format!("dev.enzim.system.{}", self.operation),
                 self.body["allow_interaction"]
                     .as_bool()
                     .expect("submit requests are parsed with a Boolean allow_interaction"),
             )
         } else {
-            ("org.enzimos.system.query".into(), false)
+            ("dev.enzim.system.query".into(), false)
         }
     }
 }

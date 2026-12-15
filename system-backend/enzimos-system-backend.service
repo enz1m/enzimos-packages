@@ -6,7 +6,7 @@ Requires=dbus.service polkit.service
 
 [Service]
 Type=dbus
-BusName=org.enzimos.System1
+BusName=dev.enzim.System1
 ExecStart=/usr/lib/enzimos-backend/enzimos-system-backend
 User=root
 Group=root

@@ -21,7 +21,7 @@ use zbus::{MatchRule, MessageStream, message::Type, zvariant::OwnedFd};
 
 const DMI: &str = "/sys/class/dmi/id";
 const EC: &str = "/sys/class/chromeos/cros_ec/lightbar";
-const ACTION: &str = "org.enzimos.system.light-bar";
+const ACTION: &str = "dev.enzim.system.light-bar";
 const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(150);
 const LEASE: Duration = Duration::from_secs(10);
 

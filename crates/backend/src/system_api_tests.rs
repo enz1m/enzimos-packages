@@ -113,18 +113,18 @@ impl Policy {
         assert!(sender.starts_with(':'));
         assert!(matches!(
             action,
-            "org.enzimos.system.query"
-                | "org.enzimos.system.home-history-set"
-                | "org.enzimos.system.home-history-create"
-                | "org.enzimos.system.backup-setup"
-                | "org.enzimos.system.backup-remote-check"
-                | "org.enzimos.system.backup-export"
-                | "org.enzimos.system.backup-confirm-copy"
-                | "org.enzimos.system.light-bar"
+            "dev.enzim.system.query"
+                | "dev.enzim.system.home-history-set"
+                | "dev.enzim.system.home-history-create"
+                | "dev.enzim.system.backup-setup"
+                | "dev.enzim.system.backup-remote-check"
+                | "dev.enzim.system.backup-export"
+                | "dev.enzim.system.backup-confirm-copy"
+                | "dev.enzim.system.light-bar"
         ));
         assert!(details.is_empty() && flags <= 1 && !id.is_empty());
         self.0.actions.lock().unwrap().push((action.into(), flags));
-        if action == "org.enzimos.system.light-bar" && self.0.hold_light_bar.load(Ordering::SeqCst)
+        if action == "dev.enzim.system.light-bar" && self.0.hold_light_bar.load(Ordering::SeqCst)
         {
             self.0.light_bar_entered.store(true, Ordering::SeqCst);
             tokio::time::timeout(Duration::from_secs(2), async {
@@ -136,7 +136,7 @@ impl Policy {
             .unwrap();
             return (false, false, HashMap::new());
         }
-        if action == "org.enzimos.system.backup-setup" {
+        if action == "dev.enzim.system.backup-setup" {
             self.0.setup_approval_entered.store(true, Ordering::SeqCst);
             let deadline = Instant::now() + Duration::from_secs(5);
             while self.0.hold_setup.load(Ordering::SeqCst) {
@@ -634,7 +634,7 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
     let peer = approval_authority
         .authorize(
             sender,
-            "org.enzimos.system.query",
+            "dev.enzim.system.query",
             false,
             Instant::now(),
             10000,
@@ -754,7 +754,7 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
     let plan = operation(&proxy, id, "plan", Value::Null).await;
     assert_eq!(
         state.actions.lock().unwrap()[0],
-        ("org.enzimos.system.query".into(), 0)
+        ("dev.enzim.system.query".into(), 0)
     );
     operation(&proxy, id, "submit", plan["plan_sha256"].clone()).await;
     assert_eq!(terminal(&proxy, id).await["state"], "completed");
@@ -763,7 +763,7 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
             .actions
             .lock()
             .unwrap()
-            .contains(&("org.enzimos.system.home-history-set".into(), 1))
+            .contains(&("dev.enzim.system.home-history-set".into(), 1))
     );
     assert_eq!(
         operation(&proxy, id, "submit", plan["plan_sha256"].clone()).await["state"],
@@ -844,7 +844,7 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
             .actions
             .lock()
             .unwrap()
-            .contains(&("org.enzimos.system.backup-setup".into(), 1))
+            .contains(&("dev.enzim.system.backup-setup".into(), 1))
     );
     let history_id = "99999999999999999999999999999999";
     let history_request = |action: &str| {
@@ -894,7 +894,7 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
     );
     assert_eq!(
         state.actions.lock().unwrap()[0],
-        ("org.enzimos.system.backup-export".into(), 1)
+        ("dev.enzim.system.backup-export".into(), 1)
     );
     let confirm = |ticket: &str| {
         json!({"schema":1,"allow_interaction":false,"ticket":ticket,"assertion":"saved-outside-this-computer"}).to_string()
@@ -915,7 +915,7 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
             .actions
             .lock()
             .unwrap()
-            .contains(&("org.enzimos.system.backup-confirm-copy".into(), 0))
+            .contains(&("dev.enzim.system.backup-confirm-copy".into(), 0))
     );
     assert!(
         proxy
@@ -971,7 +971,7 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
     );
     assert_eq!(
         state.actions.lock().unwrap()[0],
-        ("org.enzimos.system.backup-setup".into(), 1)
+        ("dev.enzim.system.backup-setup".into(), 1)
     );
     let plain = std::fs::File::open("/dev/null").unwrap();
     let refused = proxy
@@ -1017,7 +1017,7 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
             .actions
             .lock()
             .unwrap()
-            .contains(&("org.enzimos.system.backup-remote-check".into(), 0)),
+            .contains(&("dev.enzim.system.backup-remote-check".into(), 0)),
         "a test asks to check the share, not to configure it"
     );
     assert_eq!(provider.shares.load(Ordering::SeqCst), 2);

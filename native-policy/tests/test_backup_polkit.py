@@ -9,12 +9,12 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 class BackupPolicyTest(unittest.TestCase):
     def test_only_active_local_sessions_can_trigger_existing_backup_jobs(self):
         for path, actions in {
-            'system-backend/org.enzimos.System1.policy': (
-                'org.enzimos.system.home-history-create',
-                'org.enzimos.system.backup-create',
+            'system-backend/dev.enzim.System1.policy': (
+                'dev.enzim.system.home-history-create',
+                'dev.enzim.system.backup-create',
             ),
-            'native-policy/root/usr/share/polkit-1/actions/org.enzimos.history.policy': (
-                'org.enzimos.history.backup-now',
+            'native-policy/root/usr/share/polkit-1/actions/dev.enzim.history.policy': (
+                'dev.enzim.history.backup-now',
             ),
         }.items():
             policy = ET.parse(ROOT / path)

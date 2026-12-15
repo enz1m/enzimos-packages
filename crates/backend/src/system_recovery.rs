@@ -27,9 +27,9 @@ impl<P: Provider> Api<P> {
         let request = wire::recovery(call.body.as_deref().unwrap_or("").as_bytes(), confirm)?;
         require(self.provider.backup_supported(), "operation-unavailable")?;
         let action = if confirm {
-            "org.enzimos.system.backup-confirm-copy"
+            "dev.enzim.system.backup-confirm-copy"
         } else {
-            "org.enzimos.system.backup-export"
+            "dev.enzim.system.backup-export"
         };
         let grant = self
             .authority
@@ -82,7 +82,7 @@ impl<P: Provider> Api<P> {
             .authority
             .authorize(
                 &call.sender,
-                "org.enzimos.system.query",
+                "dev.enzim.system.query",
                 false,
                 Instant::now(),
                 10000,

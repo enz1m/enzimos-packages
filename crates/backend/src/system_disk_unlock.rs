@@ -35,7 +35,7 @@ impl<P: Provider> Api<P> {
             .authority
             .authorize(
                 &call.sender,
-                "org.enzimos.system.disk-unlock",
+                "dev.enzim.system.disk-unlock",
                 json::boolean(&request["allow_interaction"])?,
                 call.arrived,
                 150000,

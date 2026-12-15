@@ -1,5 +1,5 @@
 [D-BUS Service]
-Name=org.enzimos.UserSwitch1
+Name=dev.enzim.UserSwitch1
 Exec=/usr/bin/false
 User=root
 SystemdService=enzimos-user-switch.service

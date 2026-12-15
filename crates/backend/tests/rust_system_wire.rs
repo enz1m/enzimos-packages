@@ -188,7 +188,7 @@ fn driver_changes_accept_only_catalog_drivers_and_require_submit_authority() {
         let decoded = wire::Operation::decode(&json::canonical(&submit).unwrap()).unwrap();
         assert_eq!(
             decoded.authorization(),
-            (format!("org.enzimos.system.{operation}"), true),
+            (format!("dev.enzim.system.{operation}"), true),
         );
     }
 }
@@ -208,6 +208,6 @@ fn ai_changes_accept_only_catalog_packages_and_require_submit_authority() {
     let operation = wire::Operation::decode(&json::canonical(&submit).unwrap()).unwrap();
     assert_eq!(
         operation.authorization(),
-        ("org.enzimos.system.ai-component-change".into(), true),
+        ("dev.enzim.system.ai-component-change".into(), true),
     );
 }

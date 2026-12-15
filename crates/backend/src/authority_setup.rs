@@ -3,7 +3,7 @@
 use super::{Authority, Peer, refused};
 use enzimos_platform::{Result, peer_lifetime::PeerLifetime, require};
 use std::time::{Duration, Instant};
-pub(crate) const ACTION: &str = "org.enzimos.system.backup-setup";
+pub(crate) const ACTION: &str = "dev.enzim.system.backup-setup";
 pub(crate) struct SetupApproval {
     sender: String,
     peer: Peer,
@@ -51,7 +51,7 @@ impl SetupApproval {
         let fresh = authority
             .authorize(
                 &self.sender,
-                "org.enzimos.system.query",
+                "dev.enzim.system.query",
                 false,
                 Instant::now(),
                 10000,

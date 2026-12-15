@@ -7,7 +7,7 @@ Runtime and shell integration qualification remain separate capability flags.
 
 The caller must be an active local graphical user. System1 derives the UID from
 the original system-bus sender, requires fresh polkit `auth_self` authorization
-(`org.enzimos.system.login-appearance`, no retained authorization), and rechecks
+(`dev.enzim.system.login-appearance`, no retained authorization), and rechecks
 the session and account immediately before publication. No supplied UID or path
 is accepted. A visible UI must explain that selected appearance/image becomes
 public before sending `public_consent: true`.

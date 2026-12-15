@@ -243,7 +243,7 @@ impl<P: Provider> Api<P> {
             "login_appearance":{"method":"LoginAppearance(sh)->s","available":self.provider.login_appearance_supported(),"public_opt_in":true,"runtime_qualified":false,"ui_qualified":false},
             "backup_recovery":{"schema":1,"export":"BackupRecoveryExport(s)->sh","confirm":"BackupRecoveryConfirm(s)->s","runtime_qualified":false,"ui_qualified":false,"physical_copy_verified":false,"automatic_backup_enabled":false},
             "backup_remote_share":{"schema":1,"setup":"BackupRemoteShareSetup(sah)->s","control":"BackupRemoteShare(s)->s",
-                "actions":["test","remove"],"authorization":"org.enzimos.system.backup-setup","sealed_input_only":true,
+                "actions":["test","remove"],"authorization":"dev.enzim.system.backup-setup","sealed_input_only":true,
                 "available":self.provider.backup_supported(),"runtime_qualified":false,"ui_qualified":false},
             "backup_create":{"schema":1,"destinations":["drive","share"],"status_field":"primary",
                 "share_only":"without a backup drive, backup-create and the schedule write the full backup into the ready NAS share",
@@ -327,7 +327,7 @@ impl<P: Provider> Api<P> {
                     let fresh = tokio::task::block_in_place(|| {
                         runtime.block_on(authority.authorize(
                             &sender,
-                            "org.enzimos.system.query",
+                            "dev.enzim.system.query",
                             false,
                             Instant::now(),
                             10000,
@@ -368,7 +368,7 @@ impl<P: Provider> Api<P> {
             .authority
             .authorize(
                 &call.sender,
-                "org.enzimos.system.query",
+                "dev.enzim.system.query",
                 false,
                 call.arrived,
                 150000,
@@ -405,7 +405,7 @@ impl<P: Provider> Api<P> {
             .authority
             .authorize(
                 &call.sender,
-                "org.enzimos.system.query",
+                "dev.enzim.system.query",
                 false,
                 call.arrived,
                 150000,
@@ -432,7 +432,7 @@ impl<P: Provider> Api<P> {
             .authority
             .authorize(
                 &call.sender,
-                "org.enzimos.system.home-history-create",
+                "dev.enzim.system.home-history-create",
                 enzimos_platform::json::boolean(&request["allow_interaction"])?,
                 call.arrived,
                 150000,
@@ -454,7 +454,7 @@ impl<P: Provider> Api<P> {
             let mut commit = || {
                 require(active.load(Ordering::Acquire),"sender-disconnected")?;
                 runtime.block_on(authority.recheck(&grant))?;
-                let fresh = runtime.block_on(authority.authorize(&call.sender,"org.enzimos.system.query",false,Instant::now(),10000))?;
+                let fresh = runtime.block_on(authority.authorize(&call.sender,"dev.enzim.system.query",false,Instant::now(),10000))?;
                 require(fresh.peer == grant.peer,"not-authorized")?;
                 runtime.block_on(authority.recheck(&grant))
             };

@@ -160,7 +160,7 @@ Policy actions for unshipped interfaces do not implement those capabilities.
 
 ## User switching provider
 
-`org.enzimos.UserSwitch1` is system D-Bus activated and exits after idle. It exposes
+`dev.enzim.UserSwitch1` is system D-Bus activated and exits after idle. It exposes
 `OpenGreeter()` and `ActivateExisting(session_id)`. Calls are serialized without a
 queue, have a shared 20 second deadline, and accept only logind verified local
 seat0 callers. Opening requires an active, locked graphical user session. Returning

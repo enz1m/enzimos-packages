@@ -426,7 +426,7 @@ impl Authority {
     ) -> Result<Grant> {
         require(
             (1000..=150000).contains(&valid_for_ms)
-                && action.starts_with("org.enzimos.")
+                && action.starts_with("dev.enzim.")
                 && action.len() <= 128
                 && action
                     .bytes()

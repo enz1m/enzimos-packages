@@ -14,8 +14,8 @@ use zbus::{
     names::{BusName, UniqueName},
     zvariant::{OwnedObjectPath, OwnedValue},
 };
-const NAME: &str = "org.enzimos.UserSwitch1";
-const PATH: &str = "/org/enzimos/UserSwitch1";
+const NAME: &str = "dev.enzim.UserSwitch1";
+const PATH: &str = "/dev/enzim/UserSwitch1";
 const LOGIN: &str = "org.freedesktop.login1";
 const SYSTEMD: &str = "org.freedesktop.systemd1";
 fn unavailable() -> Error {
@@ -477,11 +477,11 @@ async fn reply(c: &Connection, m: &Message, result: Result<()>) -> Result<()> {
                 | "No more sessions can be opened" => error.0.as_str(),
                 _ => "Unavailable",
             };
-            bounded(c.reply_error(&m.header(), "org.enzimos.UserSwitch1.Refused", &public)).await
+            bounded(c.reply_error(&m.header(), "dev.enzim.UserSwitch1.Refused", &public)).await
         }
     }
 }
-const XML: &str = "<node><interface name='org.enzimos.UserSwitch1'><method name='OpenGreeter'/><method name='ActivateExisting'><arg name='session_id' type='s' direction='in'/></method></interface><interface name='org.freedesktop.DBus.Introspectable'><method name='Introspect'><arg type='s' direction='out'/></method></interface><interface name='org.freedesktop.DBus.Peer'><method name='Ping'/></interface></node>";
+const XML: &str = "<node><interface name='dev.enzim.UserSwitch1'><method name='OpenGreeter'/><method name='ActivateExisting'><arg name='session_id' type='s' direction='in'/></method></interface><interface name='org.freedesktop.DBus.Introspectable'><method name='Introspect'><arg type='s' direction='out'/></method></interface><interface name='org.freedesktop.DBus.Peer'><method name='Ping'/></interface></node>";
 async fn standard(connection: &Connection, message: &Message) -> Result<bool> {
     let h = message.header();
     if h.path().is_none_or(|p| p.as_str() != PATH) {

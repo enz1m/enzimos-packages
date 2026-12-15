@@ -13,7 +13,7 @@ start)
     powerprofilesctl list 2>/dev/null | grep -Eq '^[* ] performance:' || exit 0
     systemd-run --user --quiet --collect --unit="$unit" \
         powerprofilesctl launch --profile performance --reason GameMode \
-        --appid org.enzimos.GameMode -- sleep infinity || true ;;
+        --appid dev.enzim.GameMode -- sleep infinity || true ;;
 end)
     systemctl --user --quiet stop "$unit" 2>/dev/null || true ;;
 esac

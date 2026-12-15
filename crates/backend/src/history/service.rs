@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! `org.enzimos.History1` on the system bus: D-Bus activated, root, exits when
+//! `dev.enzim.History1` on the system bus: D-Bus activated, root, exits when
 //! idle. Reads need an active, local, unlocked session; removing files from
 //! history asks for the person's own password every time (so nothing running
 //! as them can quietly erase their history); the free-space floor needs an
@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use zbus::{fdo, message::Header, zvariant::OwnedFd};
 
 /// Bus name and object path.
-pub(crate) const NAME: &str = "org.enzimos.History1";
-const PATH: &str = "/org/enzimos/History1";
+pub(crate) const NAME: &str = "dev.enzim.History1";
+const PATH: &str = "/dev/enzim/History1";
 const IDLE: Duration = Duration::from_secs(60);
 const MEASURE_UNIT: &str = "enzimos-history-measure.service";
 const BACKUP_UNIT: &str = "enzimos-backup-now.service";
@@ -113,7 +113,7 @@ async fn start_unit(unit: &str) -> fdo::Result<()> {
     Ok(())
 }
 
-#[zbus::interface(name = "org.enzimos.History1")]
+#[zbus::interface(name = "dev.enzim.History1")]
 impl History {
     /// Home history snapshots holding the caller's home: (number, time).
     async fn snapshots(&self, #[zbus(header)] header: Header<'_>) -> fdo::Result<Vec<(u32, i64)>> {
@@ -258,7 +258,7 @@ impl History {
             .iter()
             .map(|p| relative(&owner, p))
             .collect::<fdo::Result<_>>()?;
-        let owner = self.approved(&header, "org.enzimos.history.forget").await?;
+        let owner = self.approved(&header, "dev.enzim.history.forget").await?;
         let busy = Busy::new(&self.busy);
         let store = self.store.clone();
         let last = Arc::clone(&self.last);
@@ -338,7 +338,7 @@ impl History {
 
     /// Start a backup now: to the backup drive, or to the NAS share without one.
     async fn back_up_now(&self, #[zbus(header)] header: Header<'_>) -> fdo::Result<()> {
-        self.approved(&header, "org.enzimos.history.backup-now")
+        self.approved(&header, "dev.enzim.history.backup-now")
             .await?;
         if destination::primary().is_none() {
             return Err(fdo::Error::Failed("no-backup-drive".into()));
@@ -358,7 +358,7 @@ impl History {
         #[zbus(header)] header: Header<'_>,
         percent: u32,
     ) -> fdo::Result<()> {
-        self.approved(&header, "org.enzimos.history.settings")
+        self.approved(&header, "dev.enzim.history.settings")
             .await?;
         self.store.set_free_percent(percent).map_err(failed)
     }

@@ -31,7 +31,7 @@ impl<P: Provider> Api<P> {
             .authority
             .authorize(
                 &call.sender,
-                "org.enzimos.system.query",
+                "dev.enzim.system.query",
                 false,
                 call.arrived,
                 150000,

@@ -11,7 +11,7 @@ written in Rust. Package hooks and boot integration also use shell scripts.
   filesystem guards, pinned process execution, publication and restic helpers.
 - `crates/policy` — `enzimos-policy` (Root policy CLI) plus the
   recovery image, recovery run, media authentication and media rescue entry points.
-- `crates/backend` — `enzimos-system-backend` (org.enzimos.System1),
+- `crates/backend` — `enzimos-system-backend` (dev.enzim.System1),
   `enzimos-backup-worker`, `enzimos-secret-validator`, `enzimos-user-switch` and
   `enzimos-history`.
 - `packaging/rust/` — the `enzimos-rust-packages-v2` runtime package that carries

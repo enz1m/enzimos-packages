@@ -195,7 +195,7 @@ async fn reply(connection: &Connection, message: &Message, result: Result<Reply>
         Err(error) => {
             bounded(connection.reply_error(
                 &message.header(),
-                "org.enzimos.System1.Refused",
+                "dev.enzim.System1.Refused",
                 &wire::public_failure(&error),
             ))
             .await
