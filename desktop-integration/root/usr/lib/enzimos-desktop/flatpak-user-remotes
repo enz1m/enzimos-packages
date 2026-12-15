@@ -34,7 +34,7 @@ failed=0
 system=$("$flatpak" remotes --system --columns=name,url) || exit 1
 user=$("$flatpak" remotes --user --show-disabled --columns=name,url) || exit 1
 for entry in flathub,https://dl.flathub.org/repo/,org.flathub.Stable \
-    enzimos,https://flatpak.enzim.dev/repo/,org.enzimos.Apps; do
+    enzimos,https://flatpak.enzim.dev/repo/,dev.enzim.Apps; do
     IFS=, read -r name url collection <<END
 $entry
 END

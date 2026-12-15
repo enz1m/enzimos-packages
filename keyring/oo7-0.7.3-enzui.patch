@@ -1107,7 +1107,7 @@ index bf41987..b4601bb 100644
      Keep = 1,
  }
  
-+pub(crate) const ENZUI_PROMPTER: &str = "dev.enzui.SecretPrompter";
++pub(crate) const ENZUI_PROMPTER: &str = "dev.enzim.SecretPrompter";
 +
 +fn names_enzui(desktops: &str) -> bool {
 +    desktops.split(':').any(|desktop| desktop.eq_ignore_ascii_case("enzUI"))
@@ -1220,8 +1220,8 @@ index bf41987..b4601bb 100644
  }
  
 +#[zbus::proxy(
-+    default_service = "dev.enzui.SecretPrompter",
-+    interface = "dev.enzui.SecretPrompter1",
++    default_service = "dev.enzim.SecretPrompter",
++    interface = "dev.enzim.SecretPrompter1",
 +    default_path = "/SecretPrompter"
 +)]
 +pub trait EnzuiPrompter {

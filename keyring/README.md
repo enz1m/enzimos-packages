@@ -33,7 +33,7 @@ helper unlocks the keyrings with the old password and the module sends the
 change to the starting daemon, which applies it once its collections are
 loaded.
 
-The patch sends every graphical prompt to `dev.enzui.SecretPrompter` when the
+The patch sends every graphical prompt to `dev.enzim.SecretPrompter` when the
 account's desktop is enzUI and the prompt service is installed. It recognises
 enzUI from `XDG_CURRENT_DESKTOP`, from the user manager's environment or from an
 active `enzui-session.target`. In enzUI the native helper handles the password
@@ -52,6 +52,6 @@ source with `oo7-0.7.3-enzui.patch` applied and
 source archive and patch. A build without the patch silently falls back to the
 GNOME prompter and leaves the login keyring locked: its PAM module no longer
 starts the daemon, so the password from sign-in expires after 120 seconds. The
-image builder therefore requires `dev.enzui.SecretPrompter1` in `oo7-daemon`
+image builder therefore requires `dev.enzim.SecretPrompter1` in `oo7-daemon`
 and `oo7-daemon.service` in `pam_oo7.so`. Install the package in a disposable
 VM for login and migration tests.

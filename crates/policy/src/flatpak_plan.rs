@@ -9,7 +9,7 @@ pub const COLLECTION: &str = "org.flathub.Stable";
 /// URL of the Flathub repository.
 pub const URL: &str = "https://dl.flathub.org/repo/";
 /// The enzimOS repository's OSTree collection.
-pub(crate) const ENZIMOS_COLLECTION: &str = "org.enzimos.Apps";
+pub(crate) const ENZIMOS_COLLECTION: &str = "dev.enzim.Apps";
 /// Public update URL for apps installed from the offline media.
 pub(crate) const ENZIMOS_URL: &str = "https://flatpak.enzim.dev/repo/";
 /// The enzimOS repository signing key (OpenPGP v4 fingerprint).
