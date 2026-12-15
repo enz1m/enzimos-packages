@@ -104,10 +104,10 @@ mod tests {
     #[test]
     fn only_the_victims_account_gets_bounded_metadata() {
         let mut row = json!({"__MONOTONIC_TIMESTAMP":"45","_SYSTEMD_UNIT":"earlyoom.service",
-            "MESSAGE":"sending SIGTERM to process 56 uid 1000 \"mail-app\": oom_score 900, cmdline \"private\""});
+            "MESSAGE":"sending SIGTERM to process 56 uid 1000 \"enzim-mail\": oom_score 900, cmdline \"private\""});
         assert_eq!(
             parse(&row, 1000),
-            Some(json!({"kind":"closed","time":45,"pid":56,"name":"mail-app","group":""}))
+            Some(json!({"kind":"closed","time":45,"pid":56,"name":"enzim-mail","group":""}))
         );
         assert!(parse(&row, 1001).is_none());
         row["_SYSTEMD_UNIT"] = json!("other.service");
