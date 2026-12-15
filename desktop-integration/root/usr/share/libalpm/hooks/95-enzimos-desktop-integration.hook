@@ -5,7 +5,7 @@ Operation = Upgrade
 Type = Package
 Target = oo7
 Target = greetd
-Target = enzimos-greetd
+Target = greetd-enzimos
 Target = enzimos-native-runtime
 
 [Action]

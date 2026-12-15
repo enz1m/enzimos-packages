@@ -5,8 +5,8 @@ Target = broadcom-wl
 Target = broadcom-wl-dkms
 Target = enzimos-driver-cv3-tod
 Target = enzimos-driver-intel-camera
-Target = enzimos-face-unlock
-Target = enzimos-ipts-dkms
+Target = howdy-enzimos
+Target = enzimos-driver-ipts
 
 [Action]
 Description = Recording hardware driver changes...

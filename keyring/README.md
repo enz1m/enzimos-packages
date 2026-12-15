@@ -1,6 +1,6 @@
 # System credential storage
 
-`enzimos-keyring` packages oo7 0.7.3, its PAM module and login helper, CLI,
+`oo7-enzimos` packages oo7 0.7.3, its PAM module and login helper, CLI,
 and Secret portal backend. Native applications use `org.freedesktop.secrets`.
 Flatpaks can use the Secret portal. The package replaces GNOME Keyring on the
 enzimOS image and conflicts with a second oo7 provider.

@@ -421,7 +421,7 @@ impl Environment {
         };
         json!({
             "backend": self.backend.name(),
-            "supported": supported && Path::new("/usr/lib/enzimos-keyring/tpm-login-credential-v5").is_file(),
+            "supported": supported && Path::new("/usr/lib/oo7-enzimos/tpm-login-credential-v5").is_file(),
             "enabled": matches!(preference.as_slice(), b"waiting" | b"sealed"),
             "sealed": preference == b"sealed",
         })

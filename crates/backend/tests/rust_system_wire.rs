@@ -37,8 +37,8 @@ fn selection(schema: u64) -> Value {
         31 => v!({"automatic":true,"last":3,"daily":14,"weekly":8,"monthly":12,"yearly":2}),
         32 => v!({"mode":"balanced","risk_acknowledged":false}),
         44 => v!({"package":"enzimos-openvino-npu","change":"install"}),
-        45 => v!({"package":"enzimos-ipts-dkms","change":"install"}),
-        46 => v!({"package":"enzimos-ipts-dkms","kernel":"7.3.8-arch1-1"}),
+        45 => v!({"package":"enzimos-driver-ipts","change":"install"}),
+        46 => v!({"package":"enzimos-driver-ipts","kernel":"7.3.8-arch1-1"}),
         _ => Value::Null,
     }
 }

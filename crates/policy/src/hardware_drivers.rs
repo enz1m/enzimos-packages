@@ -1233,9 +1233,9 @@ mod tests {
     fn cameras_are_queried_only_once_face_unlock_is_installed_or_published() {
         let none = BTreeMap::new();
         assert!(!capture_probe(&none, &|_| false));
-        assert!(!capture_probe(&none, &|name| name != "enzimos-face-unlock"));
-        assert!(capture_probe(&none, &|name| name == "enzimos-face-unlock"));
-        let installed = BTreeMap::from([("enzimos-face-unlock".to_owned(), "3.5.0-1".to_owned())]);
+        assert!(!capture_probe(&none, &|name| name != "howdy-enzimos"));
+        assert!(capture_probe(&none, &|name| name == "howdy-enzimos"));
+        let installed = BTreeMap::from([("howdy-enzimos".to_owned(), "3.5.0-1".to_owned())]);
         assert!(capture_probe(&installed, &|_| false));
     }
 
@@ -1298,17 +1298,17 @@ mod tests {
         ];
         fixture
             .versions
-            .insert("enzimos-ipts-dkms".into(), "0.1.0-3".into());
+            .insert("enzimos-driver-ipts".into(), "0.1.0-3".into());
         fixture
             .origins
-            .insert("enzimos-ipts-dkms".into(), value!("hardware"));
+            .insert("enzimos-driver-ipts".into(), value!("hardware"));
         let row = fixture.row("surface-touch", r).unwrap();
         assert_eq!(row["variant"], "dkms");
         assert_eq!(row["state"], "headers-missing");
         assert_eq!(row["headers_needed"], value!(["linux-zen-headers"]));
         assert_eq!(
             background_work(std::slice::from_ref(&row)),
-            [("enzimos-ipts-dkms".to_owned(), "headers")]
+            [("enzimos-driver-ipts".to_owned(), "headers")]
         );
         assert_eq!(row["kernels"][0]["state"], "built");
 
@@ -1378,16 +1378,16 @@ mod tests {
             ("broadcom-wl-dkms".into(), vec!["linux-headers".into()])
         );
         let installed = value!({
-            "installed_package": "enzimos-ipts-dkms",
+            "installed_package": "enzimos-driver-ipts",
             "headers_needed": ["linux-zen-headers"],
             "removal_headers": ["linux-headers"],
         });
-        let headers = value!({"package":"enzimos-ipts-dkms","change":"headers"});
+        let headers = value!({"package":"enzimos-driver-ipts","change":"headers"});
         assert_eq!(
             target(&headers, &installed).unwrap().1,
             ["linux-zen-headers"]
         );
-        let remove = value!({"package":"enzimos-ipts-dkms","change":"remove"});
+        let remove = value!({"package":"enzimos-driver-ipts","change":"remove"});
         assert_eq!(target(&remove, &installed).unwrap().1, ["linux-headers"]);
         assert!(target(&value!({"change":"upgrade"}), &installed).is_err());
     }

@@ -251,7 +251,7 @@ pub const DRIVERS: &[Driver] = &[
     Driver {
         id: "surface-touch",
         sources: &[Source::Dkms {
-            package: "enzimos-ipts-dkms",
+            package: "enzimos-driver-ipts",
             repository: Repository::Enzimos,
             name: "ipts",
             module: "ipts",
@@ -280,7 +280,7 @@ pub const DRIVERS: &[Driver] = &[
     Driver {
         id: "face-unlock",
         sources: &[Source::Package {
-            package: "enzimos-face-unlock",
+            package: "howdy-enzimos",
             repository: Repository::Enzimos,
         }],
         policy: Policy::Offered,
@@ -1008,7 +1008,8 @@ mod tests {
                 assert_eq!(driver.licence, Licence::Free, "{}", driver.id);
             }
             for source in driver.sources {
-                let ours = source.package().starts_with("enzimos-");
+                let package = source.package();
+                let ours = package.starts_with("enzimos-") || package.ends_with("-enzimos");
                 assert_eq!(
                     ours,
                     source.repository() == Repository::Enzimos,

@@ -210,7 +210,7 @@ fn sign_external(
         };
         // The installer builds IPTS itself and expects it; a live update signs what DKMS
         // built, so a module that failed to build for one kernel never blocks publication.
-        if !include_dkms && installed("enzimos-ipts-dkms") {
+        if !include_dkms && installed("enzimos-driver-ipts") {
             dkms.insert("ipts".into());
         }
         if !dkms.is_empty() {
