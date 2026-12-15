@@ -17,8 +17,8 @@ use std::{
     path::Path,
     time::Duration,
 };
-pub(crate) const CONFIG: &str = "/usr/lib/enzimos-native/recovery-rust-mkinitcpio.conf";
-pub(crate) const HOOK: &str = "/usr/lib/initcpio/install/enzimos-rust-recovery";
+pub(crate) const CONFIG: &str = "/usr/lib/enzimos-native/recovery-image-mkinitcpio.conf";
+pub(crate) const HOOK: &str = "/usr/lib/initcpio/install/enzimos-recovery-image";
 pub(crate) const DESCRIPTOR: &str = "usr/lib/enzimos-native/recovery-image.json";
 const TOOLS: &[&str] = &[
     "cryptsetup",

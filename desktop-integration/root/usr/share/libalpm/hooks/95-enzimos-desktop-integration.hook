@@ -6,8 +6,7 @@ Type = Package
 Target = oo7
 Target = greetd
 Target = enzimos-greetd
-Target = enzimos-rust-packages
-Target = enzimos-rust-packages-v2
+Target = enzimos-native-runtime
 
 [Action]
 Description = Restore enzimOS PAM login and keyring integration

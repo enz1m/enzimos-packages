@@ -7,7 +7,6 @@ Operation = Upgrade
 Type = Package
 Target = filesystem
 Target = enzimos-native-policy
-Target = enzimos-native-policy-v2
 
 [Action]
 Description = Keeping the enzimOS system identity (os-release)...

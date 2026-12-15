@@ -11,18 +11,14 @@ import stat
 import sys
 from tempfile import NamedTemporaryFile
 
-REPLACEMENTS = {
-    'enzimos-desktop-runtime': 'enzimos-desktop-runtime-v2',
-    'enzimos-native-policy': 'enzimos-native-policy-v2',
-}
 PACKAGE = re.compile(r'(removed|installed|upgraded) ([\w.-]+) \(([\w.+:-]+)(?: -> ([\w.+:-]+))?\)')
 LOCK = '/etc/pam.d/enzui-lock'
 PUBLIC = '/etc/firewalld/zones/public.xml'
 SECURITY_DEFAULTS = {
-    'enzimos-desktop-runtime-v2': (
+    'enzimos-desktop-runtime': (
         LOCK, '838dfef3c9e83384df2bb3ad9d25723490bc722e68b5659d1f546b60fd93888c',
     ),
-    'enzimos-native-policy-v2': (
+    'enzimos-native-policy': (
         PUBLIC, '7bcd913858b8fafa6c0bf609297d1358c3ec178c16160798fcdeda4b4cc5de3a',
     ),
 }
@@ -54,9 +50,9 @@ def latest_transaction(log):
             removed, installed, backups = current
             if (package := PACKAGE.fullmatch(message)) is not None:
                 action, name, version, upgraded = package.groups()
-                if action == 'removed' and name in REPLACEMENTS:
+                if action == 'removed':
                     removed.add(name)
-                elif action in ('installed', 'upgraded') and name in SECURITY_DEFAULTS:
+                elif action in ('installed', 'upgraded'):
                     installed[name] = upgraded or version
             elif (saved := SAVED.fullmatch(message)) is not None:
                 path, backup = saved.groups()
@@ -71,6 +67,12 @@ def default_digests(files):
             for line in section.splitlines()[1:]:
                 path, digest = line.split('\t', 1)
                 yield '/' + path, digest
+
+
+def replaced_names(desc):
+    for section in desc.read_text().split('\n\n'):
+        if section.startswith('%REPLACES%\n'):
+            yield from (re.split('[<>=]', line, maxsplit=1)[0] for line in section.splitlines()[1:])
 
 
 def regular_root_file(path):
@@ -99,12 +101,14 @@ def retain(root):
         return
     removed, installed, backups = transaction
     database = root/'var/lib/pacman/local'
-    for old in sorted(removed):
-        new = REPLACEMENTS[old]
-        if new not in installed:
-            continue
-        files = database/f'{new}-{installed[new]}'/'files'
-        for name, digest in default_digests(files):
+    renamed = []
+    for new, version in sorted(installed.items()):
+        entry = database/f'{new}-{version}'
+        if (entry/'desc').is_file() and not removed.isdisjoint(replaced_names(entry/'desc')):
+            renamed.append(entry)
+    # A renamed package keeps the administrator's version of its configuration.
+    for entry in renamed:
+        for name, digest in default_digests(entry/'files'):
             if name not in backups or not name.startswith('/etc/'):
                 continue
             path = root/name[1:]
@@ -122,6 +126,8 @@ def retain(root):
             print(f'Kept {name} and saved the package default as {next_default}.', flush=True)
 
     for package, version in installed.items():
+        if package not in SECURITY_DEFAULTS:
+            continue
         name, prior_digest = SECURITY_DEFAULTS[package]
         recorded = dict(default_digests(database/f'{package}-{version}'/'files'))
         if name in recorded:

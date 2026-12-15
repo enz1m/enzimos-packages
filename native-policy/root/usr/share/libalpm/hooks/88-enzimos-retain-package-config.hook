@@ -3,8 +3,8 @@ Type = Package
 Operation = Install
 Operation = Upgrade
 Target = filesystem
-Target = enzimos-desktop-runtime-v2
-Target = enzimos-native-policy-v2
+Target = enzimos-desktop-runtime
+Target = enzimos-native-policy
 Target = sane
 
 [Action]

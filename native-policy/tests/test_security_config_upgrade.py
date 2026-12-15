@@ -123,7 +123,7 @@ class SecurityConfigUpgradeTest(unittest.TestCase):
         replacement = LOCK_DEFAULT.replace(b'auth       include', b'auth       substack')
         keyring = NAMESPACE['KEYRING']
         self.assertEqual(
-            self.upgrade('enzimos-desktop-runtime-v2', NAMESPACE['LOCK'],
+            self.upgrade('enzimos-desktop-runtime', NAMESPACE['LOCK'],
                          LOCK_DEFAULT + keyring, replacement),
             replacement + keyring,
         )
@@ -131,7 +131,7 @@ class SecurityConfigUpgradeTest(unittest.TestCase):
     def test_custom_lock_configuration_is_retained(self):
         customized = LOCK_DEFAULT + NAMESPACE['KEYRING'].replace(b' auto_start', b'')
         self.assertEqual(
-            self.upgrade('enzimos-desktop-runtime-v2', NAMESPACE['LOCK'],
+            self.upgrade('enzimos-desktop-runtime', NAMESPACE['LOCK'],
                          customized, LOCK_DEFAULT),
             customized,
         )
@@ -139,7 +139,7 @@ class SecurityConfigUpgradeTest(unittest.TestCase):
     def test_changed_public_default_replaces_only_a_stock_zone(self):
         replacement = PUBLIC_DEFAULT.replace(b'<short>Public</short>', b'<short>Default</short>')
         self.assertEqual(
-            self.upgrade('enzimos-native-policy-v2', NAMESPACE['PUBLIC'],
+            self.upgrade('enzimos-native-policy', NAMESPACE['PUBLIC'],
                          PUBLIC_DEFAULT, replacement),
             replacement,
         )
@@ -147,7 +147,30 @@ class SecurityConfigUpgradeTest(unittest.TestCase):
     def test_admin_firewall_exception_is_retained(self):
         customized = PUBLIC_DEFAULT.replace(b'</zone>', b'<service name="ssh"/></zone>')
         self.assertEqual(
-            self.upgrade('enzimos-native-policy-v2', NAMESPACE['PUBLIC'],
+            self.upgrade('enzimos-native-policy', NAMESPACE['PUBLIC'],
                          customized, PUBLIC_DEFAULT),
             customized,
         )
+
+    def test_renamed_package_keeps_the_administrator_file(self):
+        path = self.root / 'etc/firewalld/zones/public.xml'
+        path.parent.mkdir(parents=True)
+        path.write_bytes(PUBLIC_DEFAULT)
+        path.with_name('public.xml.pacsave').write_bytes(b'<zone>administrator</zone>\n')
+        database = self.root / 'var/lib/pacman/local/enzimos-native-policy-0.1.0-2'
+        database.mkdir(parents=True)
+        digest = md5(PUBLIC_DEFAULT, usedforsecurity=False).hexdigest()
+        (database / 'files').write_text(f'%BACKUP%\netc/firewalld/zones/public.xml\t{digest}\n')
+        (database / 'desc').write_text('%NAME%\nenzimos-native-policy\n\n%REPLACES%\nold-policy\n\n')
+        self.log.write_text(
+            ' [ALPM] transaction started\n'
+            ' [ALPM] warning: /etc/firewalld/zones/public.xml saved as '
+            '/etc/firewalld/zones/public.xml.pacsave\n'
+            ' [ALPM] removed old-policy (0.1.0-1)\n'
+            ' [ALPM] installed enzimos-native-policy (0.1.0-2)\n'
+            ' [ALPM] transaction completed\n'
+        )
+        NAMESPACE['retain'](self.root)
+        self.assertEqual(path.read_bytes(), b'<zone>administrator</zone>\n')
+        self.assertEqual(path.with_name('public.xml.pacnew').read_bytes(), PUBLIC_DEFAULT)
+        self.assertFalse(path.with_name('public.xml.pacsave').exists())

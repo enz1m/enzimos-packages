@@ -317,7 +317,7 @@ mod tests {
         let kernel = value!({"boot_id":"this","phase":"applied","result":"applied-restart",
             "packages":[{"name":"linux","affected":5}],"removals":[]});
         let desktop = value!({"boot_id":"this","phase":"applied","result":"applied-sign-out",
-            "applied_seconds":10,"packages":[{"name":"enzui-desktop","affected":3}],"removals":[]});
+            "applied_seconds":10,"packages":[{"name":"enzimos-desktop-runtime","affected":3}],"removals":[]});
         let earlier = value!({"boot_id":"old","phase":"applied","result":"applied-restart",
             "packages":[{"name":"linux","affected":4}],"removals":[]});
         assert_eq!(activation(&[earlier.clone()], &boot), Value::Null);

@@ -5,7 +5,7 @@
 # Build the managed pacman package from a checkout of Arch's pacman packaging
 # repository at the release tag the adapter targets. The package keeps Arch's
 # name and version with a ".4" release suffix and provides enzimos-live-alpm,
-# which enzimos-rust-packages requires, so a stock pacman cannot replace it.
+# which enzimos-native-runtime requires, so a stock pacman cannot replace it.
 set -euo pipefail
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 arch=$(realpath -- "${1:?Arch pacman packaging checkout}")

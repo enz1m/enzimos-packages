@@ -5,11 +5,7 @@ pkgrel=1
 pkgdesc='D-Bus activation and authorization policy for the enzimOS System1 backend'
 arch=('any')
 license=('MIT')
-# Retire the old activation package and satisfy dependencies during the upgrade.
-provides=("enzimos-backend-prototype=$pkgver-$pkgrel")
-conflicts=('enzimos-backend-prototype')
-replaces=('enzimos-backend-prototype')
-depends=('enzimos-native-policy=@NATIVE_POLICY_VERSION@' 'enzimos-rust-packages=@RUST_RUNTIME_VERSION@' 'polkit' 'dbus-broker-units')
+depends=('enzimos-native-policy=@NATIVE_POLICY_VERSION@' 'enzimos-native-runtime=@RUST_RUNTIME_VERSION@' 'polkit' 'dbus-broker-units')
 source=('policy.tar' 'LICENSE')
 sha256sums=('@POLICY_SHA256@' '@LICENSE_SHA256@')
 install=native-policy.install

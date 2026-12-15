@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "component": "packages",
-  "package_name": "enzimos-rust-packages-v2",
+  "package_name": "enzimos-native-runtime",
   "version": "0.2.1",
   "architecture": "x86_64",
   "profile": "rust-candidate",
@@ -50,12 +50,12 @@
       "target": "usr/lib/enzimos-native/recovery-pacman.conf",
       "mode": 420
     },
-    "packaging/rust/root/usr/lib/enzimos-native/recovery-rust-mkinitcpio.conf": {
-      "target": "usr/lib/enzimos-native/recovery-rust-mkinitcpio.conf",
+    "packaging/rust/root/usr/lib/enzimos-native/recovery-image-mkinitcpio.conf": {
+      "target": "usr/lib/enzimos-native/recovery-image-mkinitcpio.conf",
       "mode": 420
     },
-    "packaging/rust/root/usr/lib/initcpio/install/enzimos-rust-recovery": {
-      "target": "usr/lib/initcpio/install/enzimos-rust-recovery",
+    "packaging/rust/root/usr/lib/initcpio/install/enzimos-recovery-image": {
+      "target": "usr/lib/initcpio/install/enzimos-recovery-image",
       "mode": 493
     },
     "packaging/rust/root/usr/lib/enzimos-native/restic-points.conf": {
