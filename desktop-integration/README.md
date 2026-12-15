@@ -103,7 +103,7 @@ available. Scanner discovery and access depend on the device and connection.
   stops it on logout. It is not globally
   enabled by the installer and never runs on the greeter/recovery screen.
 - `enzimos-flatpak-user-remotes.service` runs once per account at its first
-  login. It adds the per-user `flathub` and `enzimos` remotes that the installer
+  login. It adds the per-user `flathub` and `enzim` remotes that the installer
   creates for the first account, but only for catalogues the system installation
   already uses at their published addresses, from the system's own descriptors.
   It never changes an existing user remote, skips a catalogue the user already

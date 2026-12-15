@@ -41,7 +41,7 @@ impl Source {
     pub fn name(self) -> &'static str {
         match self {
             Self::Flathub => "flathub",
-            Self::Enzimos => "enzimos",
+            Self::Enzimos => "enzim",
         }
     }
     /// The reviewed remote address.
@@ -61,7 +61,7 @@ impl Source {
     fn title(self) -> &'static str {
         match self {
             Self::Flathub => "Flathub",
-            Self::Enzimos => "enzimOS Apps",
+            Self::Enzimos => "enzim Apps",
         }
     }
     /// Flathub's key is whatever its published definition carries; the enzimOS key is pinned.

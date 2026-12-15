@@ -1,6 +1,6 @@
 [Flatpak Repo]
-Title=enzimOS Apps
-Comment=Apps from the enzimOS project
+Title=enzim Apps
+Comment=Apps from the enzim project
 Url=https://flatpak.enzim.dev/repo/
 CollectionID=dev.enzim.Apps
 DefaultBranch=stable
