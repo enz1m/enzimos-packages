@@ -4,7 +4,7 @@ use enzimos_platform::{Error, Result, files, json, require, stream_copy};
 use serde_json::{Value, json as value};
 use std::{collections::BTreeMap, fs, os::unix::fs::MetadataExt, path::Path, time::Duration};
 
-pub(crate) const SETTINGS: &str = "usr/lib/enzui/bin/enzimos-settings";
+pub(crate) const SETTINGS: &str = "usr/lib/enzimos-desktop/bin/enzimos-settings";
 const BRIDGE_SETTINGS: &str = "/usr/lib/enzimos-migration/enzimos-settings";
 const ASSETS: &str = "/usr/share/enzimos/migration.json";
 const MIRRORS: &str = "/usr/share/enzimos/migration-mirrorlist";

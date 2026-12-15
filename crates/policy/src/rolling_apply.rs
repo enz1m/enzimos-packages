@@ -1421,7 +1421,7 @@ mod tests {
     fn migration_records_bind_all_paths_without_embedding_them() {
         let mut review = value!({"source":"migration","status":"available","adoption":{
             "overwrite": (0..610).map(|i| format!("usr/share/enzimos/legacy/{i}")).collect::<Vec<_>>(),
-            "preserve":{"etc/pam.d/enzui-lock":"reviewed"},
+            "preserve":{"etc/pam.d/enzimos-lock":"reviewed"},
         }});
         let binding = review_binding(&review).unwrap();
         assert!(json::canonical(&review).unwrap().len() > 8192);
@@ -1431,7 +1431,7 @@ mod tests {
             plan_review_digest(&observation).unwrap(),
             review_digest(&review).unwrap()
         );
-        review["adoption"]["preserve"]["etc/pam.d/enzui-lock"] = value!("changed");
+        review["adoption"]["preserve"]["etc/pam.d/enzimos-lock"] = value!("changed");
         assert_ne!(binding, review_binding(&review).unwrap());
     }
 

@@ -161,7 +161,7 @@ pub fn publish(
         let id = body["appearance"]["background"]["id"]
             .as_str()
             .ok_or_else(|| Error("login-appearance-invalid".into()))?;
-        let root = Path::new("/usr/share/enzui/enzwall/scenes").join(id);
+        let root = Path::new("/usr/share/enzimos-desktop/enzwall/scenes").join(id);
         let folder = files::directory(&root, Some(0))?;
         let scene = files::open_relative(&folder, Path::new("scene.toml"))?;
         let m = scene.metadata()?;

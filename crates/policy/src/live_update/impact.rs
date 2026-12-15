@@ -13,8 +13,8 @@ use std::{
 };
 
 const SESSION_PREFIXES: &[&str] = &[
-    "usr/lib/enzui/",
-    "usr/share/enzui/",
+    "usr/lib/enzimos-desktop/",
+    "usr/share/enzimos-desktop/",
     "usr/lib/xdg-desktop-portal",
     "usr/lib/dri/",
     "usr/lib/enzimos-ai/",
@@ -363,7 +363,7 @@ mod tests {
     fn runtime_with_unchanged_boot_files_needs_sign_out() {
         let hook = "usr/lib/initcpio/install/enzimos-recovery-mode";
         let config = "usr/lib/modules-load.d/30-controller.conf";
-        let shell = "usr/lib/enzui/bin/enzimos-shell";
+        let shell = "usr/lib/enzimos-desktop/bin/enzimos-shell";
         assert_activation(
             &[(hook, b"hook"), (config, b"config"), (shell, b"old")],
             &[(hook, b"hook"), (config, b"config"), (shell, b"new")],
@@ -374,7 +374,7 @@ mod tests {
     #[test]
     fn runtime_with_a_changed_hook_needs_restart() {
         let hook = "usr/lib/initcpio/install/enzimos-recovery-mode";
-        let shell = "usr/lib/enzui/bin/enzimos-shell";
+        let shell = "usr/lib/enzimos-desktop/bin/enzimos-shell";
         assert_activation(
             &[(hook, b"before"), (shell, b"old")],
             &[(hook, b"after"), (shell, b"new")],

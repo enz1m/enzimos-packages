@@ -34,7 +34,7 @@ pub fn pam(body: &str, service: &str) -> Result<String> {
             "session optional pam_oo7.so auto_start",
             "password optional pam_oo7.so",
         ],
-        "enzui-lock" => &[
+        "enzimos-lock" => &[
             "auth optional pam_oo7.so",
             "session optional pam_oo7.so auto_start",
         ],
@@ -395,7 +395,7 @@ fn configure_mode(root: &Path, everyday: bool, keyring_only: bool) -> Result<Val
             "etc/pam.d/sddm",
             "etc/pam.d/gdm-password",
             "etc/pam.d/login",
-            "etc/pam.d/enzui-lock",
+            "etc/pam.d/enzimos-lock",
             "etc/pam.d/passwd",
         ]
     } else if everyday {
@@ -408,7 +408,7 @@ fn configure_mode(root: &Path, everyday: bool, keyring_only: bool) -> Result<Val
     } else {
         &[
             "etc/pam.d/greetd",
-            "etc/pam.d/enzui-lock",
+            "etc/pam.d/enzimos-lock",
             "etc/pam.d/passwd",
             "etc/environment",
         ]
@@ -770,7 +770,7 @@ mod runtime_tests {
         ] {
             std::fs::create_dir_all(t.path().join(dir)).unwrap();
         }
-        for name in ["greetd", "enzui-lock", "passwd"] {
+        for name in ["greetd", "enzimos-lock", "passwd"] {
             let body = if name == "passwd" {
                 "password include system-auth\n"
             } else {
@@ -787,10 +787,10 @@ mod runtime_tests {
         let greetd = std::fs::read_to_string(t.path().join("etc/pam.d/greetd")).unwrap();
         assert!(greetd.contains("password include system-local-login"));
         assert_eq!(greetd.matches("pam_oo7.so").count(), 3);
-        let lock = std::fs::read_to_string(t.path().join("etc/pam.d/enzui-lock")).unwrap();
+        let lock = std::fs::read_to_string(t.path().join("etc/pam.d/enzimos-lock")).unwrap();
         assert!(lock.contains("session optional pam_oo7.so auto_start"));
         let old_lock = lock.replace("pam_oo7.so auto_start", "pam_oo7.so");
-        assert_eq!(pam(&old_lock, "enzui-lock").unwrap(), lock);
+        assert_eq!(pam(&old_lock, "enzimos-lock").unwrap(), lock);
         assert_eq!(first["provider"], "oo7");
         let old = "auth include system-local-login\n# BEGIN enzimOS desktop integration\nauth optional pam_gnome_keyring.so\n# END enzimOS desktop integration\n";
         let migrated = pam(old, "greetd").unwrap();

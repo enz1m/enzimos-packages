@@ -45,7 +45,7 @@ never a font file; weights are integers 1–1000. Unknown fields are refused.
 The second argument is an anonymous memfd belonging to that same user, mode
 0600, link count zero, with WRITE/GROW/SHRINK/SEAL seals. Its file offset is
 irrelevant. It is empty for `default`, or for `{"kind":"scene","id":"ID"}`.
-Scene IDs are simple names beneath root-owned `/usr/share/enzui/enzwall/scenes`;
+Scene IDs are simple names beneath root-owned `/usr/share/enzimos-desktop/enzwall/scenes`;
 the selected directory and bounded `scene.toml` must be protected system files.
 No user package publication, executable, plugin, shader or source path is supported.
 

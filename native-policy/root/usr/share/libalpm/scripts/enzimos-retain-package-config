@@ -12,7 +12,7 @@ import sys
 from tempfile import NamedTemporaryFile
 
 PACKAGE = re.compile(r'(removed|installed|upgraded) ([\w.-]+) \(([\w.+:-]+)(?: -> ([\w.+:-]+))?\)')
-LOCK = '/etc/pam.d/enzui-lock'
+LOCK = '/etc/pam.d/enzimos-lock'
 PUBLIC = '/etc/firewalld/zones/public.xml'
 SECURITY_DEFAULTS = {
     'enzimos-desktop-runtime': (

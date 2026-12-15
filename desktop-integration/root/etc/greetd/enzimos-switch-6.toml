@@ -5,5 +5,5 @@ switch = true
 source_profile = true
 runfile = "/run/enzimos-greetd-6/runfile"
 [default_session]
-command = "/usr/lib/enzui/enzui-greeter-session"
+command = "/usr/lib/enzimos-desktop/enzimos-greeter-session"
 user = "greeter"
