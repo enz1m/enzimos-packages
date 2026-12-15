@@ -16,17 +16,17 @@ pub(crate) const ENZIMOS_URL: &str = "https://flatpak.enzim.dev/repo/";
 pub(crate) const ENZIMOS_FINGERPRINT: &str = "02AF25420A1609EAC4CB4E5FA9E4B8C18CB3F476";
 /// The apps the enzimOS remote may install from the medium.
 pub const ENZIMOS_APPS: [&str; 11] = [
-    "org.enzimos.Calculator",
-    "io.enz.Messages",
-    "io.github.enzui.Music",
-    "org.enzimos.Passwords",
-    "org.enzimos.Photos",
-    "io.github.enzui.Remote",
-    "io.github.enzui.Reader",
-    "io.github.enzui.Calendar",
-    "org.enzim.Browser",
-    "io.github.enzui.TaskManager",
-    "io.github.enzui.Video",
+    "dev.enzim.Calculator",
+    "dev.enzim.Messages",
+    "dev.enzim.Music",
+    "dev.enzim.Passwords",
+    "dev.enzim.Photos",
+    "dev.enzim.Remote",
+    "dev.enzim.Reader",
+    "dev.enzim.Calendar",
+    "dev.enzim.Browser",
+    "dev.enzim.TaskManager",
+    "dev.enzim.Video",
 ];
 /// A reviewed remote that offline media may install from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

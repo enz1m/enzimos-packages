@@ -53,22 +53,22 @@ fn actual_public_flathub_export_is_accepted_but_signing_and_routing_overrides_re
 
 #[test]
 fn offline_media_admits_the_default_enzimos_apps_and_refuses_others() {
-    let apps = "org.enzimos.Calculator\norg.enzimos.Passwords\nio.github.enzui.TaskManager\nio.github.enzui.Video\n";
+    let apps = "dev.enzim.Calculator\ndev.enzim.Passwords\ndev.enzim.TaskManager\ndev.enzim.Video\n";
     let declared = serde_json::json!([
-        "org.enzimos.Calculator",
-        "org.enzimos.Passwords",
-        "io.github.enzui.TaskManager",
-        "io.github.enzui.Video"
+        "dev.enzim.Calculator",
+        "dev.enzim.Passwords",
+        "dev.enzim.TaskManager",
+        "dev.enzim.Video"
     ]);
     assert_eq!(
         plan::applications(Source::Enzimos, apps.as_bytes(), &declared).unwrap(),
         [
-            "org.enzimos.Calculator",
-            "org.enzimos.Passwords",
-            "io.github.enzui.TaskManager",
-            "io.github.enzui.Video"
+            "dev.enzim.Calculator",
+            "dev.enzim.Passwords",
+            "dev.enzim.TaskManager",
+            "dev.enzim.Video"
         ]
     );
-    let foreign = serde_json::json!(["io.github.enzui.Foreign"]);
-    assert!(plan::applications(Source::Enzimos, b"io.github.enzui.Foreign\n", &foreign).is_err());
+    let foreign = serde_json::json!(["org.example.Foreign"]);
+    assert!(plan::applications(Source::Enzimos, b"org.example.Foreign\n", &foreign).is_err());
 }

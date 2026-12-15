@@ -1200,10 +1200,10 @@ index bf41987..b4601bb 100644
 +
 +    #[test]
 +    fn the_peer_unit_is_the_innermost_scope_or_service() {
-+        let flatpak = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-io.github.enzui.Music-4356.scope\n";
++        let flatpak = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-dev.enzim.Music-4356.scope\n";
 +        assert_eq!(
 +            unit_from_cgroup(flatpak).as_deref(),
-+            Some("app-flatpak-io.github.enzui.Music-4356.scope")
++            Some("app-flatpak-dev.enzim.Music-4356.scope")
 +        );
 +        let service = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/oo7-portal.service\n";
 +        assert_eq!(unit_from_cgroup(service).as_deref(), Some("oo7-portal.service"));
