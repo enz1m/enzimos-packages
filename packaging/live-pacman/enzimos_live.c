@@ -262,7 +262,7 @@ static int affected(alpm_pkg_t *pkg)
 				|| !strncmp(p, "usr/lib/libalpm.so", 18)) {
 			flags |= 4;
 		}
-		if(!strcmp(p, "usr/bin/enzui-shell") || !strcmp(p, "usr/bin/enz-hyprland")
+		if(!strcmp(p, "usr/bin/enzimos-shell") || !strcmp(p, "usr/bin/enzimos-hyprland")
 				|| !strncmp(p, "usr/lib/xdg-desktop-portal", 26)
 				|| !strncmp(p, "usr/lib/dri/", 12)) {
 			flags |= 2;

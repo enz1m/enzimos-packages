@@ -21,10 +21,9 @@ const SESSION_PREFIXES: &[&str] = &[
     "usr/lib/systemd/user/",
 ];
 const SESSION_FILES: &[&str] = &[
-    "usr/bin/enzui-shell",
-    "usr/bin/enzui-session",
-    "usr/bin/enz-hyprland",
-    "usr/bin/Hyprland",
+    "usr/bin/enzimos-shell",
+    "usr/bin/enzimos-session",
+    "usr/bin/enzimos-hyprland",
     "usr/bin/enzimos-agent-harness",
 ];
 const BOOT_PREFIXES: &[&str] = &[
@@ -364,7 +363,7 @@ mod tests {
     fn runtime_with_unchanged_boot_files_needs_sign_out() {
         let hook = "usr/lib/initcpio/install/enzimos-recovery-mode";
         let config = "usr/lib/modules-load.d/30-controller.conf";
-        let shell = "usr/lib/enzui/bin/enzui-shell";
+        let shell = "usr/lib/enzui/bin/enzimos-shell";
         assert_activation(
             &[(hook, b"hook"), (config, b"config"), (shell, b"old")],
             &[(hook, b"hook"), (config, b"config"), (shell, b"new")],
@@ -375,7 +374,7 @@ mod tests {
     #[test]
     fn runtime_with_a_changed_hook_needs_restart() {
         let hook = "usr/lib/initcpio/install/enzimos-recovery-mode";
-        let shell = "usr/lib/enzui/bin/enzui-shell";
+        let shell = "usr/lib/enzui/bin/enzimos-shell";
         assert_activation(
             &[(hook, b"before"), (shell, b"old")],
             &[(hook, b"after"), (shell, b"new")],

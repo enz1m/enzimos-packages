@@ -36,7 +36,7 @@ loaded.
 The patch sends every graphical prompt to `dev.enzim.SecretPrompter` when the
 account's desktop is enzUI and the prompt service is installed. It recognises
 enzUI from `XDG_CURRENT_DESKTOP`, from the user manager's environment or from an
-active `enzui-session.target`. In enzUI the native helper handles the password
+active `enzimos-session.target`. In enzUI the native helper handles the password
 dialogs. The enzimOS package keeps gcr for the VPN plugins but blocks both GNOME prompter names on the user
 bus. Service masks in the standard site data directory also intercept explicit
 D-Bus activation, where the bus ownership policy alone can allow the executable

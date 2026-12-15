@@ -12,15 +12,15 @@ use std::{
 const CONFIG: &str = "/etc/enzimos/memory-pressure.json";
 const UNIT: &str = "earlyoom.service";
 pub(crate) const PROTECTED: &[&str] = &[
-    "enz-hyprland",
+    "enzimos-hyprlan",
     "Hyprland",
-    "enzui-shell",
-    "enzui-lock",
-    "enzui-greeter",
-    "enzui-polkit-ag",
-    "enzui-network-s",
-    "enzui-portal",
-    "enzui-wallpaper",
+    "enzimos-shell",
+    "enzimos-lock",
+    "enzimos-greeter",
+    "enzimos-polkit-",
+    "enzimos-network",
+    "enzimos-portal",
+    "enzimos-wallpap",
     "enzimos-install",
     "enzimos-recover",
     "enzimos-system-",
