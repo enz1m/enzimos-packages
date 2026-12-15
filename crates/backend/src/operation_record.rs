@@ -177,6 +177,7 @@ pub(crate) fn public(body: &Value) -> Result<Value> {
         result.insert(name.into(), body[name].clone());
     }
     let observation = &body["plan"]["observation"];
+    #[cfg(feature = "update-worker")]
     if body["operation"] == "update-apply" && observation["rolling_review"]["status"] == "available"
     {
         result.insert(
