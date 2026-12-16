@@ -127,3 +127,14 @@ class ShippedDisableLinks(unittest.TestCase):
         self.assertIn('curl', names)
         for name in names:
             self.assertEqual(os.readlink(disabled / name), f'../{name}')
+
+
+class ShippedLocalOverrides(unittest.TestCase):
+    def test_fusermount3_override_only_silences_denials(self):
+        # Granting these would widen a setuid-root helper; the override may only deny.
+        path = SCRIPT.parents[3] / 'etc/apparmor.d/local/fusermount3'
+        rules = [line.strip() for line in path.read_text().splitlines()
+                 if line.strip() and not line.lstrip().startswith('#')]
+        self.assertTrue(rules)
+        for rule in rules:
+            self.assertTrue(rule.startswith('deny '), rule)

@@ -1,0 +1,6 @@
+# Arch's fusermount3 profile leaves these ungranted on purpose: FUSE mounts
+# such as the document portal work without them. Deny them explicitly so
+# each mount and unmount no longer logs an AppArmor denial.
+deny capability dac_override,
+deny capability setuid,
+deny mount options=(rw, rprivate) -> /,
