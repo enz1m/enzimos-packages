@@ -1075,6 +1075,11 @@ fn finish_ready(
     {
         eprintln!("managed live update: older restore points retained: {error}");
     }
+    // The update is installed and its restore point is a snapshot, so the
+    // downloaded archives are not needed again.
+    if let Err(error) = worker::prune_cache(&std::collections::BTreeSet::new()) {
+        eprintln!("managed live update: downloaded packages retained: {error}");
+    }
     Ok(())
 }
 

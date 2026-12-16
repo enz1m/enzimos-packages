@@ -14,6 +14,56 @@ const DB: &str = "/var/lib/pacman";
 const GPG: &str = "/etc/pacman.d/gnupg";
 const CACHE: &str = "/var/cache/pacman/pkg";
 
+/// Whether `name` is a package download in the cache: an archive, its
+/// signature, or an interrupted partial download.
+fn cache_member(name: &str) -> bool {
+    let name = name.strip_suffix(".part").unwrap_or(name);
+    let name = name.strip_suffix(".sig").unwrap_or(name);
+    [".pkg.tar.zst", ".pkg.tar.xz", ".pkg.tar.gz", ".pkg.tar"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+}
+
+/// Delete downloaded packages from the cache, except the archives in `keep`
+/// (and their signatures). Restore points are snapshots, so a finished update
+/// needs none of them.
+pub(super) fn prune_cache(keep: &std::collections::BTreeSet<String>) -> Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    let cache = files::directory(Path::new(CACHE), Some(0))?;
+    let mut removed = 0;
+    for name in files::directory_names(&cache, 131_072)? {
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        // Pacman leaves its empty per-download directories behind.
+        if name.starts_with("download-") {
+            let path = Path::new(CACHE).join(name);
+            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
+                && std::fs::remove_dir(&path).is_ok()
+            {
+                removed += 1;
+            }
+            continue;
+        }
+        let archive = name.strip_suffix(".sig").unwrap_or(name);
+        if !cache_member(name) || keep.contains(archive) {
+            continue;
+        }
+        let path = Path::new(CACHE).join(name);
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if !metadata.is_file() || metadata.uid() != 0 {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    cache.sync_all()?;
+    Ok(removed)
+}
+
 fn review_digest(v: &Value) -> Result<String> {
     Ok(json::sha256(&json::canonical(v)?))
 }
@@ -111,6 +161,7 @@ fn predict(check: &rolling_update::Check, root: &std::fs::File) -> Result<Value>
         .map(|row| field(row, "name"))
         .collect::<Result<Vec<_>>>()?;
     let mut archives = Vec::new();
+    let mut reviewed = std::collections::BTreeSet::new();
     if !packages.is_empty() {
         let cache = files::directory(Path::new(CACHE), Some(0))?;
         let mut binding = tempfile::NamedTempFile::new_in(&check.db)?;
@@ -146,12 +197,17 @@ fn predict(check: &rolling_update::Check, root: &std::fs::File) -> Result<Value>
             .1;
             if row["sha256"] == hash && found.insert(hash) {
                 archives.push(file);
+                reviewed.insert(filename.to_owned());
             }
         }
         require(
             archives.len() == packages.len(),
             "reviewed package archive missing from cache",
         )?;
+    }
+    // Archives of earlier reviews and abandoned downloads are not needed again.
+    if let Err(error) = prune_cache(&reviewed) {
+        eprintln!("managed live update: earlier package downloads retained: {error}");
     }
     crate::recovery_bootstrap::protect_credentials()?;
     let boot = boot::intent()?;
@@ -522,6 +578,26 @@ pub fn verify_review(review: &Value, expected: &str, configuration: &[u8]) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_package_downloads_are_cache_members() {
+        for name in [
+            "linux-6.18-1-x86_64.pkg.tar.zst",
+            "linux-6.18-1-x86_64.pkg.tar.zst.sig",
+            "linux-6.18-1-x86_64.pkg.tar.zst.part",
+            "old-1-1-any.pkg.tar.xz",
+        ] {
+            assert!(cache_member(name), "{name}");
+        }
+        for name in [
+            ".enzimos-rolling-abc",
+            "download-x1Y2",
+            "notes.txt",
+            "pkg.tar.zst.bak",
+        ] {
+            assert!(!cache_member(name), "{name}");
+        }
+    }
 
     #[test]
     fn mirror_churn_keeps_consent_only_for_the_same_outcome() {
