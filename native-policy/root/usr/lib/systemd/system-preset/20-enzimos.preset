@@ -2,7 +2,7 @@
 enable NetworkManager.service
 enable systemd-resolved.service
 enable chronyd.service
-disable firewalld.service
+enable firewalld.service
 enable apparmor.service
 enable linux-modules-cleanup.service
 enable snapper-cleanup.timer
