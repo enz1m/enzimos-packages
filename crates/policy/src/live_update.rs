@@ -489,6 +489,9 @@ fn running_view_retained(rows: &[enzimos_platform::mountinfo::Row]) -> bool {
 fn require_layout(guard: &storage_runtime::Guard, installed_bytes: u64) -> Result<()> {
     let root = guard.root_descriptor()?;
     let root_id = subvolume::containing_identity(root.as_fd())?;
+    let data = crate::storage::data_subvolumes(&guard.configuration)?;
+    // With its own cache subvolume, the package cache is checked as a data mount below.
+    let cache_separate = data.iter().any(|(target, _)| *target == "/var/cache");
     for path in [
         "usr",
         "etc",
@@ -497,6 +500,9 @@ fn require_layout(guard: &storage_runtime::Guard, installed_bytes: u64) -> Resul
         "usr/lib/modules",
         "usr/lib/firmware",
     ] {
+        if cache_separate && path == "var/cache/pacman" {
+            continue;
+        }
         let dir = files::directory_relative(root, Path::new(path), Some(0))?;
         require(
             mount_identity::id(dir.as_fd(), true)? == guard.root_mount_id()
@@ -524,6 +530,21 @@ fn require_layout(guard: &storage_runtime::Guard, installed_bytes: u64) -> Resul
         )?;
     }
 
+    for (target, name) in data {
+        // Only the mount identity matters here; /var/tmp is world-writable by design.
+        let mount = files::directory(Path::new(target), None)?;
+        storage_runtime::mount_row(
+            &rows,
+            target,
+            Some(&format!("/{name}")),
+            mount_identity::id(mount.as_fd(), false)?,
+        )?;
+        require(
+            crate::filesystem::observe(mount.as_fd())?["filesystem_uuid"]
+                == guard.configuration["filesystem_uuid"],
+            "data mount belongs to a different filesystem",
+        )?;
+    }
     require(
         !rows.iter().any(|row| {
             row.target.starts_with("/usr/") || row.target.starts_with("/var/lib/pacman/")
@@ -1045,6 +1066,14 @@ fn finish_ready(
     // The update is complete. A retained payload is retried after the next one.
     if let Err(error) = payloads::retire(state, &record, lock) {
         eprintln!("managed live update: superseded boot files retained: {error}");
+    }
+    // Only the newest restore point is kept. A failed retirement resumes from
+    // its receipt before the next update.
+    if record["bootable"] == true
+        && let Err(error) =
+            state_control().and_then(|control| retention::trim_after_apply(state, &control, lock))
+    {
+        eprintln!("managed live update: older restore points retained: {error}");
     }
     Ok(())
 }
@@ -1813,9 +1842,57 @@ pub fn prune_restore_points() -> Result<Value> {
     let mut pacman_lock = crate::pacman_lock::PacmanLock::acquire()?;
     let state = State::open(false)?;
     let control = field(&guard.configuration, "control_subvol")?.to_owned();
-    let result = retention::prune(&state, &control, &lock)?;
+    let mut result = retention::prune(&state, &control, &lock)?;
+    lock.recheck()?;
+    let snapshots = prune_root_snapshots()?;
+    result["removed"] = value!(json::unsigned(&result["removed"])? + snapshots);
+    result["system_snapshots_removed"] = value!(snapshots);
     pacman_lock.close()?;
     Ok(result)
+}
+
+/// Delete the root Snapper snapshots no rollback uses: everything except the
+/// required-update fallback's own snapshots, which its record retires.
+fn prune_root_snapshots() -> Result<u64> {
+    let root = files::directory(Path::new("/"), Some(0))?;
+    let Some(directory) =
+        files::optional_directory_relative(&root, Path::new(".snapshots"), Some(0))?
+    else {
+        return Ok(0);
+    };
+    let mut numbers = files::directory_names(&directory, 100_000)?
+        .iter()
+        .filter_map(|name| name.to_str()?.parse::<u32>().ok())
+        .filter(|number| *number > 0)
+        .collect::<Vec<_>>();
+    numbers.sort_unstable();
+    let mut removed = 0;
+    for number in numbers {
+        let info = files::open_relative(&directory, Path::new(&format!("{number}/info.xml")))
+            .and_then(|file| files::read_file(&file, 64 * 1024, Some(0), true))
+            .unwrap_or_default();
+        if enzimos_platform::snapper_info::fallback_owned(&info) {
+            continue;
+        }
+        operation::query(
+            "/usr/bin/snapper",
+            &[
+                "--no-dbus",
+                "-c",
+                "root",
+                "delete",
+                "--sync",
+                &number.to_string(),
+            ],
+            std::time::Duration::from_secs(120),
+            65536,
+            &[0],
+        )?;
+        removed += 1;
+        // Snapper can leave the emptied number directory behind.
+        let _ = std::fs::remove_dir(Path::new("/.snapshots").join(number.to_string()));
+    }
+    Ok(removed)
 }
 
 pub(crate) fn recovery_points() -> Result<Vec<Value>> {

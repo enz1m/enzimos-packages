@@ -10,9 +10,9 @@ pub mod diagnostic;
 pub mod directory_entry;
 pub mod fd_packet;
 pub mod files;
-pub mod hardware_drivers;
 pub mod flock_identity;
 pub mod fsview;
+pub mod hardware_drivers;
 pub mod json;
 pub mod local_restic;
 pub mod memfile;
@@ -26,6 +26,7 @@ pub mod process;
 pub mod process_identity;
 pub mod publication;
 pub mod secret;
+pub mod snapper_info;
 pub mod stream_copy;
 
 /// Result with the crate's [`Error`].

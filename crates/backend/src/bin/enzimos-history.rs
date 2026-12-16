@@ -52,6 +52,29 @@ fn attached(uuid: &str) -> i32 {
     i32::from(!started.is_ok_and(|s| s.success()))
 }
 
+/// Keep home history under its share of the disk: remove the oldest
+/// snapshot (never the newest) and measure again.
+fn cap(store: &Store, list: &[history::Snapshot]) -> enzimos_platform::Result<()> {
+    let (Some(usage), Some(oldest)) = (store.usage(), list.first()) else {
+        return Ok(());
+    };
+    let (_, _, size) = prune::free_percent(Path::new(history::HOME_ROOT))?;
+    if list.len() < 2 || !prune::over_cap(&usage, size, store.cap_removed()) {
+        return Ok(());
+    }
+    prune::delete_snapshot(oldest.number)?;
+    store.set_cap_removed(history::store::now())?;
+    eprintln!(
+        "enzimos-history: removed snapshot {} to keep history under {}% of the disk",
+        oldest.number,
+        prune::MAX_HISTORY_PERCENT
+    );
+    let _ = std::process::Command::new("/usr/bin/systemctl")
+        .args(["--no-block", "start", "enzimos-history-measure.service"])
+        .status();
+    Ok(())
+}
+
 fn run(command: &str) -> enzimos_platform::Result<i32> {
     let store = Store::default();
     let snapshots = enzimos_platform::fsview::open_directory(Path::new(history::SNAPSHOTS))?;
@@ -66,6 +89,7 @@ fn run(command: &str) -> enzimos_platform::Result<i32> {
             let room = prune::guard(&store, &list, prune::delete_snapshot, || {
                 prune::free_percent(Path::new(history::HOME_ROOT)).map(|f| f.0)
             })?;
+            cap(&store, &list)?;
             if room {
                 enzimos_policy::home_history_auto::record_room_check()?;
             } else {

@@ -272,7 +272,10 @@ pub fn create_locked<F: FnMut(&str, &Value) -> Result<()>>(
         source(&config)?.1 == record["source"],
         "live source changed before snapshot",
     )?;
-    let description = format!("enzimOS required update fallback {identifier}");
+    let description = format!(
+        "{}{identifier}",
+        enzimos_platform::snapper_info::FALLBACK_DESCRIPTION
+    );
     let number = operation::query(
         "/usr/bin/snapper",
         &[

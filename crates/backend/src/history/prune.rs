@@ -82,7 +82,9 @@ pub(crate) fn prune_snapshot(
 ) -> Result<Outcome> {
     let mut plan = Vec::new();
     for (owner, home) in homes {
-        let rules = store.rules(owner.uid);
+        let mut rules = store.rules(owner.uid);
+        // History also leaves out Downloads; backups keep it.
+        rules.downloads = backup_rules::download_dir(&home);
         let scan = backup_rules::scan(&home, &rules, backup_rules::Bounds::default())?;
         if !scan.found.is_empty() {
             plan.push((owner, home, scan.found));
@@ -243,6 +245,24 @@ pub fn guard(
         );
     }
     Ok(free()? >= floor)
+}
+
+/// Most of the filesystem home history may keep alive, percent.
+pub const MAX_HISTORY_PERCENT: u64 = 10;
+
+/// Whether a complete measurement taken after the last cap removal shows home
+/// history above [`MAX_HISTORY_PERCENT`] of a filesystem of `size` bytes. One
+/// snapshot goes per fresh measurement, so a stale figure never removes more.
+#[must_use]
+pub fn over_cap(usage: &serde_json::Value, size: u64, last_removal: i64) -> bool {
+    let Some(bytes) = usage["home"]["history_bytes"].as_u64() else {
+        return false;
+    };
+    usage["complete"] == true
+        && usage["time"]
+            .as_i64()
+            .is_some_and(|time| time > last_removal)
+        && u128::from(bytes) * 100 > u128::from(size) * u128::from(MAX_HISTORY_PERCENT)
 }
 
 #[cfg(test)]

@@ -18,6 +18,10 @@ pub enum Reason {
     Games,
     /// The Trash.
     Trash,
+    /// Virtual machine and container images.
+    Machines,
+    /// The Downloads folder (home history only).
+    Downloads,
     /// A folder the person excluded.
     Excluded,
 }
@@ -30,6 +34,8 @@ impl Reason {
             Self::Cache => "cache",
             Self::Games => "games",
             Self::Trash => "trash",
+            Self::Machines => "machines",
+            Self::Downloads => "downloads",
             Self::Excluded => "excluded",
         }
     }
@@ -98,7 +104,23 @@ const HOME: &[(&str, Reason)] = &[
     (".cache", Reason::Cache),
     (".local/share/Trash", Reason::Trash),
     (".local/share/baloo", Reason::Cache),
-    (".local/share/flatpak/repo/tmp", Reason::Cache),
+    (".local/share/flatpak", Reason::Cache),
+    // On-device AI and speech models, downloaded again when needed.
+    (".local/share/enzimos/models", Reason::Cache),
+    (".local/share/enzimos/streaming-speech", Reason::Cache),
+    (".cargo/registry", Reason::Cache),
+    (".cargo/git", Reason::Cache),
+    (".rustup/toolchains", Reason::Cache),
+    (".npm/_cacache", Reason::Cache),
+    (".gradle/caches", Reason::Cache),
+    (".m2/repository", Reason::Cache),
+    ("go/pkg/mod", Reason::Cache),
+    (".local/share/gnome-boxes/images", Reason::Machines),
+    (".local/share/libvirt/images", Reason::Machines),
+    ("VirtualBox VMs", Reason::Machines),
+    (".local/share/containers/storage", Reason::Machines),
+    (".local/share/docker", Reason::Machines),
+    (".vagrant.d/boxes", Reason::Machines),
 ];
 /// Steam library folders that hold downloadable game data (never compatdata,
 /// which holds Proton saves and settings).
@@ -112,6 +134,8 @@ pub struct Rules {
     pub automatic: bool,
     /// Home-relative folders the person excluded.
     pub excluded: Vec<String>,
+    /// The home-relative Downloads folder, skipped only by home history.
+    pub downloads: Option<String>,
 }
 
 /// Classify the directory `name` found in `parent` at home-relative `rel`.
@@ -131,6 +155,9 @@ pub fn classify(
     }
     if let Some((_, reason)) = HOME.iter().find(|(path, _)| *path == rel) {
         return Some(*reason);
+    }
+    if rules.downloads.as_deref() == Some(rel) {
+        return Some(Reason::Downloads);
     }
     // Flatpak app caches: .var/app/<id>/cache
     let parts: Vec<&str> = rel.split('/').collect();
@@ -276,6 +303,7 @@ pub fn read_rules(root: &std::path::Path, uid: u32) -> Rules {
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or(serde_json::Value::Null);
     Rules {
+        downloads: None,
         automatic: value["automatic"].as_bool().unwrap_or(true),
         excluded: value["excluded"]
             .as_array()
@@ -346,4 +374,63 @@ pub fn valid_excluded(path: &str) -> Result<()> {
         path.len() <= 1024 && !path.chars().any(char::is_control) && path != ".snapshots",
         "invalid excluded path",
     )
+}
+
+/// The home-relative Downloads folder from `.config/user-dirs.dirs` in
+/// `home`, or `Downloads` when the file does not name one.
+#[must_use]
+pub fn download_dir(home: &File) -> Option<String> {
+    let text = fsview::read_head(home, ".config/user-dirs.dirs", 16 * 1024).ok();
+    match text {
+        Some(bytes) => parse_download_dir(&String::from_utf8_lossy(&bytes)),
+        None => Some("Downloads".into()),
+    }
+}
+
+/// `XDG_DOWNLOAD_DIR="$HOME/<folder>"`; anything outside the home, the home
+/// itself or an unusual path skips nothing.
+fn parse_download_dir(text: &str) -> Option<String> {
+    let Some(line) = text
+        .lines()
+        .map(str::trim)
+        .rfind(|line| line.starts_with("XDG_DOWNLOAD_DIR="))
+    else {
+        return Some("Downloads".into());
+    };
+    let rel = line
+        .strip_prefix("XDG_DOWNLOAD_DIR=\"$HOME/")?
+        .strip_suffix('"')?
+        .trim_end_matches('/');
+    (!rel.is_empty()
+        && rel.len() <= 255
+        && !rel.contains(['"', '\\', '$', '`'])
+        && rel.split('/').all(|part| !matches!(part, "" | "." | "..")))
+    .then(|| rel.to_owned())
+}
+
+#[cfg(test)]
+mod download_tests {
+    use super::parse_download_dir;
+
+    #[test]
+    fn downloads_folder_is_read_strictly_from_user_dirs() {
+        assert_eq!(parse_download_dir("").as_deref(), Some("Downloads"));
+        assert_eq!(
+            parse_download_dir("XDG_DOWNLOAD_DIR=\"$HOME/Letöltések\"\n").as_deref(),
+            Some("Letöltések")
+        );
+        assert_eq!(
+            parse_download_dir("XDG_DOWNLOAD_DIR=\"$HOME/a/b/\"").as_deref(),
+            Some("a/b")
+        );
+        for refused in [
+            "XDG_DOWNLOAD_DIR=\"$HOME/\"",
+            "XDG_DOWNLOAD_DIR=\"$HOME\"",
+            "XDG_DOWNLOAD_DIR=\"/tmp\"",
+            "XDG_DOWNLOAD_DIR=\"$HOME/../x\"",
+            "XDG_DOWNLOAD_DIR=\"$HOME/$X\"",
+        ] {
+            assert_eq!(parse_download_dir(refused), None, "{refused}");
+        }
+    }
 }

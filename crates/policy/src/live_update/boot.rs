@@ -13,7 +13,9 @@ const LOADER: &str = loader_default::CONFIG;
 const LIMINE: &str = "limine/limine.conf";
 const FLAVORS: [&str; 2] = ["linux", "linux-lts"];
 const MAX_IMAGE: u64 = 256 * super::MIB;
-pub(super) const KEEP: usize = 3;
+/// Restore points kept: the newest good one. During an update the previous
+/// point stays until the new one is applied, so two can exist briefly.
+pub(super) const KEEP: usize = 1;
 
 pub(super) fn text(volume: &Volume, name: &str) -> Result<String> {
     if name == LOADER {

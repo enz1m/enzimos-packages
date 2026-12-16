@@ -159,7 +159,8 @@ pub(super) fn prepare_clone(
     let config = json::decode(&storage, LIMIT)?;
     require(
         config["filesystem_uuid"] == configuration["filesystem_uuid"]
-            && config["control_subvol"] == configuration["control_subvol"],
+            && config["control_subvol"] == configuration["control_subvol"]
+            && config.get("data_subvols") == configuration.get("data_subvols"),
         "restore snapshot storage or control identity changed",
     )?;
     let saved_lock_path = "var/lib/pacman/db.lck";

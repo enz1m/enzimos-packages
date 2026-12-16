@@ -227,15 +227,17 @@ fn snapshot_roots(base: &File, numbers: Option<&[u32]>) -> Vec<File> {
         .collect()
 }
 
-/// Open recorded live-update restore-point snapshots (`pre-update-*` paired with `<id>.json`).
-fn live_restore_point_roots(state_dir: &std::path::Path) -> Vec<File> {
+/// Recorded live-update restore-point snapshots (`pre-update-*` paired with
+/// `<id>.json`), oldest first, each marked when Free up space keeps it: the
+/// newest and pinned ones.
+fn live_restore_point_roots(state_dir: &std::path::Path) -> Vec<(File, bool)> {
     let Ok(dir) = fsview::open_directory(state_dir) else {
         return Vec::new();
     };
     let Ok(listing) = fsview::entries(&dir, 1024) else {
         return Vec::new();
     };
-    let mut recorded: HashSet<String> = HashSet::new();
+    let mut recorded: HashMap<String, bool> = HashMap::new();
     let mut directories: Vec<String> = Vec::new();
     for entry in listing {
         let Some(name) = entry.name.to_str() else {
@@ -245,38 +247,100 @@ fn live_restore_point_roots(state_dir: &std::path::Path) -> Vec<File> {
             && id.starts_with("pre-update-")
             && entry.kind.is_file()
         {
-            recorded.insert(id.to_owned());
+            let pinned = fsview::read_head(&dir, name, 1 << 20)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .is_some_and(|v| v["pinned"] == true);
+            recorded.insert(id.to_owned(), pinned);
         } else if name.starts_with("pre-update-") && entry.kind.is_dir() {
             directories.push(name.to_owned());
         }
     }
-    directories.retain(|id| recorded.contains(id));
+    directories.retain(|id| recorded.contains_key(id));
+    // IDs start with the capture time in seconds, so names sort by age.
     directories.sort_unstable();
+    let newest = directories.last().cloned();
     directories
         .iter()
-        .filter_map(|id| fsview::child_directory(&dir, std::ffi::OsStr::new(id)).ok().flatten())
+        .filter_map(|id| {
+            let file = fsview::child_directory(&dir, std::ffi::OsStr::new(id))
+                .ok()
+                .flatten()?;
+            Some((file, recorded[id] || newest.as_deref() == Some(id.as_str())))
+        })
         .collect()
 }
+
+/// Snapper root snapshots, each marked when Free up space keeps it: the
+/// update fallback's own snapshots, which its record retires.
+fn system_snapshot_roots(root: &File) -> Vec<(File, bool)> {
+    let Ok(Some(dir)) = fsview::child_directory(root, std::ffi::OsStr::new(".snapshots")) else {
+        return Vec::new();
+    };
+    let mut numbers: Vec<u32> = fsview::entries(&dir, 100_000)
+        .map(|l| {
+            l.into_iter()
+                .filter_map(|e| e.name.to_str()?.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    numbers.sort_unstable();
+    numbers
+        .into_iter()
+        .filter_map(|n| {
+            let file = super::open_snapshot(&dir, n).ok()?;
+            let info =
+                fsview::read_head(&dir, &format!("{n}/info.xml"), 64 * 1024).unwrap_or_default();
+            Some((file, enzimos_platform::snapper_info::fallback_owned(&info)))
+        })
+        .collect()
+}
+
+/// Bytes kept alive by all of `roots`, and by the ones Free up space removes
+/// beyond the live tree and the kept ones.
+fn spaces(
+    walk: &mut Walk,
+    live: &File,
+    live_keys: &HashSet<Key>,
+    roots: Vec<(File, bool)>,
+) -> (Option<u64>, Option<u64>, usize) {
+    let count = roots.len();
+    let (kept, removable): (Vec<_>, Vec<_>) = roots.into_iter().partition(|(_, keep)| *keep);
+    let all: Vec<File> = kept
+        .iter()
+        .chain(removable.iter())
+        .filter_map(|(f, _)| f.try_clone().ok())
+        .collect();
+    let bytes = kept_alive_with_keys(walk, live, live_keys, &all);
+    let mut keys = live_keys.clone();
+    for (file, _) in &kept {
+        keys.extend(collect_live_keys(walk, file));
+    }
+    let removable: Vec<File> = removable.into_iter().map(|(f, _)| f).collect();
+    let reclaimable = kept_alive_with_keys(walk, live, &keys, &removable);
+    (bytes, reclaimable, count)
+}
+
+/// (bytes, reclaimable, count) for system snapshots and restore points.
+type Spaces = (Option<u64>, Option<u64>, usize);
 
 fn measure_system_spaces(
     walk: &mut Walk,
     root_path: &std::path::Path,
     live_state_path: &std::path::Path,
-) -> ((Option<u64>, usize), (Option<u64>, usize)) {
+) -> (Spaces, Spaces) {
     let Ok(root) = fsview::open_directory(root_path) else {
-        return ((None, 0), (None, 0));
+        return ((None, None, 0), (None, None, 0));
     };
-    let snapper_roots = snapshot_roots(&root, None);
+    let snapper_roots = system_snapshot_roots(&root);
     let restore_roots = live_restore_point_roots(live_state_path);
     if snapper_roots.is_empty() && restore_roots.is_empty() {
-        return ((Some(0), 0), (Some(0), 0));
+        return ((Some(0), Some(0), 0), (Some(0), Some(0), 0));
     }
     let live_keys = collect_live_keys(walk, &root);
-    let snapper_bytes = kept_alive_with_keys(walk, &root, &live_keys, &snapper_roots);
-    let restore_bytes = kept_alive_with_keys(walk, &root, &live_keys, &restore_roots);
     (
-        (snapper_bytes, snapper_roots.len()),
-        (restore_bytes, restore_roots.len()),
+        spaces(walk, &root, &live_keys, snapper_roots),
+        spaces(walk, &root, &live_keys, restore_roots),
     )
 }
 
@@ -294,12 +358,14 @@ pub fn measure(store: &Store, history: &[Snapshot], budget: std::time::Duration)
     let numbers: Vec<u32> = history.iter().map(|s| s.number).collect();
     let home_snapshots = snapshot_roots(&home_root, Some(&numbers));
     let history_bytes = kept_alive(&mut walk, &home_root, &home_snapshots);
-    let ((system_bytes, system_count), (restore_point_bytes, restore_point_count)) =
-        measure_system_spaces(
-            &mut walk,
-            std::path::Path::new("/"),
-            std::path::Path::new(LIVE_RESTORE_POINTS),
-        );
+    let (
+        (system_bytes, system_reclaimable, system_count),
+        (restore_point_bytes, restore_point_reclaimable, restore_point_count),
+    ) = measure_system_spaces(
+        &mut walk,
+        std::path::Path::new("/"),
+        std::path::Path::new(LIVE_RESTORE_POINTS),
+    );
     let mut users = Map::new();
     if let Ok(listing) = fsview::entries(&home_root, 10_000) {
         for entry in listing
@@ -334,8 +400,10 @@ pub fn measure(store: &Store, history: &[Snapshot], budget: std::time::Duration)
             "oldest": history.first().map(|s| s.time),
             "newest": history.last().map(|s| s.time),
         },
-        "system": {"snapshot_bytes": system_bytes, "snapshots": system_count},
-        "restore_points": {"bytes": restore_point_bytes, "count": restore_point_count},
+        "system": {"snapshot_bytes": system_bytes, "snapshots": system_count,
+            "reclaimable": system_reclaimable},
+        "restore_points": {"bytes": restore_point_bytes, "count": restore_point_count,
+            "reclaimable": restore_point_reclaimable},
         "users": users,
     });
     store.set_usage(&usage)?;
@@ -397,13 +465,17 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(30),
             complete: true,
         };
-        let ((snap_bytes, snap_count), (rp_bytes, rp_count)) =
+        let ((snap_bytes, snap_free, snap_count), (rp_bytes, rp_free, rp_count)) =
             measure_system_spaces(&mut walk, &root, &state);
         assert!(walk.complete, "budget did not expire");
         assert_eq!(snap_count, 1, "one snapper snapshot");
         assert_eq!(rp_count, 1, "only the recorded live restore point");
         assert!(snap_bytes.is_some(), "snapper bytes measured");
         assert!(rp_bytes.is_some(), "restore point bytes measured");
+        // The only restore point is the newest, which Free up space keeps.
+        assert_eq!(rp_free, Some(0));
+        // A snapshot without a fallback description can be removed.
+        assert_eq!(snap_free, snap_bytes);
         let unique_file = File::open(rp.join("old-package.bin")).expect("open unique");
         if fsview::extents(&unique_file, 64).is_ok() {
             assert!(
@@ -423,6 +495,58 @@ mod tests {
         );
         assert_eq!(caller["restore_points"]["count"], 1);
         assert_eq!(caller["restore_points"]["bytes"], json!(rp_bytes));
+    }
+
+    #[test]
+    fn only_older_unpinned_points_and_unowned_snapshots_are_reclaimable() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path().join("root");
+        let state = temp.path().join("live-update-v1");
+        fs::create_dir_all(&root).expect("root");
+        for (id, pinned, byte) in [
+            ("pre-update-1", false, b'a'),
+            ("pre-update-2", true, b'b'),
+            ("pre-update-3", false, b'c'),
+        ] {
+            fs::create_dir_all(state.join(id)).expect("rp");
+            fs::write(
+                state.join(format!("{id}.json")),
+                format!("{{\"pinned\":{pinned}}}\n"),
+            )
+            .expect("rp json");
+            fs::write(state.join(id).join("old.bin"), vec![byte; 16384]).expect("rp data");
+        }
+        for (n, description) in [
+            (1, "enzimOS required update fallback 7"),
+            (2, "pacman -Syu"),
+        ] {
+            let dir = root.join(format!(".snapshots/{n}"));
+            fs::create_dir_all(dir.join("snapshot")).expect("snapper");
+            fs::write(dir.join("snapshot/old.bin"), vec![b's'; 8192]).expect("snapper data");
+            fs::write(
+                dir.join("info.xml"),
+                format!("<?xml version=\"1.0\"?>\n<snapshot>\n  <type>single</type>\n  <num>{n}</num>\n  <description>{description}</description>\n</snapshot>\n"),
+            )
+            .expect("info");
+        }
+        let mut walk = Walk {
+            deadline: Instant::now() + Duration::from_secs(30),
+            complete: true,
+        };
+        let ((snap_bytes, snap_free, _), (rp_bytes, rp_free, rp_count)) =
+            measure_system_spaces(&mut walk, &root, &state);
+        assert_eq!(rp_count, 3);
+        let probe = File::open(state.join("pre-update-1/old.bin")).expect("open");
+        if fsview::extents(&probe, 64).is_ok() {
+            assert!(rp_bytes.unwrap() >= 3 * 16384);
+            assert!(
+                (16384..2 * 16384).contains(&rp_free.unwrap()),
+                "{rp_free:?}"
+            );
+            // Outside Btrfs the snapshots are part of the walked tree, so only
+            // the ordering holds here.
+            assert!(snap_free.unwrap() <= snap_bytes.unwrap());
+        }
     }
 
     #[test]

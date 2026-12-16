@@ -175,6 +175,20 @@ impl Store {
     pub(crate) fn set_pruned(&self, numbers: &[u32]) -> Result<()> {
         write_json(&self.root.join("pruned.json"), &json!(numbers))
     }
+    /// When the size cap last removed a snapshot (seconds since the epoch).
+    #[must_use]
+    pub fn cap_removed(&self) -> i64 {
+        read_json(&self.root.join("cap.json"))
+            .and_then(|v| v["time"].as_i64())
+            .unwrap_or(0)
+    }
+    /// Record a removal by the size cap.
+    ///
+    /// # Errors
+    /// Fails on write errors.
+    pub fn set_cap_removed(&self, time: i64) -> Result<()> {
+        write_json(&self.root.join("cap.json"), &json!({"time": time}))
+    }
     /// Cached measurement.
     #[must_use]
     pub fn usage(&self) -> Option<Value> {

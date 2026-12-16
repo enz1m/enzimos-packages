@@ -322,6 +322,12 @@ impl<'a> Targets<'a> {
                     "configured protected subvolume cannot be a retirement target",
                 )?;
             }
+            require(
+                crate::storage::data_subvolumes(&guard.configuration)?
+                    .iter()
+                    .all(|(_, name)| *name != target && !target.starts_with(&format!("{name}/"))),
+                "configured data subvolume cannot be a retirement target",
+            )?;
             match row["role"].as_str() {
                 Some("history-store") => require(
                     target == format!("{root}/.snapshots"),

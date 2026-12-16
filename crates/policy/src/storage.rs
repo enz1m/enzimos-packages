@@ -36,7 +36,53 @@ pub fn validate(v: &Value) -> Result<()> {
             .as_str()
             .ok_or_else(|| Error("configured filesystem UUID required".into()))?,
     )?;
+    for (_, name) in data_subvolumes(v)? {
+        require(
+            names.insert(name),
+            "data subvolumes must be independent of each other and the system",
+        )?;
+    }
     Ok(())
+}
+
+/// Mount points that may hold their own data subvolume. Data there is never
+/// captured in restore points or system snapshots and never rolled back.
+pub const DATA_MOUNTS: &[&str] = &[
+    "/var/tmp",
+    "/var/cache",
+    "/var/log",
+    "/var/lib/libvirt/images",
+    "/var/lib/machines",
+    "/var/lib/docker",
+    "/var/lib/containers",
+];
+
+/// The configured data subvolumes as (mount point, subvolume) pairs. Older
+/// installations have none.
+///
+/// # Errors
+///
+/// Fails on an unknown mount point or an unsafe subvolume name.
+pub fn data_subvolumes(v: &Value) -> Result<Vec<(&str, &str)>> {
+    let Some(map) = v.get("data_subvols") else {
+        return Ok(Vec::new());
+    };
+    let map = map
+        .as_object()
+        .ok_or_else(|| Error("data subvolume map required".into()))?;
+    let mut rows = Vec::with_capacity(map.len());
+    for (target, name) in map {
+        require(
+            DATA_MOUNTS.contains(&target.as_str()),
+            "unknown data subvolume mount point",
+        )?;
+        let name = name
+            .as_str()
+            .ok_or_else(|| Error("data subvolume name required".into()))?;
+        identity::safe_id(name)?;
+        rows.push((target.as_str(), name));
+    }
+    Ok(rows)
 }
 /// The validated storage configuration.
 ///
@@ -121,4 +167,33 @@ pub fn storage_guard() -> Result<Value> {
         "storage configuration changed during observation",
     )?;
     Ok(c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn base() -> Value {
+        json!({"filesystem_uuid":"11111111-1111-4111-8111-111111111111","root_subvol":"enzimos-root",
+            "home_subvol":"enzimos-home","authority_subvol":"enzimos-authority","control_subvol":"enzimos-control"})
+    }
+
+    #[test]
+    fn data_subvolumes_are_optional_known_and_independent() {
+        let mut v = base();
+        validate(&v).unwrap();
+        assert!(data_subvolumes(&v).unwrap().is_empty());
+        v["data_subvols"] = json!({"/var/tmp":"enzimos-var-tmp","/var/log":"enzimos-var-log"});
+        validate(&v).unwrap();
+        assert_eq!(data_subvolumes(&v).unwrap().len(), 2);
+        v["data_subvols"] = json!({"/var/tmp":"enzimos-var-tmp","/var/log":"enzimos-var-tmp"});
+        assert!(validate(&v).is_err());
+        v["data_subvols"] = json!({"/var/tmp":"enzimos-home"});
+        assert!(validate(&v).is_err());
+        v["data_subvols"] = json!({"/srv":"enzimos-srv"});
+        assert!(validate(&v).is_err());
+        v["data_subvols"] = json!({"/var/tmp":"../escape"});
+        assert!(validate(&v).is_err());
+    }
 }

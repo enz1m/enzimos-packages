@@ -127,6 +127,7 @@ fn qualify_mounts(rows: &[mountinfo::Row], datasets: &[Dataset], filesystem: &st
                 "/var/lib/enzimos-control",
             ]
             .iter()
+            .chain(crate::storage::DATA_MOUNTS)
             .any(|p| beneath(&row.target, p));
         require(known, "unconfigured persistent backup mount refused")?;
     }

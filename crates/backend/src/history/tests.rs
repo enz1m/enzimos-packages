@@ -135,3 +135,22 @@ fn forgetting_removes_a_file_from_every_snapshot_but_keeps_others() {
         "other files kept"
     );
 }
+
+#[test]
+fn size_cap_acts_once_per_fresh_complete_measurement() {
+    let gib = 1u64 << 30;
+    let usage = |bytes: u64, complete: bool, time: i64| serde_json::json!({"complete": complete, "time": time, "home": {"history_bytes": bytes}});
+    assert!(prune::over_cap(&usage(11 * gib, true, 100), 100 * gib, 50));
+    assert!(!prune::over_cap(&usage(9 * gib, true, 100), 100 * gib, 50));
+    assert!(!prune::over_cap(
+        &usage(11 * gib, false, 100),
+        100 * gib,
+        50
+    ));
+    assert!(!prune::over_cap(&usage(11 * gib, true, 40), 100 * gib, 50));
+    assert!(!prune::over_cap(
+        &serde_json::json!({"complete": true, "time": 100}),
+        100 * gib,
+        50
+    ));
+}

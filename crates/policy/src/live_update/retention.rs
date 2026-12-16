@@ -519,28 +519,24 @@ pub(super) fn make_room(
     let mut points = bootable_points(state)?;
     let enough_space =
         || crate::update_resources::available(&volume.directory).map(|free| free >= needed);
-    if points.len() < boot::KEEP && enough_space()? {
+    // The newest point stays until the new one is applied, so it is not
+    // counted against KEEP here.
+    if points.len() <= boot::KEEP && enough_space()? {
         return Ok(false);
     }
     let current = state.read(CURRENT, LIMIT)?.unwrap_or(Value::Null);
     points.sort_by_key(|row| row["utc_seconds"].as_u64());
-    // Keep an existing verified point until the new point has been published.
     let mut remaining = points.len();
+    let mut retired = false;
     points.pop();
     for candidate in points {
         if candidate["id"] == current["id"] || pending(&candidate) || candidate["pinned"] == true {
             continue;
         }
-        let id = field(&candidate, "id")?;
-        if Plan::observe(&volume, &candidate, control, false)?.is_some() {
-            restore::point(state, id)?;
-            boot::verify(&candidate)?;
-            let mut receipt = value!({"schema":1,"kind":"restore-point","id":id,
-                "snapshot":candidate["snapshot"],"phase":"intent"});
-            state.write(RECEIPT, &receipt)?;
-            retire_point(state, control, &mut receipt, lock)?;
+        if retire_candidate(state, control, &volume, &candidate, lock)? {
+            retired = true;
             remaining -= 1;
-            if remaining < boot::KEEP && enough_space()? {
+            if remaining <= boot::KEEP && enough_space()? {
                 return Ok(true);
             }
         }
@@ -550,9 +546,58 @@ pub(super) fn make_room(
         super::space::explain(free, needed);
     }
     require(free >= needed, super::space::ESP_SPACE)?;
-    Err(Error(
-        "dated restore point retention has no unreferenced candidate".into(),
-    ))
+    // Pinned or still referenced points beyond KEEP never block an update
+    // that fits.
+    Ok(retired)
+}
+
+/// Retire one verified, unreferenced point. `false` when something still
+/// references it.
+fn retire_candidate(
+    state: &State,
+    control: &str,
+    volume: &Volume,
+    candidate: &Value,
+    lock: &files::Lock,
+) -> Result<bool> {
+    let id = field(candidate, "id")?;
+    if Plan::observe(volume, candidate, control, false)?.is_none() {
+        return Ok(false);
+    }
+    restore::point(state, id)?;
+    boot::verify(candidate)?;
+    let mut receipt = value!({"schema":1,"kind":"restore-point","id":id,
+        "snapshot":candidate["snapshot"],"phase":"intent"});
+    state.write(RECEIPT, &receipt)?;
+    retire_point(state, control, &mut receipt, lock)?;
+    Ok(true)
+}
+
+/// Retire every unpinned point older than the newest bootable one.
+fn retire_older(state: &State, control: &str, lock: &files::Lock) -> Result<u64> {
+    let volume = Volume::observe()?;
+    let mut points = bootable_points(state)?;
+    points.sort_by_key(|row| row["utc_seconds"].as_u64());
+    let Some(newest) = points.pop() else {
+        return Ok(0);
+    };
+    let mut removed = 0u64;
+    for candidate in points {
+        if candidate["id"] == newest["id"] || pending(&candidate) || candidate["pinned"] == true {
+            continue;
+        }
+        if retire_candidate(state, control, &volume, &candidate, lock)? {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// After an update is applied its own point is the newest, so older ones go.
+pub(super) fn trim_after_apply(state: &State, control: &str, lock: &files::Lock) -> Result<u64> {
+    resume(state, control, lock)?;
+    idle(state)?;
+    retire_older(state, control, lock)
 }
 
 /// Explicitly remove older unpinned restore points while keeping at least the
@@ -562,32 +607,7 @@ pub(super) fn prune(state: &State, control: &str, lock: &files::Lock) -> Result<
     super::cleanup::superseded_roots(state, control, lock)?;
     reclaim_orphans(state, control, lock)?;
     idle(state)?;
-    let volume = Volume::observe()?;
-    let mut points = bootable_points(state)?;
-    points.sort_by_key(|row| row["utc_seconds"].as_u64());
-    if points.len() <= 1 {
-        return Ok(value!({"status":"removed","removed":0u64,"remaining":points.len() as u64}));
-    }
-    let newest_id = points
-        .last()
-        .and_then(|row| row["id"].as_str())
-        .map(str::to_owned);
-    let mut removed = 0u64;
-    for candidate in points {
-        let id = field(&candidate, "id")?;
-        if newest_id.as_deref() == Some(id) || pending(&candidate) || candidate["pinned"] == true {
-            continue;
-        }
-        if Plan::observe(&volume, &candidate, control, false)?.is_some() {
-            restore::point(state, id)?;
-            boot::verify(&candidate)?;
-            let mut receipt = value!({"schema":1,"kind":"restore-point","id":id,
-                "snapshot":candidate["snapshot"],"phase":"intent"});
-            state.write(RECEIPT, &receipt)?;
-            retire_point(state, control, &mut receipt, lock)?;
-            removed += 1;
-        }
-    }
+    let removed = retire_older(state, control, lock)?;
     let remaining = bootable_points(state)?.len() as u64;
     Ok(value!({"status":"removed","removed":removed,"remaining":remaining}))
 }

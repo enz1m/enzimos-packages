@@ -78,6 +78,14 @@ fn unmentioned(
             "original configured root, home, authority or control protects retirement target",
         )?;
     }
+    for (_, name) in crate::storage::data_subvolumes(configuration)? {
+        require(
+            name != retired
+                && !name.starts_with(&format!("{retired}/"))
+                && rows.iter().all(|row| row["path"] != name),
+            "configured data subvolume protects retirement target",
+        )?;
+    }
     Ok(())
 }
 struct Root {
