@@ -1,9 +1,11 @@
 [Unit]
 Description=Retry keyring credential cleanup
 
+# Account changes start the service through its path unit. This only retries
+# cleanup that failed, such as a TPM eviction while the TPM was busy.
 [Timer]
 OnBootSec=20s
-OnUnitInactiveSec=15min
+OnUnitInactiveSec=1d
 
 [Install]
 WantedBy=timers.target
