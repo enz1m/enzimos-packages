@@ -236,7 +236,8 @@ pub(crate) fn recovery(bytes: &[u8], confirm: bool) -> Result<Value> {
 /// (`share`: the NAS share fields; the passwords come as sealed descriptors).
 #[cfg(feature = "update-worker")]
 pub(crate) fn remote_share(bytes: &[u8], setup: bool) -> Result<Value> {
-    let body = decode(bytes, 2048)?;
+    // A paired server's certificate authority is part of the share fields.
+    let body = decode(bytes, 8192)?;
     fields(
         &body,
         if setup {

@@ -132,7 +132,8 @@ profile enzimos-restic-rotation flags=(attach_disconnected) {
 
 # NAS (SMB share) copies use separate enzimos-restic-native-remote-* profiles:
 # the share is mounted by kernel CIFS in the Restic child's private namespace
-# at /backup-remote before the child loses its network namespace.
+# at /backup-remote before the child loses its network namespace. For a paired
+# enzimOS Server, /backup-remote holds only the backup relay's socket.
 profile enzimos-restic-restore flags=(attach_disconnected) {
   include <abstractions/base>
   /usr/bin/restic mrix,
@@ -235,8 +236,14 @@ profile enzimos-restic-native-replicate flags=(attach_disconnected) {
   /etc/enzimos/{backup.password,backup-remote.password} r,
   /sys/kernel/mm/transparent_hugepage/hpage_pmd_size r,
   capability dac_override,
-  # The kernel SMB client reaches the NAS; Restic itself has no network.
-  audit deny network,
+  # The kernel SMB client reaches the NAS, or the backup relay's socket a
+  # paired server; Restic itself has no other network.
+  /backup-remote/rest.sock rw,
+  network unix stream,
+  audit deny network inet,
+  audit deny network inet6,
+  audit deny network netlink,
+  audit deny network packet,
   audit deny /etc/shadow r,
   deny /etc/enzimos/backup-remote.share-password r,
   deny /etc/enzimos/{backup-remote.identity,backup-remote.hosts} r,
@@ -261,8 +268,14 @@ profile enzimos-restic-native-retrieve flags=(attach_disconnected) {
   /etc/enzimos/{backup.password,backup-remote.password} r,
   /sys/kernel/mm/transparent_hugepage/hpage_pmd_size r,
   capability dac_override,
-  # The kernel SMB client reaches the NAS; Restic itself has no network.
-  audit deny network,
+  # The kernel SMB client reaches the NAS, or the backup relay's socket a
+  # paired server; Restic itself has no other network.
+  /backup-remote/rest.sock rw,
+  network unix stream,
+  audit deny network inet,
+  audit deny network inet6,
+  audit deny network netlink,
+  audit deny network packet,
   audit deny /etc/shadow r,
   deny /etc/enzimos/backup-remote.share-password r,
   deny /etc/enzimos/{backup-remote.identity,backup-remote.hosts} r,
@@ -284,8 +297,14 @@ profile enzimos-restic-native-remote-rotation-read flags=(attach_disconnected) {
   /etc/enzimos/backup-remote{,-rotation,-retired,-setup}.password r,
   /sys/kernel/mm/transparent_hugepage/hpage_pmd_size r,
   capability dac_override,
-  # The kernel SMB client reaches the NAS; Restic itself has no network.
-  audit deny network,
+  # The kernel SMB client reaches the NAS, or the backup relay's socket a
+  # paired server; Restic itself has no other network.
+  /backup-remote/rest.sock rw,
+  network unix stream,
+  audit deny network inet,
+  audit deny network inet6,
+  audit deny network netlink,
+  audit deny network packet,
   audit deny /etc/shadow r,
   deny /etc/enzimos/backup-remote.share-password r,
   deny /etc/enzimos/{backup-remote.identity,backup-remote.hosts} r,
@@ -307,8 +326,14 @@ profile enzimos-restic-native-remote-initialize flags=(attach_disconnected) {
   /etc/enzimos/backup-remote{,-rotation,-retired,-setup}.password r,
   /sys/kernel/mm/transparent_hugepage/hpage_pmd_size r,
   capability dac_override,
-  # The kernel SMB client reaches the NAS; Restic itself has no network.
-  audit deny network,
+  # The kernel SMB client reaches the NAS, or the backup relay's socket a
+  # paired server; Restic itself has no other network.
+  /backup-remote/rest.sock rw,
+  network unix stream,
+  audit deny network inet,
+  audit deny network inet6,
+  audit deny network netlink,
+  audit deny network packet,
   audit deny /etc/shadow r,
   deny /etc/enzimos/backup-remote.share-password r,
   deny /etc/enzimos/{backup-remote.identity,backup-remote.hosts} r,
@@ -330,8 +355,14 @@ profile enzimos-restic-native-remote-check flags=(attach_disconnected) {
   /etc/enzimos/backup-remote{,-rotation,-retired,-setup}.password r,
   /sys/kernel/mm/transparent_hugepage/hpage_pmd_size r,
   capability dac_override,
-  # The kernel SMB client reaches the NAS; Restic itself has no network.
-  audit deny network,
+  # The kernel SMB client reaches the NAS, or the backup relay's socket a
+  # paired server; Restic itself has no other network.
+  /backup-remote/rest.sock rw,
+  network unix stream,
+  audit deny network inet,
+  audit deny network inet6,
+  audit deny network netlink,
+  audit deny network packet,
   audit deny /etc/shadow r,
   deny /etc/enzimos/backup-remote.share-password r,
   deny /etc/enzimos/{backup-remote.identity,backup-remote.hosts} r,
@@ -356,8 +387,14 @@ profile enzimos-restic-native-remote-backup flags=(attach_disconnected) {
   /etc/enzimos/backup-remote.password r,
   /sys/kernel/mm/transparent_hugepage/hpage_pmd_size r,
   capability dac_override,
-  # The kernel SMB client reaches the NAS; Restic itself has no network.
-  audit deny network,
+  # The kernel SMB client reaches the NAS, or the backup relay's socket a
+  # paired server; Restic itself has no other network.
+  /backup-remote/rest.sock rw,
+  network unix stream,
+  audit deny network inet,
+  audit deny network inet6,
+  audit deny network netlink,
+  audit deny network packet,
   audit deny /etc/shadow r,
   deny /backup-source/** wklx,
   deny /backup-source/system/etc/enzimos/backup{.,.next-,.rotation-,.retired-}password r,

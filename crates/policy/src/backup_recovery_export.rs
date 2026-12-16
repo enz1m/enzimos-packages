@@ -264,6 +264,10 @@ pub fn export_locked(
     authorize()?;
     lock.recheck()?;
     if share_primary() {
+        require(
+            !crate::backup_remote_endpoint::configured_server(),
+            crate::backup_remote_endpoint::SERVER_UNSUPPORTED,
+        )?;
         return export_share_locked(guard, lock, uid, authorize);
     }
     let configuration = Configuration::open()?;

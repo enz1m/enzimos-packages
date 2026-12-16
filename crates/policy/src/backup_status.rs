@@ -385,8 +385,14 @@ fn remote_summary(body: Option<&[u8]>) -> Value {
     if crate::backup_remote_endpoint::validate(&v).is_err() {
         return value!({"state":"invalid"});
     }
-    let mut summary = value!({"state":"configured","transport":"smb","server":v["server"],"share":v["share"],
-        "folder":v["folder"],"user":v["user"],"domain":v.get("domain").cloned().unwrap_or(Value::Null)});
+    let server = crate::backup_remote_endpoint::server(&v);
+    let mut summary = if server {
+        value!({"state":"configured","transport":"enzimos-server","host":v["host"],"port":v["port"],
+            "repository":v["repository"]})
+    } else {
+        value!({"state":"configured","transport":"smb","server":v["server"],"share":v["share"],
+            "folder":v["folder"],"user":v["user"],"domain":v.get("domain").cloned().unwrap_or(Value::Null)})
+    };
     // Metadata only: whether the share password, the repository password and
     // the pinned repository (for exactly this configuration) are in place.
     for (key, ready) in crate::backup_restic_runtime::remote_share::readiness(bytes)
@@ -395,12 +401,21 @@ fn remote_summary(body: Option<&[u8]>) -> Value {
     {
         summary[key] = ready.clone();
     }
-    summary["location"] = value!(format!(
-        "smb://{}/{}/{}",
-        v["server"].as_str().unwrap_or_default(),
-        v["share"].as_str().unwrap_or_default(),
-        v["folder"].as_str().unwrap_or_default()
-    ));
+    summary["location"] = value!(if server {
+        format!(
+            "enzimos-server://{}:{}/{}",
+            v["host"].as_str().unwrap_or_default(),
+            v["port"].as_u64().unwrap_or_default(),
+            v["repository"].as_str().unwrap_or_default()
+        )
+    } else {
+        format!(
+            "smb://{}/{}/{}",
+            v["server"].as_str().unwrap_or_default(),
+            v["share"].as_str().unwrap_or_default(),
+            v["folder"].as_str().unwrap_or_default()
+        )
+    });
     summary
 }
 fn public_configuration(bytes: &[u8]) -> Result<()> {
