@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: MIT
+# Weekly, so a week on battery power only delays it.
+[Timer]
+OnCalendar=weekly
+Persistent=true
+RandomizedDelaySec=6h
+[Install]
+WantedBy=timers.target

@@ -537,13 +537,14 @@ fn require_layout(guard: &storage_runtime::Guard, installed_bytes: u64) -> Resul
         update_resources::available(root)? >= needed,
         "insufficient Btrfs space for live update",
     )?;
-    let report =
-        operation::update_query("/usr/bin/btrfs", &["filesystem", "usage", "-b", "/"], 65536)?;
-    let usage = std::str::from_utf8(&report).map_err(|_| Error("Btrfs usage encoding".into()))?;
-    let unallocated = usage
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("Device unallocated:"))
-        .and_then(|v| v.trim().parse::<u64>().ok());
+    let mut unallocated = unallocated_bytes()?;
+    if unallocated.is_some_and(|n| n < 512 * MIB) {
+        // Free space can sit in partly used data chunks; compact a few once.
+        if let Err(error) = crate::maintenance::quick_balance(root.as_fd()) {
+            eprintln!("managed live update: Btrfs space reclaim failed: {error}");
+        }
+        unallocated = unallocated_bytes()?;
+    }
     require(
         unallocated.is_some_and(|n| n >= 512 * MIB),
         "insufficient unallocated Btrfs metadata reserve",
@@ -555,6 +556,16 @@ fn require_layout(guard: &storage_runtime::Guard, installed_bytes: u64) -> Resul
         "managed live update requires an independently mounted ESP",
     )?;
     Ok(())
+}
+
+fn unallocated_bytes() -> Result<Option<u64>> {
+    let report =
+        operation::update_query("/usr/bin/btrfs", &["filesystem", "usage", "-b", "/"], 65536)?;
+    let usage = std::str::from_utf8(&report).map_err(|_| Error("Btrfs usage encoding".into()))?;
+    Ok(usage
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("Device unallocated:"))
+        .and_then(|v| v.trim().parse::<u64>().ok()))
 }
 
 /// The `%FILES%` section of a local Pacman database entry.

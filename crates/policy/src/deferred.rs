@@ -3,9 +3,10 @@
 use crate::{identity, operation};
 use enzimos_platform::{Error, Result, json, require};
 use serde_json::{Value, json as value};
-pub(crate) const ACTIONS: [(&str, &str); 4] = [
+pub(crate) const ACTIONS: [(&str, &str); 5] = [
     ("scrub", "enzimos-scrub.service"),
     ("trim", "enzimos-trim.service"),
+    ("balance", "enzimos-balance.service"),
     ("backup", "enzimos-backup.service"),
     ("authority", "enzimos-authority-refresh.service"),
 ];

@@ -80,7 +80,7 @@ fn run(args: &[String]) -> Result<Value> {
         ("disk-unlock", "status" | "boot") => &[],
         ("disk-unlock", "set") => &["mode"],
         ("deferred", "status" | "resume") => &[],
-        ("maintenance", "trim" | "scrub") => &[],
+        ("maintenance", "trim" | "scrub" | "balance") => &[],
         ("deferred", "clear") => &["action"],
         ("delivery", "grant") => &["id", "export", "uid"],
         ("delivery", "cancel") => &["id", "grant-sha256"],

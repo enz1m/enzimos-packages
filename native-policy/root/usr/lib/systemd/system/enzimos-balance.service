@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Return partly used space on the owned enzimOS Btrfs filesystem
+ConditionACPower=true
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/enzimos/defer-while-gaming /usr/lib/enzimos-native/enzimos-policy maintenance balance
+Nice=19
+CPUSchedulingPolicy=idle
+IOSchedulingClass=idle
+# Defer only contention before a maintenance command starts.
+Restart=no
+RestartForceExitStatus=75
+RestartMode=direct
+RestartSec=15min

@@ -10,6 +10,7 @@ enable enzimos-home-history.timer
 enable enzimos-history-measure.timer
 enable enzimos-scrub.timer
 enable enzimos-trim.timer
+enable enzimos-balance.timer
 enable enzimos-deferred.timer
 enable enzimos-generation-retention.timer
 enable enzimos-hardware-drivers.timer
