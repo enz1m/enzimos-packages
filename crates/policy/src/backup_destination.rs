@@ -89,6 +89,23 @@ pub(crate) fn stable(uuid: &str, repository_sha256: &Value, topology: &Value) ->
 /// are replaced by the same filesystem/header/topology they stand for. Worker
 /// handoffs keep comparing the full context within one mount.
 pub(crate) fn stable_context(context: &mut Value) -> Result<()> {
+    stable_fields(
+        context,
+        ["root_directory", "repository_directory"],
+        "header",
+    )
+}
+/// [`stable_context`] for a remote copy context, whose destination fields
+/// are named `local_*`: a standalone copy or retrieval reviews under one
+/// temporary mount of the backup drive and runs under another.
+///
+/// # Errors
+///
+/// Fails when the destination evidence has no filesystem UUID.
+pub fn stable_remote_copy_context(context: &mut Value) -> Result<()> {
+    stable_fields(context, ["local_root", "local_repository"], "local_header")
+}
+fn stable_fields(context: &mut Value, directories: [&str; 2], header: &str) -> Result<()> {
     let evidence = &context["destination"];
     let uuid = evidence["filesystem"]["filesystem_uuid"]
         .as_str()
@@ -100,15 +117,15 @@ pub(crate) fn stable_context(context: &mut Value) -> Result<()> {
         &evidence["topology"],
     );
     context["destination"] = stable_destination;
-    for key in ["root_directory", "repository_directory"] {
+    for key in directories {
         let d = &context[key];
         if !d.is_null() {
             context[key] =
                 value!({"inode":d["inode"],"mode":d["mode"],"uid":d["uid"],"gid":d["gid"]});
         }
     }
-    if !context["header"].is_null() {
-        context["header"] = value!({"sha256":context["header"]["sha256"]});
+    if !context[header].is_null() {
+        context[header] = value!({"sha256":context[header]["sha256"]});
     }
     Ok(())
 }
