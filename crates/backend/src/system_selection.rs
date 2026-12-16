@@ -256,6 +256,11 @@ pub(crate) fn validate(schema: u64, v: &Value) -> Result<()> {
                     .iter()
                     .any(|driver| driver.package() == package && driver.dkms().is_some())
         }
+        47 => {
+            fields(v, "package change")?;
+            matches!(text(v, "change")?, "install" | "remove")
+                && enzimos_platform::mesh_providers::known(text(v, "package")?)
+        }
         _ => false,
     };
     require(valid, "job-plan-invalid")

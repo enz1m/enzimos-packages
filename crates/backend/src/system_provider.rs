@@ -408,6 +408,7 @@ impl Native {
             "update-recovery" => enzimos_policy::update_interruption::observation()?,
             "ai-component-change" => enzimos_policy::ai_components::observation(selection)?,
             "hardware-driver-change" => enzimos_policy::hardware_drivers::observation(selection)?,
+            "mesh-provider-change" => enzimos_policy::mesh_providers::observation(selection)?,
             "hardware-driver-rebuild" => value!({
                 "package": selection["package"],
                 "kernel": selection["kernel"],
@@ -636,6 +637,7 @@ impl Provider for Native {
             "ai-component-change",
             "hardware-driver-change",
             "hardware-driver-rebuild",
+            "mesh-provider-change",
             "file-restore-deliver",
             "file-restore-grant",
             "delivery-cancel",
@@ -854,7 +856,10 @@ impl Provider for Native {
             .ok_or_else(|| Error("job-request-invalid".into()))?;
         if matches!(
             role,
-            "ai-component-change" | "hardware-driver-change" | "hardware-driver-rebuild"
+            "ai-component-change"
+                | "hardware-driver-change"
+                | "hardware-driver-rebuild"
+                | "mesh-provider-change"
         ) {
             let schema = super::system_wire::OPERATIONS
                 .iter()
@@ -876,6 +881,10 @@ impl Provider for Native {
                     &plan["observation"],
                 ),
                 "hardware-driver-rebuild" => Ok(()),
+                "mesh-provider-change" => enzimos_policy::mesh_providers::recheck(
+                    &plan["selection"],
+                    &plan["observation"],
+                ),
                 _ => {
                     enzimos_policy::ai_components::recheck(&plan["selection"], &plan["observation"])
                 }
@@ -1140,6 +1149,14 @@ impl Provider for Native {
                 &plan["observation"],
             );
         }
+        if plan["operation"] == "mesh-provider-change" {
+            progress("validating")?;
+            commit()?;
+            return enzimos_policy::mesh_providers::change(
+                &plan["selection"],
+                &plan["observation"],
+            );
+        }
         if plan["operation"] == "hardware-driver-rebuild" {
             progress("validating")?;
             commit()?;
@@ -1262,6 +1279,7 @@ impl Provider for Native {
             "live-updates" => enzimos_policy::live_update::settings_view()?,
             "ai-components" => enzimos_policy::ai_components::status()?,
             "hardware-drivers" => enzimos_policy::hardware_drivers::status()?,
+            "mesh-providers" => enzimos_policy::mesh_providers::status()?,
             "backups" => crate::backup_status_query::query(&self.guard)?,
             "backup-points" => self.backup_points()?,
             "network-trust" => enzimos_policy::network_trust::connections()?,

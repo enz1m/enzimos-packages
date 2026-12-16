@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Stable System1 operation ordering shared by wire admission and protection ledgers.
 /// System operation names in their stable wire order.
-pub const OPERATIONS: [&str; 44] = [
+pub const OPERATIONS: [&str; 45] = [
     "backup-create",
     "recovery-prepare",
     "update-apply",
@@ -46,4 +46,5 @@ pub const OPERATIONS: [&str; 44] = [
     "ai-component-change",
     "hardware-driver-change",
     "hardware-driver-rebuild",
+    "mesh-provider-change",
 ];

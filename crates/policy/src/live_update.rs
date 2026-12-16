@@ -631,7 +631,7 @@ fn component_change(t: &Transaction, live: &BTreeMap<String, String>) -> Result<
             .as_str()
             .is_some_and(|extra| t.add.iter().any(|pkg| pkg.name == extra))
     });
-    let repository = enzimos_platform::hardware_drivers::repository(name);
+    let repository = enzimos_platform::mesh_providers::optional_repository(name);
     let named = match plan["change"].as_str() {
         Some("install") => {
             t.add.iter().any(|pkg| {

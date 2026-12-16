@@ -1,0 +1,3 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT -->
+<zone target="%%REJECT%%"><short>Private network (enzimOS)</short><description>Tunnel interfaces of Tailscale and NetBird. Nothing is reachable except the remote access listeners the administrator approved and Phone Link while it is on.</description><interface name="tailscale0"/><interface name="wt0"/><port protocol="tcp" port="9470"/><port protocol="udp" port="9471-9599"/></zone>

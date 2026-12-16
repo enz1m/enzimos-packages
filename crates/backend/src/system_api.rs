@@ -53,6 +53,7 @@ pub(crate) fn continues_without_session(operation: &str) -> bool {
             | "ai-component-change"
             | "hardware-driver-change"
             | "hardware-driver-rebuild"
+            | "mesh-provider-change"
     )
 }
 /// Session boundary of one admitted job. Returns `Ok(true)` exactly once, on
@@ -221,6 +222,9 @@ impl<P: Provider> Api<P> {
         }
         if operations.contains(&"hardware-driver-change") {
             queries.push("hardware-drivers");
+        }
+        if operations.contains(&"mesh-provider-change") {
+            queries.push("mesh-providers");
         }
         let offered = live["operations"].as_array().cloned().unwrap_or_default();
         operations.retain(|operation| {

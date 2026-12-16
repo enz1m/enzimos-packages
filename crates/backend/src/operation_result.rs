@@ -335,7 +335,7 @@ pub(crate) fn validate(record: &Value) -> Result<()> {
             r["package"] == s["package"]
                 && matches!(r["status"].as_str(), Some("built" | "build-failed"))
         }
-        Some("ai-component-change" | "hardware-driver-change") => {
+        Some("ai-component-change" | "hardware-driver-change" | "mesh-provider-change") => {
             fields(r, "status package")?;
             r["package"] == s["package"]
                 && match r["status"].as_str() {

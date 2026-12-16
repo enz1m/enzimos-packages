@@ -124,6 +124,7 @@ pub mod generation_publish_runtime;
 pub mod generation_stage;
 pub mod graphical_recovery;
 pub mod hardware_drivers;
+pub mod mesh_providers;
 pub mod history;
 pub mod home_history_auto;
 pub mod home_history_control;

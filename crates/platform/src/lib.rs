@@ -16,6 +16,7 @@ pub mod fsview;
 pub mod json;
 pub mod local_restic;
 pub mod memfile;
+pub mod mesh_providers;
 pub mod mount_identity;
 pub mod mountinfo;
 pub mod named_retirement;

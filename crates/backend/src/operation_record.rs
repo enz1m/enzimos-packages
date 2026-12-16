@@ -189,7 +189,7 @@ pub(crate) fn public(body: &Value) -> Result<Value> {
     }
     if matches!(
         body["operation"].as_str(),
-        Some("ai-component-change" | "hardware-driver-change")
+        Some("ai-component-change" | "hardware-driver-change" | "mesh-provider-change")
     ) {
         result.insert(
             "ai_component_review".into(),

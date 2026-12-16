@@ -122,7 +122,7 @@ fn prepare(
                     alpm_db_get_pkg(local, cname.as_ptr()).is_null(),
                     "job-plan-changed",
                 )?;
-                let package = match enzimos_platform::hardware_drivers::repository(name) {
+                let package = match enzimos_platform::mesh_providers::optional_repository(name) {
                     Some(repository) => sync_package(handle, &cname, &|db| repository.serves(db))?,
                     None => {
                         let repo = session

@@ -43,7 +43,7 @@ const PACMAN: &str = "/usr/bin/pacman";
 
 /// Run pacman and return its output. A lookup (`-Q`, `-Si`) prints what it found and exits with
 /// the number of names it did not find, so only a resolution (`-Sp`) must succeed.
-fn pacman(args: &[&str], lookup: bool) -> Option<String> {
+pub(crate) fn pacman(args: &[&str], lookup: bool) -> Option<String> {
     let output =
         enzimos_platform::process::run(PACMAN, args, &[], Duration::from_secs(20), LIMIT).ok()?;
     if !lookup && !output.status.success() {
@@ -80,7 +80,7 @@ fn size(text: &str) -> Option<u64> {
 }
 
 /// Parse `pacman -Si` output into repository and sizes per package.
-fn parse_info(text: &str) -> BTreeMap<String, (String, u64, u64)> {
+pub(crate) fn parse_info(text: &str) -> BTreeMap<String, (String, u64, u64)> {
     let mut rows = BTreeMap::new();
     for block in text.split("\n\n") {
         let field = |key: &str| {

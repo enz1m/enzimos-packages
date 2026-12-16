@@ -123,23 +123,28 @@ fn installed() -> Result<BTreeMap<String, String>> {
         .collect()
 }
 
-/// Whether `name` is an optional package that Settings installs by itself (AI or driver).
+/// Whether `name` is an optional package that Settings installs by itself (AI, driver or
+/// private network provider).
 pub fn optional_package(name: &str) -> bool {
     COMPONENTS.iter().any(|component| component.package == name)
         || enzimos_platform::hardware_drivers::known(name)
+        || enzimos_platform::mesh_providers::known(name)
 }
 
-/// Whether an optional package serves hardware present on this boot.
+/// Whether an optional package may be installed on this boot: it serves hardware present now,
+/// or it is a private network provider, which every computer may install.
 pub fn optional_detected(name: &str) -> bool {
     detect().iter().any(|component| component.package == name)
         || enzimos_platform::hardware_drivers::detected(name)
+        || enzimos_platform::mesh_providers::known(name)
 }
 
-/// The two allowlisted optional package catalogs that share this transaction.
+/// The allowlisted optional package catalogs that share this transaction.
 #[derive(Clone, Copy)]
 pub(crate) enum Catalog {
     Ai,
     Driver,
+    Mesh,
 }
 
 impl Catalog {
@@ -147,6 +152,7 @@ impl Catalog {
         match self {
             Self::Ai => ORIGINS,
             Self::Driver => crate::hardware_drivers::ORIGINS,
+            Self::Mesh => crate::mesh_providers::ORIGINS,
         }
     }
 
@@ -154,6 +160,7 @@ impl Catalog {
         match self {
             Self::Ai => selection_state(selection),
             Self::Driver => crate::hardware_drivers::selection_state(selection),
+            Self::Mesh => crate::mesh_providers::selection_state(selection),
         }
     }
 
@@ -161,6 +168,8 @@ impl Catalog {
         match self {
             Self::Ai => detect().iter().any(|row| row.package == package),
             Self::Driver => enzimos_platform::hardware_drivers::detected(package),
+            // A removed provider is simply absent; nothing offers it again on its own.
+            Self::Mesh => false,
         }
     }
 
@@ -168,7 +177,9 @@ impl Catalog {
     /// it: further prebuilt modules and kernel headers for a driver.
     fn target(self, selection: &Value, current: &Value) -> Result<(String, Vec<String>)> {
         match self {
-            Self::Ai => Ok((json::string(&selection["package"])?.to_owned(), Vec::new())),
+            Self::Ai | Self::Mesh => {
+                Ok((json::string(&selection["package"])?.to_owned(), Vec::new()))
+            }
             Self::Driver => crate::hardware_drivers::target(selection, current),
         }
     }
@@ -577,15 +588,14 @@ pub(crate) fn transact(
             let name = json::string(&row["name"])?;
             let version = json::string(&row["version"])?;
             if !optional_package(name)
-                && let Some(identity) =
-                    dependency_identity(
-                        Path::new("/var/lib/pacman/local"),
-                        name,
-                        version,
-                        plan["extras"]
-                            .as_array()
-                            .is_some_and(|extras| extras.iter().any(|extra| extra == name)),
-                    )?
+                && let Some(identity) = dependency_identity(
+                    Path::new("/var/lib/pacman/local"),
+                    name,
+                    version,
+                    plan["extras"]
+                        .as_array()
+                        .is_some_and(|extras| extras.iter().any(|extra| extra == name)),
+                )?
             {
                 owned.insert(name.into(), value!({"version":version,"identity":identity}));
             }
@@ -727,7 +737,10 @@ mod tests {
             Some(json::sha256(dependency))
         );
         let explicit = b"%NAME%\nlibfoo\n\n%VERSION%\n1.0-1\n\n";
-        assert_eq!(desc_identity(explicit, "libfoo", "1.0-1", false).unwrap(), None);
+        assert_eq!(
+            desc_identity(explicit, "libfoo", "1.0-1", false).unwrap(),
+            None
+        );
         // Kernel headers a driver request named are explicit and still recorded.
         assert_eq!(
             desc_identity(explicit, "libfoo", "1.0-1", true).unwrap(),

@@ -1132,3 +1132,80 @@ pub use publication::atomic_relative_retained;
 pub use publication::atomic_replace_original;
 pub use publication::public_directory_mode;
 pub use publication::public_file_mode;
+
+/// Remove `name` below `parent` and everything inside it without following symlinks or
+/// leaving the parent's mount. A member on another mount is refused before anything is
+/// removed beneath it. Returns `false` when `name` is absent.
+///
+/// # Errors
+///
+/// Fails on a mount crossing, more than `maximum` members in total, or an unlink failure.
+pub fn remove_tree(parent: &File, name: &std::ffi::OsStr, maximum: usize) -> Result<bool> {
+    use std::os::fd::AsFd;
+    let mount = crate::mount_identity::id(parent.as_fd(), true)?;
+    let mut budget = maximum;
+    remove_member(parent, name, mount, &mut budget, 0)
+}
+
+#[allow(unsafe_code, reason = "Linux syscall ABI (fstatat, unlinkat).")]
+fn remove_member(
+    parent: &File,
+    name: &std::ffi::OsStr,
+    mount: u64,
+    budget: &mut usize,
+    depth: usize,
+) -> Result<bool> {
+    use std::os::fd::AsFd;
+    require(depth <= 64, "tree removal depth bound")?;
+    require(
+        !name.is_empty() && name != "." && name != ".." && !name.as_bytes().contains(&b'/'),
+        "invalid file name",
+    )?;
+    *budget = budget
+        .checked_sub(1)
+        .ok_or_else(|| Error("tree removal member bound".into()))?;
+    let cname = CString::new(name.as_bytes()).map_err(|_| Error("invalid file name".into()))?;
+    // SAFETY: `libc::stat` is a plain C struct for which all-zero bytes are valid.
+    let mut status: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `cname` is NUL-terminated, `status` is writable, `parent` stays open.
+    if unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            cname.as_ptr(),
+            &raw mut status,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(false);
+        }
+        return Err(Error(format!("tree removal stat failed: {error}")));
+    }
+    let directory = status.st_mode & libc::S_IFMT == libc::S_IFDIR;
+    if directory {
+        let child = openat(
+            parent.as_raw_fd(),
+            name,
+            libc::O_RDONLY | libc::O_DIRECTORY,
+            0,
+        )?;
+        require(
+            crate::mount_identity::id(child.as_fd(), true)? == mount,
+            "tree removal refuses a mount point",
+        )?;
+        for member in directory_names(&child, 131_072)? {
+            remove_member(&child, &member, mount, budget, depth + 1)?;
+        }
+    }
+    let flags = if directory { libc::AT_REMOVEDIR } else { 0 };
+    // SAFETY: `cname` is NUL-terminated and `parent` keeps its descriptor open for the call.
+    if unsafe { libc::unlinkat(parent.as_raw_fd(), cname.as_ptr(), flags) } != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ENOENT) {
+            return Err(Error(format!("tree removal unlink failed: {error}")));
+        }
+    }
+    Ok(true)
+}

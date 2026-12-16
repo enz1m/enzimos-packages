@@ -1,0 +1,10 @@
+[Trigger]
+Type = Package
+Operation = Upgrade
+Target = tailscale
+Target = netbird
+
+[Action]
+Description = Restarting private network daemons...
+When = PostTransaction
+Exec = /usr/bin/systemctl try-restart tailscaled.service netbird.service
