@@ -78,12 +78,21 @@ fn refuse(code: &'static str, detail: &str) -> Error {
     Error(format!("{code}: {detail}"))
 }
 /// A Settings request: the share fields of `backup-remote.json` (schema 2),
-/// without a schema. Returns the configuration document.
+/// without a schema, or a paired server's fields (schema 3, with
+/// `"kind":"server"`). Returns the configuration document.
 ///
 /// # Errors
 /// `remote-share-invalid` for unknown or missing fields or a value outside
 /// the closed share syntax.
 pub fn selection(v: &Value) -> Result<Value> {
+    if endpoint::server(v) {
+        json::fields(v, "kind host port repository ca_pem")
+            .map_err(|e| refuse("remote-share-invalid", &e.0))?;
+        let mut configuration = v.clone();
+        configuration["schema"] = value!(3);
+        endpoint::validate(&configuration).map_err(|e| refuse("remote-share-invalid", &e.0))?;
+        return Ok(configuration);
+    }
     let fields = if v.get("domain").is_some() {
         "server share folder user domain"
     } else {
@@ -640,6 +649,35 @@ mod tests {
             probe(None, Some(libc::SIGALRM), b"", b""),
             Probe::Unknown("remote-share-unreachable")
         );
+    }
+    #[test]
+    fn a_paired_server_is_a_schema_3_destination() {
+        let ca = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        let request = value!({"kind":"server","host":"tower.local","port":8443,
+            "repository":"a1B2_c3-D4e5F6g7","ca_pem":ca});
+        let configuration = selection(&request).unwrap();
+        assert_eq!(configuration["schema"], 3);
+        let e = endpoint::endpoint(&configuration).unwrap();
+        assert_eq!(e.relay(), Some(("tower.local", 8443, "a1B2_c3-D4e5F6g7")));
+        assert_eq!(endpoint::ca_pem(&configuration).unwrap(), ca);
+        for bad in [
+            value!({"kind":"server","host":"tower.local","port":8443,"repository":"a"}),
+            value!({"kind":"server","host":"tower.local","port":70000,"repository":"a","ca_pem":ca}),
+            value!({"kind":"server","host":"tower.local","port":8443,"repository":"a/b","ca_pem":ca}),
+            value!({"kind":"server","host":"tower.local","port":8443,"repository":"a","ca_pem":"x"}),
+            value!({"kind":"server","host":"tower.local","port":8443,"repository":"a","ca_pem":ca,"user":"ann"}),
+        ] {
+            assert_eq!(
+                code(&selection(&bad).unwrap_err()),
+                Some("remote-share-invalid"),
+                "{bad}"
+            );
+        }
+        // A share stays a share.
+        let share =
+            selection(&value!({"server":"nas.local","share":"b","folder":"f","user":"u"})).unwrap();
+        assert_eq!(share["schema"], 2);
+        assert!(!endpoint::server(&share));
     }
     #[test]
     fn live_and_staged_share_inputs_never_enter_a_backup() {

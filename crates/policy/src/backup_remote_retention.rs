@@ -113,6 +113,11 @@ pub fn after_copy_locked(
     let outcome = (|| {
         crate::operation::root_only()?;
         crate::namespaces::initial()?;
+        // The server keeps history append-only; its administrator removes
+        // old backups in a cleanup window.
+        if crate::backup_remote_endpoint::configured_server() {
+            return Ok(value!({"status":"kept-by-server","removed":0}));
+        }
         let policy = crate::backup_retention::policy()?;
         if policy["automatic"] != true {
             return Ok(value!({"status":"automatic-cleanup-off","removed":0}));
