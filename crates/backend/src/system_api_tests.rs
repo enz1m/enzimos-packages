@@ -742,9 +742,7 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
     for (schema, name) in [(36, "live-update-check"), (37, "live-update-apply")] {
         let mut submit = json!({"schema":schema,"operation":name,"request_id":id,
             "action":"submit","plan_sha256":"a".repeat(64),"allow_interaction":true});
-        if schema == 37 {
-            submit["selection"] = Value::Null;
-        }
+        submit["selection"] = Value::Null;
         assert!(matches!(
             proxy.call::<_, _, String>("Operation", &submit.to_string()).await,
             Err(zbus::Error::MethodError(_, Some(reason), _)) if reason == "service-busy"

@@ -36,6 +36,7 @@ fn selection(schema: u64) -> Value {
         30 => v!({"hourly":1,"daily":2,"weekly":3,"monthly":4,"yearly":5,"manual":1}),
         31 => v!({"automatic":true,"last":3,"daily":14,"weekly":8,"monthly":12,"yearly":2}),
         32 => v!({"mode":"balanced","risk_acknowledged":false}),
+        36 => v!({"allow_metered":false}),
         44 => v!({"package":"enzimos-openvino-npu","change":"install"}),
         45 => v!({"package":"enzimos-driver-ipts","change":"install"}),
         46 => v!({"package":"enzimos-driver-ipts","kernel":"7.3.8-arch1-1"}),
@@ -210,4 +211,14 @@ fn ai_changes_accept_only_catalog_packages_and_require_submit_authority() {
         operation.authorization(),
         ("dev.enzim.system.ai-component-change".into(), true),
     );
+}
+
+#[test]
+fn update_check_takes_only_a_metered_download_choice() {
+    let mut body = request(36, "plan");
+    assert!(admitted(&body));
+    body["selection"] = v!({"allow_metered":"yes"});
+    assert!(!admitted(&body));
+    body["selection"] = v!({"allow_metered":true,"review_sha256":"a".repeat(64)});
+    assert!(!admitted(&body));
 }

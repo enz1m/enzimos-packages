@@ -286,7 +286,7 @@ pub(crate) fn validate(record: &Value) -> Result<()> {
                 fields(r, "status message")?;
                 update_diagnostic(&r["message"])
             }
-            Some("available" | "up-to-date" | "postponed") => {
+            Some("available" | "up-to-date" | "postponed" | "metered") => {
                 fields(r, "status review_sha256")?;
                 sha(&r["review_sha256"])
             }

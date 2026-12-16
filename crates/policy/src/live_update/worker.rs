@@ -90,6 +90,12 @@ pub(super) fn recorded_databases(review: &Value) -> Result<Value> {
 ///
 /// Refuses a disabled mode, unsafe storage, a busy writer or an untrusted release.
 pub fn check() -> Result<Value> {
+    check_with(true)
+}
+
+/// Check for updates. On a metered connection, `allow_metered` false records the
+/// update and its download size with status `metered` instead of downloading it.
+fn check_with(allow_metered: bool) -> Result<Value> {
     require(enabled()?, "managed live update mode disabled")?;
     require(
         !crate::storage_runtime::live_preview(),
@@ -109,12 +115,18 @@ pub fn check() -> Result<Value> {
     let state = State::open(true)?;
     super::restore::idle(&state)?;
     let check = rolling_update::Check::observe()?;
-    let predicted = if check.review["status"] == "available" {
+    let metered = check.review["status"] == "available"
+        && !allow_metered
+        && crate::hardware_drivers::network().1;
+    let predicted = if check.review["status"] == "available" && !metered {
         predict(&check, guard.root_descriptor()?)?
     } else {
         Value::Null
     };
     let mut review = check.review;
+    if metered {
+        review["status"] = value!("metered");
+    }
     review["predicted"] = predicted;
     let databases = recorded_databases(&review)?;
     let epoch = trust::epoch(&state, &databases)?;
@@ -148,9 +160,9 @@ pub fn check() -> Result<Value> {
 /// # Errors
 ///
 /// Refuses an invalid job identity or a failed update check.
-pub fn check_reviewed(request_id: &str) -> Result<Value> {
+pub fn check_reviewed(request_id: &str, allow_metered: bool) -> Result<Value> {
     let _job = crate::boot_backend_references::OwnUpdate::enter_check(request_id)?;
-    check()
+    check_with(allow_metered)
 }
 
 fn predict(check: &rolling_update::Check, root: &std::fs::File) -> Result<Value> {

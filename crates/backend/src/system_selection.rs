@@ -7,7 +7,7 @@ use serde_json::Value;
 pub(crate) const RETENTION_TIERS: [&str; 5] = ["last", "daily", "weekly", "monthly", "yearly"];
 
 pub(crate) const fn has_client_selection(schema: u64) -> bool {
-    !matches!(schema, 3 | 5 | 34 | 35 | 36 | 41 | 42 | 43)
+    !matches!(schema, 3 | 5 | 34 | 35 | 41 | 42 | 43)
 }
 
 fn fields(v: &Value, names: &str) -> Result<()> {
@@ -207,6 +207,10 @@ pub(crate) fn validate(schema: u64, v: &Value) -> Result<()> {
             fields(v, "mode")?;
             matches!(v["mode"].as_str(), Some("ram" | "disk"))
         }
+        36 => {
+            fields(v, "allow_metered")?;
+            v["allow_metered"].is_boolean()
+        }
         37 => {
             fields(v, "review_sha256")?;
             sha(&v["review_sha256"])
@@ -279,7 +283,8 @@ mod tests {
     #[test]
     fn live_restore_selections_name_only_dated_points() {
         let point = "pre-update-1764700000-0123abcd-0123-4567-89ab-0123456789ab";
-        assert!(validate(36, &Value::Null).is_ok());
+        assert!(validate(36, &serde_json::json!({"allow_metered":true})).is_ok());
+        assert!(validate(36, &Value::Null).is_err());
         assert!(validate(38, &serde_json::json!({"id":point,"kernel":"linux-lts"})).is_ok());
         assert!(validate(38, &serde_json::json!({"id":point,"kernel":"linux-zen"})).is_err());
         assert!(validate(39, &serde_json::json!({"id":"../etc"})).is_err());

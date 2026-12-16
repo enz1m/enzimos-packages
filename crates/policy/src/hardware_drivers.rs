@@ -867,7 +867,7 @@ impl Tree {
 }
 
 /// Network state from NetworkManager: (connected to the internet, metered).
-fn network() -> (bool, bool) {
+pub(crate) fn network() -> (bool, bool) {
     let property = |name: &str| {
         operation::query(
             "/usr/bin/busctl",
