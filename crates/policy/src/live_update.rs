@@ -3,6 +3,7 @@
 mod adopt;
 mod boot;
 mod boot_inputs;
+mod carry;
 mod cleanup;
 mod esp_refresh;
 mod flatpak;

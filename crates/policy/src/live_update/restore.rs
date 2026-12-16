@@ -177,6 +177,11 @@ pub(super) fn prepare_clone(
     fs::remove_file(clone_path.join(saved_lock_path))?;
     crate::fallback::normalize(&clone_path, &clone, &config, &directory)?;
     super::flatpak::configure(&clone_path)?;
+    // Roll back only the operating system: keep accounts, passwords, network
+    // connections, pairings and the machine's identity from the main root.
+    let main = top_path.join(json::string(&configuration["root_subvol"])?);
+    authorize()?;
+    receipt["carried"] = super::carry::forward(&main, &clone_path)?;
     subvolume::sync(directory.as_fd())?;
     drop(directory);
     lock.recheck()?;
