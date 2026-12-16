@@ -90,6 +90,17 @@ class BootPolicy(unittest.TestCase):
         self.load.assert_not_called()
         self.assertEqual(self.fallback.call_count, 2)
 
+    def test_disable_links_are_part_of_the_key(self):
+        disabled = self.policy / 'disable'
+        disabled.mkdir()
+        (disabled / 'profile').symlink_to('../profile')
+        self.main()
+        self.main()
+        (disabled / 'profile').unlink()
+        self.main()
+        self.assertEqual([call.args[1] for call in self.load.call_args_list], [True, False, True])
+        self.fallback.assert_not_called()
+
     def test_no_second_load_when_verification_fails(self):
         self.env['policy_key'] = Mock(side_effect=['first', OSError('read failed')])
         self.main()
@@ -105,3 +116,14 @@ class BootPolicy(unittest.TestCase):
         main()
         self.fallback.assert_called_once()
         self.load.assert_not_called()
+
+
+class ShippedDisableLinks(unittest.TestCase):
+    def test_links_name_sibling_profiles(self):
+        # Flatpak runtimes ship these binaries at the same paths, so the host
+        # profiles would attach inside every sandbox.
+        disabled = SCRIPT.parents[3] / 'etc/apparmor.d/disable'
+        names = sorted(path.name for path in disabled.iterdir())
+        self.assertIn('curl', names)
+        for name in names:
+            self.assertEqual(os.readlink(disabled / name), f'../{name}')

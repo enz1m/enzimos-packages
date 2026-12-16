@@ -13,6 +13,17 @@ _enzimos_older() {
   order=$(vercmp "$1" "$2" 2>/dev/null) || return 1
   [[ $order == -1 ]]
 }
+# A reload never removes a profile, so unload the ones disabled since boot.
+_enzimos_unload_disabled_profiles() {
+  local loaded=/sys/kernel/security/apparmor/profiles link name
+  [[ -r $loaded ]] || return 0
+  for link in /etc/apparmor.d/disable/*; do
+    name=${link##*/}
+    [[ -f /etc/apparmor.d/$name ]] || continue
+    grep -q "^$name (" "$loaded" || continue
+    _enzimos_step apparmor_parser --remove "/etc/apparmor.d/$name"
+  done
+}
 post_install() {
   if [[ -d /var/lib/enzimos-control/live-update-v1 ]]; then
     post_upgrade "$1" "$1"
@@ -48,6 +59,7 @@ post_upgrade() {
     # Load the upgraded drop-ins first, so the restarts use them without a stale-unit warning.
     _enzimos_step systemctl daemon-reload
     _enzimos_step systemctl try-reload-or-restart apparmor.service
+    _enzimos_unload_disabled_profiles
     _enzimos_step systemctl try-restart earlyoom.service
     if systemctl is-enabled --quiet enzimos-memory-events.service; then
       _enzimos_step systemctl --no-block start enzimos-memory-events.service

@@ -22,6 +22,10 @@ def digest(directory, extra=()):
         mode = path.lstat().st_mode
         if stat.S_ISDIR(mode):
             continue
+        # The loader reads only the names of disable links, never their targets.
+        if stat.S_ISLNK(mode) and path.parent == directory / 'disable':
+            result.update(os.fsencode(path) + b'\0' + os.fsencode(os.readlink(path)) + b'\0')
+            continue
         if not stat.S_ISREG(mode):
             raise ValueError(f'non-regular input {path}')
         result.update(os.fsencode(path) + b'\0')
