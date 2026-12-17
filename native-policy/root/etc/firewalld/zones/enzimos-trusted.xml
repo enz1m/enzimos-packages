@@ -1,3 +1,3 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: MIT -->
-<zone><short>Trusted network (enzimOS)</short><description>Networks the administrator explicitly trusts, such as home Wi-Fi: local discovery of printers and media, Phone Link and game streaming. Remote access requires its own firewall rules.</description><service name="dhcpv6-client"/><service name="mdns"/><service name="ssdp"/><service name="steam-streaming"/><port protocol="tcp" port="9470"/><port protocol="udp" port="9471-9599"/><source-port protocol="udp" port="1900"/><source-port protocol="udp" port="32414"/></zone>
+<zone><short>Trusted network (enzimOS)</short><description>Allows local discovery on networks the administrator explicitly trusts. Remote access and sharing require their own firewall rules.</description><service name="dhcpv6-client"/><service name="mdns"/></zone>
