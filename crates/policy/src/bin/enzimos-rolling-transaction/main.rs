@@ -7,6 +7,7 @@
 
 mod ai_component;
 mod alpm;
+mod runtime_repair;
 
 use alpm::*;
 use enzimos_platform::{Error, Result, json, require};
@@ -422,6 +423,16 @@ fn run() -> Result<ExitCode> {
             enzimos_policy::live_update::verify_review(&review, digest, configuration.as_bytes())?;
         }
         session.check(alpm_sync_sysupgrade(handle, 0))?;
+        let repairs = if !migration
+            && (mode == "resolve" && expected != "/dev/null"
+                || mode == "download"
+                || live_review.is_some())
+        {
+            let review = json::decode(&fs::read(expected)?, MAX)?;
+            runtime_repair::prepare(&session, &review)?
+        } else {
+            Vec::new()
+        };
         if migration {
             session.adopt_desktop()?;
         }
@@ -444,11 +455,14 @@ fn run() -> Result<ExitCode> {
             }
             cursor = node.as_ref().next;
         }
-        let plan = value!({
+        let mut plan = value!({
             "packages": package_rows(add, true)?,
             "removals": package_rows(alpm_trans_get_remove(handle), false)?,
             "download_bytes": download_bytes,
         });
+        if !repairs.is_empty() {
+            plan["runtime_action"] = value!(runtime_repair::action(&repairs, &plan)?);
+        }
         for name in configuration
             .lines()
             .filter_map(|line| line.strip_prefix("HoldPkg = "))

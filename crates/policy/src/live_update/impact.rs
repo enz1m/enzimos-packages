@@ -130,7 +130,7 @@ pub(super) enum Payload {
     Other,
 }
 
-fn hash(mut input: impl Read) -> Result<[u8; 32]> {
+pub(super) fn hash(mut input: impl Read) -> Result<[u8; 32]> {
     let mut hasher = Sha256::new();
     let mut buffer = [0; 65536];
     let mut input = input.by_ref().take(2 * 1024 * 1024 * 1024 + 1);

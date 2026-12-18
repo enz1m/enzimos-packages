@@ -294,7 +294,7 @@ fn repositories(configuration: &str) -> Result<Vec<String>> {
             own.contains("PackageRequired") || global.contains("PackageRequired"),
             "rolling packages must require trusted signatures",
         )?;
-        if ARCHIVE_REPOS.contains(&name) {
+        if ARCHIVE_REPOS.contains(&name) || name == "enzimos-lapis" {
             require(
                 own.contains("DatabaseRequired") && !own.contains("DatabaseOptional"),
                 "enzimOS rolling repositories must require database signatures",
@@ -483,14 +483,18 @@ impl Check {
     }
 
     pub(crate) fn observe() -> Result<Self> {
-        Self::prepare(true, true)
+        Self::prepare(true, true, Value::Null)
     }
 
     pub(crate) fn ai_component(installing: bool) -> Result<Self> {
-        Self::prepare(installing, false)
+        Self::prepare(installing, false, Value::Null)
     }
 
-    fn prepare(refresh_sync: bool, rolling: bool) -> Result<Self> {
+    pub(crate) fn live(repairs: Value) -> Result<Self> {
+        Self::prepare(true, true, repairs)
+    }
+
+    fn prepare(refresh_sync: bool, rolling: bool, repairs: Value) -> Result<Self> {
         let source = source()?;
         require(
             source != Source::Tuf,
@@ -539,6 +543,16 @@ impl Check {
             review: value!({"schema":1,"source":source.name(),"inventory_sha256":json::sha256(installed.as_bytes()),
                 "config_sha256":json::sha256(&configuration),"keyring_sha256":keyring_sha256}),
         };
+        if repairs.as_array().is_some_and(|rows| !rows.is_empty()) {
+            this.review["runtime_repair"] = repairs;
+            this.review["runtime_binding"] = crate::live_update::runtime_repair::binding()?;
+            let board = false;
+            require(
+                board == repos.iter().any(|r| r == "enzimos-lapis"),
+                "runtime repository and boot management disagree",
+            )?;
+            this.review["runtime_board"] = value!(board);
+        }
         if refresh_sync {
             sync_result(this.run(&["-Sy"]))?;
         }
@@ -560,7 +574,7 @@ impl Check {
                 );
             } else {
                 require(
-                    !ARCHIVE_REPOS.contains(&repo.as_str()),
+                    !ARCHIVE_REPOS.contains(&repo.as_str()) && repo != "enzimos-lapis",
                     "enzimOS sync database signature missing",
                 )?;
             }
@@ -588,11 +602,14 @@ impl Check {
     }
 
     fn resolve_rolling(&mut self, installed: &str) -> Result<()> {
-        let output = self.transaction(
-            "resolve",
-            Path::new("/var/cache/pacman/pkg"),
-            Path::new("/dev/null"),
-        )?;
+        let binding = self.db.join("resolve.json");
+        let expected = if self.review["runtime_repair"].is_array() {
+            fs::write(&binding, json::canonical(&self.review)?)?;
+            binding.as_path()
+        } else {
+            Path::new("/dev/null")
+        };
+        let output = self.transaction("resolve", Path::new("/var/cache/pacman/pkg"), expected)?;
         match output.status.code() {
             Some(0) => {
                 let plan = json::decode(&output.stdout, MAX)?;
@@ -604,6 +621,9 @@ impl Check {
                     "available"
                 });
                 self.review["packages"] = plan["packages"].clone();
+                if let Some(kind) = plan.get("runtime_action") {
+                    self.review["runtime_action"] = kind.clone();
+                }
                 self.review["removals"] = plan["removals"].clone();
                 if plan["download_bytes"].is_u64() {
                     self.review["download_bytes"] = plan["download_bytes"].clone();
@@ -816,7 +836,7 @@ pub fn status() -> Result<Value> {
     };
     let review = json::decode(&bytes, MAX)?;
     require(review["schema"] == 1, "rolling status schema differs")?;
-    if review["source"] != source.name() {
+    if review["source"] != source.name() || !crate::live_update::runtime_repair::current(&review) {
         return Ok(missing);
     }
     if matches!(review["status"].as_str(), Some("up-to-date" | "available"))
@@ -860,6 +880,12 @@ mod tests {
         assert_eq!(
             repositories(good).unwrap(),
             ["enzimos-os", "enzimos", "core", "extra", "multilib"]
+        );
+        assert!(
+            repositories(&format!(
+                "{good}[enzimos-lapis]\nSigLevel = DatabaseOptional\n"
+            ))
+            .is_err()
         );
         assert!(repositories(&good.replace("DatabaseRequired", "DatabaseOptional")).is_err());
         assert!(repositories(&good.replace("PackageRequired", "PackageOptional")).is_err());
