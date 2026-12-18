@@ -110,12 +110,13 @@ pub struct Authority {
     login_owner: OwnedUniqueName,
     /// None for a session-only authority, which can bind peers but never authorize.
     polkit_owner: Option<OwnedUniqueName>,
-    /// Set once logind or polkit has a new owner; the pinned identities can
-    /// never authorize again, so long-lived services should restart.
-    stale: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    login_stale: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    policy_stale: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 /// A polkit approval for one sender and action, valid until its deadline.
 pub struct Grant {
+    login_owner: OwnedUniqueName,
+    polkit_owner: OwnedUniqueName,
     sender: String,
     /// The approved caller.
     pub peer: Peer,
@@ -208,7 +209,8 @@ impl Authority {
             connection,
             login_owner,
             polkit_owner: None,
-            stale: Default::default(),
+            login_stale: Default::default(),
+            policy_stale: Default::default(),
         })
     }
     /// The bus connection used for queries.
@@ -217,9 +219,17 @@ impl Authority {
     }
     async fn owners(&self) -> Result<()> {
         let daemon = bounded(DBusProxy::new(&self.connection), 2).await?;
-        for (name, owner) in [
-            ("org.freedesktop.login1", Some(&self.login_owner)),
-            ("org.freedesktop.PolicyKit1", self.polkit_owner.as_ref()),
+        for (name, owner, stale) in [
+            (
+                "org.freedesktop.login1",
+                Some(&self.login_owner),
+                &self.login_stale,
+            ),
+            (
+                "org.freedesktop.PolicyKit1",
+                self.polkit_owner.as_ref(),
+                &self.policy_stale,
+            ),
         ] {
             let Some(owner) = owner else { continue };
             let current = bounded(
@@ -228,7 +238,7 @@ impl Authority {
             )
             .await?;
             if &current != owner {
-                self.stale.store(true, std::sync::atomic::Ordering::Relaxed);
+                stale.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             require(&current == owner, "authorization authority changed")?;
         }
@@ -236,7 +246,23 @@ impl Authority {
     }
     /// True after a pinned authority (logind or polkit) was replaced.
     pub fn stale(&self) -> bool {
-        self.stale.load(std::sync::atomic::Ordering::Relaxed)
+        self.login_stale.load(std::sync::atomic::Ordering::Relaxed) || self.policy_stale()
+    }
+    pub(crate) fn policy_stale(&self) -> bool {
+        self.policy_stale.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn login_name(&self) -> &str {
+        self.login_owner.as_str()
+    }
+
+    // Only future requests may use this snapshot. Existing grants and workers
+    // retain their original login owner, and polkit stays pinned across restarts.
+    pub(crate) async fn with_current_login(&self) -> Result<Self> {
+        let mut next = Self::sessions(self.connection.clone()).await?;
+        next.polkit_owner.clone_from(&self.polkit_owner);
+        next.policy_stale = std::sync::Arc::clone(&self.policy_stale);
+        Ok(next)
     }
     async fn proxy<'a>(
         &'a self,
@@ -472,6 +498,8 @@ impl Authority {
         pending.finished = true;
         require(authorized && !challenge, "not-authorized")?;
         let grant = Grant {
+            login_owner: self.login_owner.clone(),
+            polkit_owner,
             sender: sender.into(),
             peer,
             deadline,
@@ -479,10 +507,19 @@ impl Authority {
         self.recheck(&grant).await?;
         Ok(grant)
     }
+    fn check_issuer(&self, grant: &Grant) -> Result<()> {
+        require(
+            self.login_owner == grant.login_owner
+                && self.polkit_owner.as_ref() == Some(&grant.polkit_owner),
+            "authorization authority changed",
+        )
+    }
+
     /// The original caller is still the same live peer in the same active,
     /// unlocked local session. Unlike `recheck`, this has no request deadline:
     /// an admitted job may legitimately run far longer than its request window.
     pub(crate) async fn still_bound(&self, grant: &Grant) -> Result<()> {
+        self.check_issuer(grant)?;
         require(
             tokio::time::timeout(Duration::from_secs(5), self.peer(&grant.sender))
                 .await
@@ -497,6 +534,7 @@ impl Authority {
     ///
     /// Fails when the grant expired or the sender's session changed.
     pub async fn recheck(&self, grant: &Grant) -> Result<()> {
+        self.check_issuer(grant)?;
         require(Instant::now() < grant.deadline, "request-expired")?;
         require(
             tokio::time::timeout_at(grant.deadline.into(), self.peer(&grant.sender))

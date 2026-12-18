@@ -151,17 +151,10 @@ impl Api<Native> {
         };
         let mut terminate =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        let watch = async {
-            if let Err(error) = bar.watch(&authority).await {
-                eprintln!("enzimos-system-backend: light bar watch: {error}");
-                bar.stop();
-            }
-            std::future::pending::<()>().await;
-        };
         let result = tokio::select! {
             result = serving => result,
             _ = terminate.recv() => Ok(()),
-            () = watch => Ok(()),
+            () = bar.watch(&authority) => Ok(()),
         };
         bar.stop();
         result
@@ -483,8 +476,8 @@ impl<P: Provider> Api<P> {
         Ok(result.into())
     }
 }
-impl<P: Provider> Handler for Api<P> {
-    async fn handle(&self, call: Call) -> Result<Reply> {
+impl<P: Provider> Api<P> {
+    async fn dispatch(&self, call: Call) -> Result<Reply> {
         match call.member.as_str() {
             "GetCapabilities" => Ok(self.capabilities().into()),
             "Operation" => self.operation(call).await,
@@ -500,23 +493,41 @@ impl<P: Provider> Handler for Api<P> {
             _ => Err(Error("operation-unavailable".into())),
         }
     }
+}
+impl<P: Provider> Handler for Api<P> {
+    async fn handle(&self, call: Call) -> Result<Reply> {
+        // Snapshot the login owner once for the entire call, including any
+        // detached work. Never retry a call under a replacement authority.
+        let Some(authority) = self.light_bar.as_ref().and_then(|bar| bar.replacement()) else {
+            return self.dispatch(call).await;
+        };
+        Self {
+            authority,
+            provider: Arc::clone(&self.provider),
+            jobs: Arc::clone(&self.jobs),
+            calls: Arc::clone(&self.calls),
+            history: self.history.clone(),
+            setup: self.setup.clone(),
+            light_bar: self.light_bar.clone(),
+        }
+        .dispatch(call)
+        .await
+    }
+
     fn active(&self) -> bool {
         self.jobs.active() || self.calls.available_permits() < 8
     }
     fn retained(&self) -> bool {
-        self.light_bar.as_ref().is_some_and(|bar| bar.retained())
-    }
-
-    async fn retention_changed(&self) {
-        if let Some(bar) = &self.light_bar {
-            bar.retention_changed().await;
-        } else {
-            std::future::pending().await
-        }
+        // An idle bar still needs to receive the next sleep signal.
+        self.light_bar.is_some()
     }
 
     fn stale(&self) -> bool {
-        self.authority.stale()
+        if self.light_bar.is_some() {
+            self.authority.policy_stale()
+        } else {
+            self.authority.stale()
+        }
     }
 }
 
