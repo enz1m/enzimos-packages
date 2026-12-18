@@ -19,21 +19,63 @@ use std::{
 };
 use zbus::{MatchRule, MessageStream, message::Type, zvariant::OwnedFd};
 
-const DMI: &str = "/sys/class/dmi/id";
 const EC: &str = "/sys/class/chromeos/cros_ec/lightbar";
 const ACTION: &str = "dev.enzim.system.light-bar";
 const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(100);
 const LEASE: Duration = Duration::from_secs(10);
 
-fn supported(dmi: &Path, ec: &Path) -> bool {
-    let field = |name| fs::read_to_string(dmi.join(name)).unwrap_or_default();
-    let googlebook = field("product_name")
-        .to_ascii_lowercase()
-        .contains("googlebook")
-        || (field("sys_vendor").trim() == "Google"
-            && matches!(field("board_name").trim(), "Lapis" | "Moonstone" | "Ruby"));
-    googlebook
-        && fs::read_to_string(ec.join("num_segments")).is_ok_and(|value| value.trim() == "4")
+fn verified_board(sys: &Path) -> Option<String> {
+    let dmi = sys.join("class/dmi/id");
+    let field = |name| {
+        fs::read_to_string(dmi.join(name))
+            .ok()
+            .map(|s| s.trim().to_owned())
+    };
+    let board = field("board_name")?;
+    let prefix = format!("Google_{board}.");
+    let firmware = |value: &str| {
+        value.trim().strip_prefix(&prefix).is_some_and(|version| {
+            version
+                .split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        })
+    };
+    if sys.join("firmware/efi").try_exists().ok()?
+        || !sys.join("bus/acpi/devices/GOOG0005:00").is_dir()
+        || !matches!(board.as_str(), "Lapis" | "Moonstone" | "Ruby")
+        || field("sys_vendor")? != "Google"
+        || field("product_name")? != board
+        || !firmware(&field("bios_version")?)
+    {
+        return None;
+    }
+    for entry in fs::read_dir(sys.join("bus/platform/devices")).ok()? {
+        let device = entry.ok()?;
+        let name = device.file_name();
+        let name = name.to_str()?;
+        if !name.starts_with("GOOG0016:") && !name.starts_with("GGL0001:") {
+            continue;
+        }
+        for id in ["fwid", "frid", "hwid"] {
+            let value = match fs::read_to_string(device.path().join(id)) {
+                Ok(value) => value,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+            if id == "hwid" {
+                if value.trim().split(' ').next()? != board.to_ascii_uppercase() {
+                    return None;
+                }
+            } else if !firmware(&value) {
+                return None;
+            }
+        }
+    }
+    Some(board)
+}
+
+fn has_bar(ec: &Path) -> bool {
+    fs::read_to_string(ec.join("num_segments")).is_ok_and(|value| value.trim() == "4")
         && ["userspace_control", "brightness", "led_rgb"]
             .iter()
             .all(|name| ec.join(name).is_file())
@@ -254,13 +296,13 @@ pub(crate) struct LightBar {
 impl LightBar {
     pub(crate) fn detect() -> Option<Self> {
         let ec = Path::new(EC);
-        if !supported(Path::new(DMI), ec) {
+        let board = verified_board(Path::new("/sys"))?;
+        if !has_bar(ec) {
             return None;
         }
         let path = fs::canonicalize(ec).ok()?;
         let directory = enzimos_platform::files::directory(&path, Some(0)).ok()?;
-        let board = fs::read_to_string(Path::new(DMI).join("board_name")).unwrap_or_default();
-        let brightness_max = if board.trim() == "Lapis" {
+        let brightness_max = if board == "Lapis" {
             100
         } else {
             u8::MAX
@@ -768,6 +810,37 @@ mod tests {
     }
 
     #[test]
+    fn light_bar_requires_one_consistent_board() {
+        let temp = tempfile::tempdir().unwrap();
+        let sys = temp.path();
+        let dmi = sys.join("class/dmi/id");
+        let gsc = sys.join("bus/acpi/devices/GOOG0005:00");
+        let acpi = sys.join("bus/platform/devices/GOOG0016:00");
+        for path in [&dmi, &gsc, &acpi] {
+            fs::create_dir_all(path).unwrap();
+        }
+        fs::write(dmi.join("sys_vendor"), "Google").unwrap();
+        for model in ["Lapis", "Moonstone", "Ruby"] {
+            fs::write(dmi.join("product_name"), model).unwrap();
+            fs::write(dmi.join("board_name"), model).unwrap();
+            fs::write(dmi.join("bios_version"), format!("Google_{model}.1")).unwrap();
+            fs::write(acpi.join("hwid"), model.to_ascii_uppercase()).unwrap();
+            assert_eq!(verified_board(sys).as_deref(), Some(model));
+        }
+        fs::write(acpi.join("fwid"), "Google_Lapis.1").unwrap();
+        assert_eq!(verified_board(sys), None);
+        fs::write(acpi.join("fwid"), "Google_Ruby.1").unwrap();
+        fs::write(dmi.join("product_name"), "Vendor Googlebook").unwrap();
+        assert_eq!(verified_board(sys), None);
+        fs::write(dmi.join("product_name"), "Ruby").unwrap();
+        fs::write(dmi.join("bios_version"), "Google_Moonstone.1").unwrap();
+        assert_eq!(verified_board(sys), None);
+        fs::write(dmi.join("bios_version"), "Google_Ruby.1").unwrap();
+        fs::remove_dir(gsc).unwrap();
+        assert_eq!(verified_board(sys), None);
+    }
+
+    #[test]
     fn updates_only_changed_registers_until_control_is_released() {
         let (dir, bar) = fixture();
         let mut state = bar.state.lock().unwrap();
@@ -868,7 +941,6 @@ mod tests {
         let fixture = tempfile::tempdir().unwrap();
         let path = fixture.path();
         for (name, value) in [
-            ("product_name", "Vendor Googlebook\n"),
             ("num_segments", "4\n"),
             ("userspace_control", "0\n"),
             ("brightness", "255\n"),
@@ -876,14 +948,12 @@ mod tests {
         ] {
             fs::write(path.join(name), value).unwrap();
         }
-        assert!(supported(path, path));
-        fs::write(path.join("product_name"), "Generic device\n").unwrap();
-        assert!(!supported(path, path));
-        fs::write(path.join("sys_vendor"), "Google").unwrap();
-        fs::write(path.join("board_name"), "Ruby").unwrap();
-        assert!(supported(path, path));
+        assert!(has_bar(path));
+        fs::write(path.join("num_segments"), "3").unwrap();
+        assert!(!has_bar(path));
+        fs::write(path.join("num_segments"), "4").unwrap();
         fs::remove_file(path.join("led_rgb")).unwrap();
-        assert!(!supported(path, path));
+        assert!(!has_bar(path));
         fs::write(path.join("led_rgb"), "").unwrap();
 
         let bar = LightBar::for_bar(File::open(path).unwrap(), 100);
