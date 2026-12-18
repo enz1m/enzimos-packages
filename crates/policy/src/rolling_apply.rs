@@ -459,6 +459,10 @@ fn open_cache() -> Result<tempfile::TempDir> {
     Ok(staging)
 }
 
+fn boot_kernel(management: Management, package: &str) -> bool {
+    package == "linux" || (management == Management::Existing && package == "linux-lts")
+}
+
 fn download(check: &Check, cache: &Path, management: Management) -> Result<Value> {
     let expected = cache
         .parent()
@@ -515,11 +519,8 @@ fn download(check: &Check, cache: &Path, management: Management) -> Result<Value
                 "downloaded archive differs from reviewed {package}"
             ))
         })?;
-        if matches!(package, "linux" | "linux-lts") {
-            require(
-                management == Management::Existing || package == "linux",
-                "depthcharge updates support the managed linux kernel",
-            )?;
+        // The archive is verified above even when its kernel has no boot slot.
+        if boot_kernel(management, package) {
             kernels[package] = value!(crate::package_archive::kernel_release(&archive, package)?);
         }
     }
@@ -1595,6 +1596,21 @@ fn generation_options(live: &str, name: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_bootable_kernels_enter_the_reviewed_boot_set() {
+        for management in [Management::Existing, Management::Depthcharge] {
+            let boot: Vec<_> = ["linux", "linux-lts", "linux-firmware"]
+                .into_iter()
+                .filter(|name| boot_kernel(management, name))
+                .collect();
+            if management == Management::Existing {
+                assert_eq!(boot, ["linux", "linux-lts"]);
+            } else {
+                assert_eq!(boot, ["linux"]);
+            }
+        }
+    }
 
     #[test]
     fn a_completed_later_trial_can_confirm_without_an_update_receipt() {
