@@ -65,6 +65,7 @@ fn run() -> Result<()> {
                 Ok(())
             };
         }
+        [action] if action == "check-runtime" => enzimos_policy::live_update::check_runtime()?,
         [action] if action == "check" => enzimos_policy::live_update::check()?,
         [action, id, flavor] if action == "try-restore-point" => {
             enzimos_policy::live_update::try_restore_point(id, flavor)?

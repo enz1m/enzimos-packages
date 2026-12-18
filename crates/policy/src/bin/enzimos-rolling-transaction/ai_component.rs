@@ -62,7 +62,7 @@ fn private_sync(source: &Path) -> Result<()> {
 /// # Safety
 ///
 /// The handle must be live; the returned package belongs to it.
-unsafe fn sync_package(
+pub(super) unsafe fn sync_package(
     handle: *mut Handle,
     name: &std::ffi::CStr,
     serves: &dyn Fn(&str) -> bool,
