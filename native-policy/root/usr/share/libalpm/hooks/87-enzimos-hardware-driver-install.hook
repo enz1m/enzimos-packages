@@ -4,6 +4,7 @@ Operation = Install
 Target = broadcom-wl
 Target = broadcom-wl-dkms
 Target = enzimos-driver-cv3-tod
+Target = enzimos-driver-fpmcu-tod
 Target = enzimos-driver-intel-camera
 Target = howdy-enzimos
 Target = enzimos-driver-ipts
