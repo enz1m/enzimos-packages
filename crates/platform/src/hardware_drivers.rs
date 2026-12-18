@@ -276,6 +276,18 @@ pub const DRIVERS: &[Driver] = &[
         unserved_only: false,
         requires: &["libfprint-tod-enzimos"],
     },
+    Driver {
+        id: "google-fpmcu-fingerprint",
+        sources: &[Source::Package {
+            package: "enzimos-driver-fpmcu-tod",
+            repository: Repository::Enzimos,
+        }],
+        policy: Policy::Offered,
+        licence: Licence::Community,
+        condition: Condition::Modalias(&["usb:v18D1p5403*icFFisc5Aip00*"]),
+        unserved_only: false,
+        requires: &["libfprint-tod-enzimos"],
+    },
     // Howdy is not in the Arch repositories.
     Driver {
         id: "face-unlock",
@@ -969,6 +981,15 @@ mod tests {
         };
         assert_eq!(ids(&controlvault), ["broadcom-cv3-fingerprint"]);
         assert_eq!(matches(&controlvault)[0].driver.policy, Policy::Offered);
+        let fpmcu = Inventory {
+            devices: vec![Device {
+                modalias: "usb:v18D1p5403d0404dc00dsc00dp00icFFisc5Aip00in00".into(),
+                ..Device::default()
+            }],
+            ..Inventory::default()
+        };
+        assert_eq!(ids(&fpmcu), ["google-fpmcu-fingerprint"]);
+        assert_eq!(matches(&fpmcu)[0].driver.policy, Policy::Offered);
         let other_broadcom_usb = Inventory {
             devices: vec![Device {
                 modalias: "usb:v0A5Cp5842d0101dc00dsc00dp00icFEisc00ip00in00".into(),
