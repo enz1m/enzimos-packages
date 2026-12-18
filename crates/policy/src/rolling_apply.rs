@@ -45,7 +45,14 @@ fn receipt(guard: &Guard) -> Result<Option<Value>> {
         return Ok(None);
     };
     let body = json::decode(&files::read_file(&file, 8192, Some(0), true)?, 8192)?;
-    json::fields(&body, "schema source generation boot_id status")?;
+    json::fields(
+        &body,
+        if body.get("runtime_repair").is_some() {
+            "schema source generation boot_id status runtime_repair"
+        } else {
+            "schema source generation boot_id status"
+        },
+    )?;
     require(
         body["schema"] == 1
             && matches!(body["source"].as_str(), Some("migration" | "rolling"))
@@ -108,7 +115,7 @@ pub(crate) fn depthcharge_settings() -> Result<Value> {
             .as_array()
             .into_iter()
             .flatten()
-            .take(64)
+            .take(512)
             .map(|row| value!({"name":row["name"],"version":row["version"]}))
             .collect::<Vec<_>>()
     };
@@ -124,6 +131,7 @@ pub(crate) fn depthcharge_settings() -> Result<Value> {
         value!({"status":"installed"})
     } else {
         value!({"status":update["status"],"checked_seconds":update["checked_at"],
+            "runtime_action":update["runtime_action"],"runtime_repair":update["runtime_repair"],
             "review_sha256":review_digest(&update)?,
             "count":update["packages"].as_array().map_or(0, Vec::len),
             "removal_count":update["removals"].as_array().map_or(0, Vec::len),
@@ -132,6 +140,7 @@ pub(crate) fn depthcharge_settings() -> Result<Value> {
     };
     Ok(
         value!({"schema":1,"mode":"managed","boot_management":"depthcharge-android-v4",
+        "runtime":crate::live_update::runtime_repair::report(),"repair_pending":pending && update["runtime_repair"]==true,
         "preview":false,"review":review,"points":[],"keep":0,"activation":published["activation"]}),
     )
 }
@@ -1146,6 +1155,13 @@ fn prepare_generation(
         run_worker(&target.path, cache, &inputs, &command, &mut checkpoint)?;
         let installed = generation_stage::inventory(&root)?;
         verify_installed(&previous, &installed, &check.review)?;
+        if check.review["runtime_repair"].is_array() {
+            let remaining = crate::live_update::runtime_repair::verify(&root)?;
+            require(
+                json::array(&remaining)?.is_empty(),
+                "damaged runtime in staged root",
+            )?;
+        }
         if let Some(config) = &check.migration {
             for (index, name) in preserved.iter().enumerate() {
                 fs::copy(
@@ -1404,6 +1420,9 @@ pub fn apply(
     crate::identity::safe_id(id)?;
     authorize()?;
     lock.recheck()?;
+    if crate::boot_management::depthcharge()? {
+        crate::live_update::runtime_repair::authority(&files::directory(Path::new("/"), Some(0))?)?;
+    }
     let mut expected = expected.clone();
     expected["rolling_review"] = plan_review_binding(&expected)?;
     if review_for_job(lock)? != expected {
@@ -1559,7 +1578,12 @@ pub fn apply(
         )?;
         staged.publish(id, guard, lock, authorize)?
     };
-    let receipt = value!({"schema":1,"source":expected["source"],"generation":id,"boot_id":expected["boot_id"],
+    if management == Management::Depthcharge && check.review["runtime_repair"].is_array() {
+        rolling_update::write_status(
+            &value!({"schema":1,"source":expected["source"],"status":"installed"}),
+        )?;
+    }
+    let receipt = value!({"schema":1,"source":expected["source"],"runtime_repair":check.review["runtime_repair"].is_array(),"generation":id,"boot_id":expected["boot_id"],
         "status":publication["status"]});
     files::atomic_relative_retained(
         guard.control(),

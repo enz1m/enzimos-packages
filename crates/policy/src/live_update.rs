@@ -13,6 +13,8 @@ mod restore;
 mod resume;
 mod retention;
 mod running;
+pub(crate) mod runtime_repair;
+pub use runtime_repair::check_runtime;
 mod sleep;
 mod space;
 mod trust;
@@ -888,7 +890,10 @@ fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
     if let Some(review) = t.review.as_deref()
         && component.is_none()
     {
-        worker::verify_prediction(state, review, &impact.prediction())?;
+        let targets = worker::verify_prediction(state, review, &impact.prediction())?;
+        if targets.is_array() {
+            record["runtime_repair"] = targets;
+        }
     }
     let boot_guard = impact.boot_candidates || wire_affected(t) & 4 != 0;
     record["affected"] = value!(impact.flags());
@@ -1017,6 +1022,28 @@ pub(crate) fn defer_authority_hook() -> Result<Value> {
     Ok(value!({"status":"authority-refresh-deferred-to-next-boot"}))
 }
 
+fn record_verification(record: &mut Value, result: Result<()>) -> Result<()> {
+    record["runtime_verified"] = value!(result.is_ok());
+    if result.is_err() {
+        record["phase"] = value!("repair-required");
+        record["result"] = value!("committed-runtime-unverified");
+    }
+    result
+}
+
+#[test]
+fn runtime_repair_failure_preserves_the_restore_route() {
+    for phase in ["packages-observed", "live-boot-ready"] {
+        let mut record =
+            value!({"phase":phase,"runtime_repair":["enzimos-native-runtime"],"bootable":true});
+        assert!(record_verification(&mut record, Err(Error("unverified".into()))).is_err());
+        assert!(pending(&record));
+        assert_eq!(record["phase"], "repair-required");
+        assert_eq!(record["runtime_verified"], false);
+        assert_eq!(record["bootable"], true);
+    }
+}
+
 fn finish_ready(
     state: &State,
     mut record: Value,
@@ -1042,6 +1069,14 @@ fn finish_ready(
     }
     if let Some(object) = record.as_object_mut() {
         object.remove("boot_members");
+    }
+    if record["runtime_repair"].is_array() {
+        let result = runtime_repair::verified_commit(&files::directory(Path::new("/"), Some(0))?);
+        if let Err(error) = record_verification(&mut record, result) {
+            state.write(&format!("{}.json", field(&record, "id")?), &record)?;
+            state.write(CURRENT, &record)?;
+            return Err(error);
+        }
     }
     boot::restore_selector(&record, lock, allow_original)?;
     record["phase"] = value!("applied");

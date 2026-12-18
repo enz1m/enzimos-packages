@@ -1,0 +1,21 @@
+[Unit]
+Description=Verify installed enzimOS runtime files
+ConditionPathExists=|/var/lib/enzimos-control/live-update-mode
+ConditionPathExists=|/etc/enzimos/boot-management.json
+ConditionKernelCommandLine=!enzimos.live-preview=1
+After=local-fs.target
+StartLimitIntervalSec=1h
+StartLimitBurst=20
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/enzimos-native/enzimos-live-gate check-runtime
+Nice=19
+IOSchedulingClass=idle
+CPUWeight=10
+RestartForceExitStatus=75
+RestartSec=30s
+TimeoutStartSec=30min
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes

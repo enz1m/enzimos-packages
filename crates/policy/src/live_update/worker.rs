@@ -114,7 +114,8 @@ fn check_with(allow_metered: bool) -> Result<Value> {
     )?;
     let state = State::open(true)?;
     super::restore::idle(&state)?;
-    let check = rolling_update::Check::observe()?;
+    let repairs = super::runtime_repair::observe()?;
+    let check = rolling_update::Check::live(repairs)?;
     let metered = check.review["status"] == "available"
         && !allow_metered
         && crate::hardware_drivers::network().1;
@@ -235,7 +236,7 @@ fn predict(check: &rolling_update::Check, root: &std::fs::File) -> Result<Value>
     Ok(found.prediction())
 }
 
-pub(super) fn verify_prediction(state: &State, digest: &str, prediction: &Value) -> Result<()> {
+pub(super) fn verify_prediction(state: &State, digest: &str, prediction: &Value) -> Result<Value> {
     let review = state
         .read(REVIEW, LIMIT)?
         .ok_or_else(|| Error("no live package review".into()))?;
@@ -248,10 +249,12 @@ pub(super) fn verify_prediction(state: &State, digest: &str, prediction: &Value)
             .get("predicted")
             .is_none_or(|value| value == prediction),
         "activation changed since the package check",
-    )
+    )?;
+    Ok(review["runtime_repair"].clone())
 }
 
 fn approved(expected: &str) -> Result<Value> {
+    super::runtime_repair::authority(&files::directory(Path::new("/"), Some(0))?)?;
     crate::identity::sha(expected)?;
     require(enabled()?, "managed live update mode disabled")?;
     let review = State::open(false)?
@@ -262,6 +265,10 @@ fn approved(expected: &str) -> Result<Value> {
             && review_digest(&review)? == expected
             && matches!(review["status"].as_str(), Some("available" | "up-to-date")),
         "stale or inapplicable live package review",
+    )?;
+    require(
+        super::runtime_repair::current(&review),
+        "stale runtime repair review",
     )?;
     Ok(review)
 }
@@ -463,6 +470,8 @@ fn same_consent(approved: &Value, fresh: &Value) -> bool {
     };
     fresh["status"] == "available"
         && fresh["predicted"] == approved["predicted"]
+        && fresh["runtime_repair"] == approved["runtime_repair"]
+        && fresh["runtime_action"] == approved["runtime_action"]
         && trust::COVERED.iter().all(|repo| {
             fresh["databases"][*repo] == approved["databases"][*repo]
                 && fresh["signatures"][*repo] == approved["signatures"][*repo]
@@ -622,6 +631,16 @@ mod tests {
         fresh["databases"]["extra"] = value!("d");
         fresh["removals"] = value!([]);
         assert!(same_consent(&approved, &fresh));
+        let mut repair = fresh.clone();
+        repair["runtime_repair"] = value!(["enzimos-native-runtime"]);
+        assert!(!same_consent(&approved, &repair));
+        repair["runtime_action"] = value!("reinstall");
+        let mut changed = repair.clone();
+        changed["runtime_action"] = value!("update");
+        assert!(!same_consent(&repair, &changed));
+        changed = repair.clone();
+        changed["runtime_repair"] = value!(["enzimos-desktop-runtime"]);
+        assert!(!same_consent(&repair, &changed));
         let mut release = fresh.clone();
         release["databases"]["enzimos-os"] = value!("e");
         assert!(!same_consent(&approved, &release));

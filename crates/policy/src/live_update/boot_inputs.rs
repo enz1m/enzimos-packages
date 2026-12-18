@@ -58,7 +58,7 @@ fn current(root: &File, path: &str) -> String {
     impact::installed_payload(root, path).map_or_else(|_| "unreadable".into(), describe)
 }
 
-fn hex(digest: &[u8; 32]) -> String {
+pub(super) fn hex(digest: &[u8; 32]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
