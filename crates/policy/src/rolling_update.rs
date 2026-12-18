@@ -19,6 +19,7 @@ pub(crate) const MIGRATION_TRANSACTION: &str =
     "/usr/lib/enzimos-migration/enzimos-rolling-transaction";
 /// The alternate coordinator installed without replacing the running TUF coordinator.
 pub const MIGRATION_BACKEND: &str = "/usr/lib/enzimos-migration/enzimos-system-backend";
+pub(crate) const CACHE: &str = "/var/cache/pacman/pkg";
 const DB: &str = "/var/lib/pacman";
 const STATUS: &str = "rolling-status.json";
 const MAX: usize = 2 * 1024 * 1024;
@@ -416,6 +417,28 @@ fn snapshot_database(local: &File, inventory: &str, dest: &Path) -> Result<()> {
     require(expected.is_empty(), "local database changed during capture")
 }
 
+fn defer_transfer(
+    review: &Value,
+    previous: Option<&Value>,
+    metered: bool,
+    allow_metered: bool,
+) -> Result<bool> {
+    if !metered {
+        return Ok(false);
+    }
+    if !allow_metered {
+        return Ok(true);
+    }
+    // A one-time choice made on a previous quote cannot approve a different set or size.
+    if let Some(quote) = previous.filter(|quote| quote["status"] == "metered") {
+        let mut current = review.clone();
+        current["status"] = value!("metered");
+        return Ok(crate::rolling_apply::review_digest(&current)?
+            != crate::rolling_apply::review_digest(quote)?);
+    }
+    Ok(false)
+}
+
 pub(crate) struct Check {
     _workspace: tempfile::TempDir,
     pub(crate) db: PathBuf,
@@ -611,6 +634,29 @@ impl Check {
         Ok(this)
     }
 
+    // A check may fetch packages. Applying the resulting review must be offline.
+    fn prepare_archives(
+        &mut self,
+        allow_metered: bool,
+        previous: Option<&Value>,
+        metered: bool,
+    ) -> Result<()> {
+        let bytes = self.review["download_bytes"]
+            .as_u64()
+            .ok_or_else(|| Error("missing download size".into()))?;
+        if bytes != 0 {
+            if defer_transfer(&self.review, previous, metered, allow_metered)? {
+                self.review["status"] = value!("metered");
+                return Ok(());
+            }
+            files::directory(Path::new(CACHE), Some(0))?;
+            crate::rolling_apply::fetch(self, Path::new(CACHE))?;
+        }
+        crate::rolling_apply::cached_archives(&self.review, Path::new(CACHE), None)?;
+        self.review["download_bytes"] = value!(0);
+        Ok(())
+    }
+
     fn resolve_rolling(&mut self, installed: &str) -> Result<()> {
         let binding = self.db.join("resolve.json");
         let expected = if self.review["runtime_repair"].is_array() {
@@ -619,7 +665,7 @@ impl Check {
         } else {
             Path::new("/dev/null")
         };
-        let output = self.transaction("resolve", Path::new("/var/cache/pacman/pkg"), expected)?;
+        let output = self.transaction("resolve", Path::new(CACHE), expected)?;
         match output.status.code() {
             Some(0) => {
                 let plan = json::decode(&output.stdout, MAX)?;
@@ -812,14 +858,33 @@ pub fn activate_migration() -> Result<Value> {
 /// # Errors
 /// Fails on a network/Pacman/configuration error or if the installed inventory changes.
 pub fn check() -> Result<Value> {
-    let _lock = operation::lock()?;
-    check_locked()
+    check_with_metered(false)
 }
 
-pub(crate) fn check_locked() -> Result<Value> {
+/// Refresh the rolling review with this check's network preference.
+///
+/// # Errors
+/// Fails if resolution or preparation of the reviewed archives fails.
+pub fn check_with_metered(allow_metered: bool) -> Result<Value> {
+    let _lock = operation::lock()?;
+    check_locked(allow_metered)
+}
+
+pub(crate) fn check_locked(allow_metered: bool) -> Result<Value> {
     let source = source()?;
-    match Check::observe() {
-        Ok(check) => write_status(&check.review),
+    let result = Check::observe().and_then(|mut check| {
+        if crate::boot_management::depthcharge()? && check.review["status"] == "available" {
+            let previous = if allow_metered { Some(status()?) } else { None };
+            check.prepare_archives(
+                allow_metered,
+                previous.as_ref(),
+                crate::hardware_drivers::network().1,
+            )?;
+        }
+        Ok(check.review)
+    });
+    match result {
+        Ok(review) => write_status(&review),
         Err(error) => {
             write_status(
                 &value!({"schema":1,"source":source.name(),"status":"failed",
@@ -849,8 +914,10 @@ pub fn status() -> Result<Value> {
     if review["source"] != source.name() || !crate::live_update::runtime_repair::current(&review) {
         return Ok(missing);
     }
-    if matches!(review["status"].as_str(), Some("up-to-date" | "available"))
-        && !(review["packages"].is_array() && review["removals"].is_array())
+    if matches!(
+        review["status"].as_str(),
+        Some("up-to-date" | "available" | "metered")
+    ) && !(review["packages"].is_array() && review["removals"].is_array())
     {
         return Ok(missing);
     }
@@ -868,6 +935,27 @@ pub fn status() -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metered_transfer_is_scoped_to_the_reviewed_archives() -> Result<()> {
+        let review =
+            value!({"status":"available","download_bytes":512,"packages":[{"sha256":"reviewed"}]});
+        let mut quote = review.clone();
+        quote["status"] = value!("metered");
+        quote["checked_at"] = value!(1);
+        assert!(defer_transfer(&review, None, true, false)?);
+        assert!(!defer_transfer(&review, None, false, false)?);
+        assert!(!defer_transfer(&review, Some(&quote), true, true)?);
+        for (path, changed) in [
+            ("/download_bytes", value!(513)),
+            ("/packages/0/sha256", value!("changed")),
+        ] {
+            let mut next = review.clone();
+            *next.pointer_mut(path).unwrap() = changed;
+            assert!(defer_transfer(&next, Some(&quote), true, true)?);
+        }
+        Ok(())
+    }
 
     #[test]
     fn selects_legacy_tuf_and_rejects_unknown_sources() {

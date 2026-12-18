@@ -329,7 +329,11 @@ fn package_rows(mut list: *mut List, additions: bool) -> Result<Vec<Value>> {
 }
 
 fn same_transaction(plan: &Value, review: &Value) -> bool {
-    plan["packages"] == review["packages"] && plan["removals"] == review["removals"]
+    plan["packages"] == review["packages"]
+        && plan["removals"] == review["removals"]
+        && (review["databases"].get("enzimos-lapis").is_none()
+            || (review["download_bytes"].is_u64()
+                && plan["download_bytes"] == review["download_bytes"]))
 }
 
 fn run() -> Result<ExitCode> {
@@ -446,9 +450,10 @@ fn run() -> Result<ExitCode> {
         let mut cursor = add;
         while let Some(node) = NonNull::new(cursor) {
             let size = alpm_pkg_download_size(node.as_ref().data);
-            if let Ok(bytes) = u64::try_from(size) {
-                download_bytes = download_bytes.saturating_add(bytes);
-            }
+            let bytes = u64::try_from(size).map_err(|_| Error("unknown archive size".into()))?;
+            download_bytes = download_bytes
+                .checked_add(bytes)
+                .ok_or_else(|| Error("archive size overflow".into()))?;
             cursor = node.as_ref().next;
         }
         let mut plan = value!({
@@ -511,6 +516,20 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_review_cannot_authorize_a_fresh_transfer() {
+        let review = value!({
+            "databases":{"enzimos-lapis":"signed"},
+            "runtime_board":true, "download_bytes":0,
+            "packages":[{"name":"enzimos-desktop-runtime","sha256":"reviewed"}],
+            "removals":[]
+        });
+        let mut staging = review.clone();
+        assert!(same_transaction(&staging, &review));
+        staging["download_bytes"] = value!(512);
+        assert!(!same_transaction(&staging, &review));
+    }
 
     #[test]
     fn binds_archive_repository_version_and_removal_lists() {
