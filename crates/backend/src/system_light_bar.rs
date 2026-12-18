@@ -136,12 +136,27 @@ impl State {
             self.white_writes += 1;
         }
         let [[r0, g0, b0], [r1, g1, b1], [r2, g2, b2], [r3, g3, b3]] = frame.segments;
-        let rgb = self.write(
-            "led_rgb",
-            &format!("0 {r0} {g0} {b0} 1 {r1} {g1} {b1} 2 {r2} {g2} {b2} 3 {r3} {g3} {b3}\n"),
-        );
-        let level = (u16::from(frame.brightness) * u16::from(self.brightness_max) + 127) / 255;
-        let brightness = self.write("brightness", &format!("{level}\n"));
+        let rgb = if self
+            .frame
+            .is_some_and(|last| last.segments == frame.segments)
+        {
+            Ok(())
+        } else {
+            self.write(
+                "led_rgb",
+                &format!("0 {r0} {g0} {b0} 1 {r1} {g1} {b1} 2 {r2} {g2} {b2} 3 {r3} {g3} {b3}\n"),
+            )
+        };
+        let scale = |value: u8| (u16::from(value) * u16::from(self.brightness_max) + 127) / 255;
+        let level = scale(frame.brightness);
+        let brightness = if self
+            .frame
+            .is_some_and(|last| scale(last.brightness) == level)
+        {
+            Ok(())
+        } else {
+            self.write("brightness", &format!("{level}\n"))
+        };
         rgb.and(brightness)
     }
 
@@ -639,6 +654,33 @@ mod tests {
         let bar = LightBar::for_bar(File::open(dir.path()).unwrap(), 100);
         bar.state.lock().unwrap().resume().unwrap();
         (dir, bar)
+    }
+
+    #[test]
+    fn updates_only_changed_registers_until_control_is_released() {
+        let (dir, bar) = fixture();
+        let mut state = bar.state.lock().unwrap();
+        state.apply(WHITE).unwrap();
+        let rgb = dir.path().join("led_rgb");
+        let brightness = dir.path().join("brightness");
+        fs::write(&brightness, "").unwrap();
+        let mut frame = Frame {
+            brightness: 254,
+            segments: [[20, 40, 60]; 4],
+        };
+        state.apply(frame).unwrap();
+        assert_eq!(fs::read_to_string(&brightness).unwrap(), "");
+        assert!(fs::read_to_string(&rgb).unwrap().starts_with("0 20 40 60"));
+        fs::write(&rgb, "").unwrap();
+        frame.brightness = 128;
+        state.apply(frame).unwrap();
+        assert_eq!(fs::read_to_string(&rgb).unwrap(), "");
+        assert_eq!(fs::read_to_string(&brightness).unwrap(), "50\n");
+        state.sleep().unwrap();
+        assert_eq!(fs::read_to_string(&brightness).unwrap(), "0\n");
+        state.resume().unwrap();
+        state.apply(frame).unwrap();
+        assert!(fs::read_to_string(rgb).unwrap().starts_with("0 20 40 60"));
     }
 
     #[test]
