@@ -29,7 +29,7 @@ struct State {
     light_bar_entered: Arc<AtomicBool>,
     setup_approval_entered: Arc<AtomicBool>,
 }
-struct Login;
+struct Login(Arc<AtomicUsize>, bool);
 #[zbus::interface(name = "org.freedesktop.login1.Manager")]
 impl Login {
     #[zbus(property)]
@@ -42,10 +42,21 @@ impl Login {
         false
     }
 
-    fn inhibit(&self, what: &str, _who: &str, _why: &str, mode: &str) -> zbus::zvariant::OwnedFd {
+    fn inhibit(
+        &self,
+        what: &str,
+        _who: &str,
+        _why: &str,
+        mode: &str,
+    ) -> zbus::fdo::Result<zbus::zvariant::OwnedFd> {
         assert_eq!((what, mode), ("sleep", "delay"));
-        let fd: std::os::fd::OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
-        fd.into()
+        if self.0.fetch_add(1, Ordering::SeqCst) == 0 && self.1 {
+            return Err(zbus::fdo::Error::Failed("try again".into()));
+        }
+        let fd: std::os::fd::OwnedFd = std::fs::File::open("/dev/null")
+            .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?
+            .into();
+        Ok(fd.into())
     }
 
     #[zbus(name = "GetSessionByPID")]
@@ -365,11 +376,12 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
         hold_setup: Arc::new(AtomicBool::new(false)),
         setup_approval_entered: Arc::new(AtomicBool::new(false)),
     };
+    let delays = Arc::new(AtomicUsize::new(0));
     let login = Builder::address(address.as_str())
         .unwrap()
         .name("org.freedesktop.login1")
         .unwrap()
-        .serve_at("/org/freedesktop/login1", Login)
+        .serve_at("/org/freedesktop/login1", Login(Arc::clone(&delays), true))
         .unwrap()
         .serve_at(SESSION, Session(state.clone()))
         .unwrap()
@@ -440,8 +452,21 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
         u8::MAX,
     ));
     api.light_bar = Some(Arc::clone(&light_bar));
+    assert!(api.retained());
     let jobs = std::sync::Arc::clone(&api.jobs);
-    let service = tokio::spawn(system_service::serve(stream, api, Duration::from_secs(60)));
+    let (start, started) = tokio::sync::oneshot::channel();
+    let service = tokio::spawn({
+        let bar = Arc::clone(&light_bar);
+        let authority = approval_authority.clone();
+        async move {
+            let result = tokio::select! {
+                result = system_service::serve(stream, api, Duration::from_secs(1)) => result,
+                () = async { started.await.unwrap(); bar.watch(&authority).await } => Ok(()),
+            };
+            bar.stop();
+            result
+        }
+    });
     let caller = Builder::address(address.as_str())
         .unwrap()
         .build()
@@ -489,13 +514,9 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
         serde_json::from_str::<Value>(&response).unwrap()["status"],
         "applied"
     );
-    assert!(light_bar.retained());
+    assert!(light_bar.has_dark_owner());
     assert_eq!(brightness(), "");
-    let watch = tokio::spawn({
-        let light_bar = Arc::clone(&light_bar);
-        let authority = approval_authority.clone();
-        async move { light_bar.watch(&authority).await }
-    });
+    start.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
         while brightness() != "0\n" {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -551,6 +572,17 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
     assert!(bar_request(frame.into()).await.is_err());
     assert_eq!(brightness(), "255\n");
     state.locked.store(false, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut level = 10;
+        while !light_bar.sleep_status().0 {
+            bar_request(frame.replace("64", &level.to_string()))
+                .await
+                .unwrap();
+            level += 1;
+        }
+    })
+    .await
+    .expect("retry a failed delay even under sustained frame traffic");
     light_bar.simulate_ec_interval(Duration::from_millis(50));
     for level in [61, 62, 63, 64] {
         let response = bar_request(frame.replace("64", &level.to_string()))
@@ -562,6 +594,7 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
         );
         assert_eq!(brightness(), format!("{level}\n"));
     }
+    assert_eq!(delays.load(Ordering::SeqCst), 2);
     login
         .emit_signal(
             None::<&str>,
@@ -573,12 +606,12 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
-        while brightness() != "255\n" {
+        while brightness() != "0\n" {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .expect("restore firmware white before sleep");
+    .expect("turn off the bar before sleep");
     let response = bar_request(frame.into()).await.unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(&response).unwrap()["status"],
@@ -598,6 +631,14 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
         )
         .await
         .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while brightness() != "255\n" {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("restore white after resume");
+    assert_eq!(delays.load(Ordering::SeqCst), 3);
     let dark_connection = Builder::address(address.as_str())
         .unwrap()
         .build()
@@ -616,21 +657,19 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
     })
     .await
     .unwrap();
-    assert!(light_bar.retained());
+    assert!(light_bar.has_dark_owner());
     assert!(!light_bar.expiry_scheduled());
     light_bar.expire();
     assert_eq!(brightness(), "0\n");
     drop(dark_proxy);
     dark_connection.close().await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
-        while brightness() != "255\n" || light_bar.retained() {
+        while brightness() != "255\n" || light_bar.has_dark_owner() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
     .expect("restore the bar when the Off owner disconnects");
-    watch.abort();
-    light_bar.stop();
     let sender = caller.unique_name().unwrap().as_str();
     let peer = approval_authority
         .authorize(
@@ -1112,6 +1151,84 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
     );
     assert_eq!(provider.planned.load(Ordering::SeqCst), 2);
     state.allowed.store(true, Ordering::SeqCst);
+    light_bar.simulate_ec_interval(Duration::ZERO);
+    let response = bar_request(r#""dark""#.into()).await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&response).unwrap()["status"],
+        "applied"
+    );
+    let (held, white_writes) = light_bar.sleep_status();
+    assert!(held);
+    let old_grant = approval_authority
+        .authorize(
+            sender,
+            "dev.enzim.system.query",
+            false,
+            Instant::now(),
+            10000,
+        )
+        .await
+        .unwrap();
+    let actions = state.actions.lock().unwrap().len();
+    login.release_name("org.freedesktop.login1").await.unwrap();
+    let rebound = Arc::new(AtomicUsize::new(0));
+    let new_login = Builder::address(address.as_str())
+        .unwrap()
+        .name("org.freedesktop.login1")
+        .unwrap()
+        .serve_at(
+            "/org/freedesktop/login1",
+            Login(Arc::clone(&rebound), false),
+        )
+        .unwrap()
+        .serve_at(SESSION, Session(state.clone()))
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while rebound.load(Ordering::SeqCst) == 0
+            || !light_bar.sleep_status().0
+            || state.actions.lock().unwrap().len() == actions
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("reauthorize Off and renew the delay with the new logind owner");
+    assert!(approval_authority.recheck(&old_grant).await.is_err());
+    let fresh = light_bar.replacement().unwrap();
+    assert!(fresh.recheck(&old_grant).await.is_err());
+    assert!(fresh.still_bound(&old_grant).await.is_err());
+    assert_eq!(brightness(), "0\n");
+    assert_eq!(light_bar.sleep_status(), (true, white_writes));
+    assert_eq!(terminal(&proxy, id).await["state"], "uncertain");
+    for starting in [true, false] {
+        new_login
+            .emit_signal(
+                None::<&str>,
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+                "PrepareForSleep",
+                &starting,
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while light_bar.sleep_status().0 == starting
+                || std::fs::read_to_string(ec.join("userspace_control")).unwrap()
+                    != if starting { "0\n" } else { "1\n" }
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("sleep monitoring survives an authorized call");
+        assert_eq!(light_bar.sleep_status(), (!starting, white_writes));
+        assert_eq!(brightness(), "0\n");
+    }
+    assert_eq!(rebound.load(Ordering::SeqCst), 2);
+    assert!(!service.is_finished());
     policy
         .release_name("org.freedesktop.PolicyKit1")
         .await
