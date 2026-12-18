@@ -24,55 +24,7 @@ const ACTION: &str = "dev.enzim.system.light-bar";
 const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(100);
 const LEASE: Duration = Duration::from_secs(10);
 
-fn verified_board(sys: &Path) -> Option<String> {
-    let dmi = sys.join("class/dmi/id");
-    let field = |name| {
-        fs::read_to_string(dmi.join(name))
-            .ok()
-            .map(|s| s.trim().to_owned())
-    };
-    let board = field("board_name")?;
-    let prefix = format!("Google_{board}.");
-    let firmware = |value: &str| {
-        value.trim().strip_prefix(&prefix).is_some_and(|version| {
-            version
-                .split('.')
-                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-        })
-    };
-    if sys.join("firmware/efi").try_exists().ok()?
-        || !sys.join("bus/acpi/devices/GOOG0005:00").is_dir()
-        || !matches!(board.as_str(), "Lapis" | "Moonstone" | "Ruby")
-        || field("sys_vendor")? != "Google"
-        || field("product_name")? != board
-        || !firmware(&field("bios_version")?)
-    {
-        return None;
-    }
-    for entry in fs::read_dir(sys.join("bus/platform/devices")).ok()? {
-        let device = entry.ok()?;
-        let name = device.file_name();
-        let name = name.to_str()?;
-        if !name.starts_with("GOOG0016:") && !name.starts_with("GGL0001:") {
-            continue;
-        }
-        for id in ["fwid", "frid", "hwid"] {
-            let value = match fs::read_to_string(device.path().join(id)) {
-                Ok(value) => value,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => return None,
-            };
-            if id == "hwid" {
-                if value.trim().split(' ').next()? != board.to_ascii_uppercase() {
-                    return None;
-                }
-            } else if !firmware(&value) {
-                return None;
-            }
-        }
-    }
-    Some(board)
-}
+use enzimos_platform::hardware_drivers::verified_googlebook as verified_board;
 
 fn has_bar(ec: &Path) -> bool {
     fs::read_to_string(ec.join("num_segments")).is_ok_and(|value| value.trim() == "4")

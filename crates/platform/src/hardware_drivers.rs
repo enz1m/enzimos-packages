@@ -276,6 +276,18 @@ pub const DRIVERS: &[Driver] = &[
         unserved_only: false,
         requires: &["libfprint-tod-enzimos"],
     },
+    Driver {
+        id: "google-fpmcu-fingerprint",
+        sources: &[Source::Package {
+            package: "enzimos-driver-fpmcu-tod",
+            repository: Repository::Enzimos,
+        }],
+        policy: Policy::Offered,
+        licence: Licence::Community,
+        condition: Condition::Modalias(FPMCU),
+        unserved_only: false,
+        requires: &["libfprint-tod-enzimos"],
+    },
     // Howdy is not in the Arch repositories.
     Driver {
         id: "face-unlock",
@@ -645,6 +657,84 @@ fn read_line(path: &Path) -> Option<String> {
     (!line.is_empty() && line.len() <= 512 && line.is_ascii()).then(|| line.to_owned())
 }
 
+/// Return a supported Googlebook only if every available identity agrees.
+pub fn verified_googlebook(sys: &Path) -> Option<String> {
+    let dmi = sys.join("class/dmi/id");
+    let field = |name| {
+        fs::read_to_string(dmi.join(name))
+            .ok()
+            .map(|s| s.trim().to_owned())
+    };
+    let board = field("board_name")?;
+    let prefix = format!("Google_{board}.");
+    let firmware = |value: &str| {
+        value.trim().strip_prefix(&prefix).is_some_and(|version| {
+            version
+                .split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        })
+    };
+    if sys.join("firmware/efi").try_exists().ok()?
+        || !sys.join("bus/acpi/devices/GOOG0005:00").is_dir()
+        || !matches!(board.as_str(), "Lapis" | "Moonstone" | "Ruby")
+        || field("sys_vendor")? != "Google"
+        || field("product_name")? != board
+        || !firmware(&field("bios_version")?)
+    {
+        return None;
+    }
+    for entry in fs::read_dir(sys.join("bus/platform/devices")).ok()? {
+        let device = entry.ok()?;
+        let name = device.file_name();
+        let name = name.to_str()?;
+        if !name.starts_with("GOOG0016:") && !name.starts_with("GGL0001:") {
+            continue;
+        }
+        for id in ["fwid", "frid", "hwid"] {
+            let value = match fs::read_to_string(device.path().join(id)) {
+                Ok(value) => value,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+            if id == "hwid" {
+                if value.trim().split(' ').next()? != board.to_ascii_uppercase() {
+                    return None;
+                }
+            } else if !firmware(&value) {
+                return None;
+            }
+        }
+    }
+    Some(board)
+}
+
+const FPMCU: &[&str] = &[
+    "usb:v18D1p5403*icFFisc5Aip00*",
+    "usb:v18D1p5402*icFFisc5Aip00*",
+];
+
+fn internal_fpmcu(sys: &Path, interface: &Path) -> Option<()> {
+    let path = interface.canonicalize().ok()?;
+    let device = path.parent()?;
+    let product = read_line(&device.join("idProduct"))?;
+    // Moonstone can repurpose port 6 as external USB. Offer only on a fixed
+    // internal route. Authentication has its own narrower, tested allowlist.
+    let port = match (verified_googlebook(sys)?.as_str(), product.as_str()) {
+        ("Lapis", "5403") | ("Ruby", "5402") => 7,
+        ("Moonstone", "5402" | "5403") => 6,
+        _ => return None,
+    };
+    let bus = read_line(&device.join("busnum"))?.parse::<u8>().ok()?;
+    let controller = sys.join("devices/pci0000:00/0000:00:14.0");
+    let expected = controller.join(format!("usb{bus}/{bus}-{port}/{bus}-{port}:1.0"));
+    (bus != 0
+        && path == expected
+        && read_line(&device.join("removable"))? == "fixed"
+        && read_line(&device.join("idVendor"))? == "18d1"
+        && read_line(&device.join("devpath"))? == port.to_string())
+    .then_some(())
+}
+
 fn bus_devices(sys: &Path) -> Vec<Device> {
     let mut devices = Vec::new();
     for bus in BUSES {
@@ -654,6 +744,11 @@ fn bus_devices(sys: &Path) -> Vec<Device> {
         for entry in entries.filter_map(Result::ok).take(BUS_LIMIT) {
             let path = entry.path();
             if let Some(modalias) = read_line(&path.join("modalias")) {
+                if FPMCU.iter().any(|pattern| glob(pattern, &modalias))
+                    && internal_fpmcu(sys, &path).is_none()
+                {
+                    continue;
+                }
                 devices.push(Device {
                     modalias,
                     driver: fs::read_link(path.join("driver"))
@@ -809,7 +904,10 @@ fn select(catalog: &[Driver], inventory: &Inventory) -> Vec<Detected> {
 pub fn needs_capture_probe(package: &str) -> bool {
     DRIVERS.iter().any(|driver| {
         matches!(driver.condition, Condition::CaptureFormat(_))
-            && driver.sources.iter().any(|source| source.package() == package)
+            && driver
+                .sources
+                .iter()
+                .any(|source| source.package() == package)
     })
 }
 
@@ -845,6 +943,55 @@ mod tests {
 
     fn ids(inventory: &Inventory) -> Vec<&'static str> {
         matches(inventory).iter().map(|row| row.driver.id).collect()
+    }
+
+    #[test]
+    fn googlebook_reader_offer_requires_fixed_internal_usb() {
+        let temp = tempfile::tempdir().unwrap();
+        let sys = temp.path();
+        let dmi = sys.join("class/dmi/id");
+        let alias = sys.join("bus/usb/devices");
+        let acpi = sys.join("bus/platform/devices/GOOG0016:00");
+        for path in [
+            &dmi,
+            &alias,
+            &acpi,
+            &sys.join("bus/acpi/devices/GOOG0005:00"),
+        ] {
+            fs::create_dir_all(path).unwrap();
+        }
+        fs::write(dmi.join("sys_vendor"), "Google").unwrap();
+        for (board, port, pid) in [
+            ("Moonstone", 6, "5402"),
+            ("Ruby", 7, "5402"),
+            ("Lapis", 7, "5403"),
+        ] {
+            fs::write(dmi.join("product_name"), board).unwrap();
+            fs::write(dmi.join("board_name"), board).unwrap();
+            fs::write(dmi.join("bios_version"), format!("Google_{board}.1")).unwrap();
+            fs::write(acpi.join("hwid"), board.to_ascii_uppercase()).unwrap();
+            let device = sys.join(format!("devices/pci0000:00/0000:00:14.0/usb1/1-{port}"));
+            let interface = device.join(format!("1-{port}:1.0"));
+            fs::create_dir_all(&interface).unwrap();
+            symlink(&interface, alias.join("reader")).unwrap();
+            fs::write(
+                interface.join("modalias"),
+                format!("usb:v18D1p{pid}d0404icFFisc5Aip00in00"),
+            )
+            .unwrap();
+            fs::write(device.join("idVendor"), "18d1").unwrap();
+            fs::write(device.join("idProduct"), pid).unwrap();
+            fs::write(device.join("busnum"), "1").unwrap();
+            fs::write(device.join("devpath"), port.to_string()).unwrap();
+            fs::write(device.join("removable"), "fixed").unwrap();
+            assert_eq!(bus_devices(sys).len(), 1);
+            fs::write(device.join("removable"), "removable").unwrap();
+            assert!(bus_devices(sys).is_empty());
+            fs::write(device.join("removable"), "fixed").unwrap();
+            fs::write(acpi.join("hwid"), "OTHER").unwrap();
+            assert!(bus_devices(sys).is_empty());
+            fs::remove_file(alias.join("reader")).unwrap();
+        }
     }
 
     #[test]
@@ -969,6 +1116,15 @@ mod tests {
         };
         assert_eq!(ids(&controlvault), ["broadcom-cv3-fingerprint"]);
         assert_eq!(matches(&controlvault)[0].driver.policy, Policy::Offered);
+        let fpmcu = Inventory {
+            devices: vec![Device {
+                modalias: "usb:v18D1p5403d0404dc00dsc00dp00icFFisc5Aip00in00".into(),
+                ..Device::default()
+            }],
+            ..Inventory::default()
+        };
+        assert_eq!(ids(&fpmcu), ["google-fpmcu-fingerprint"]);
+        assert_eq!(matches(&fpmcu)[0].driver.policy, Policy::Offered);
         let other_broadcom_usb = Inventory {
             devices: vec![Device {
                 modalias: "usb:v0A5Cp5842d0101dc00dsc00dp00icFEisc00ip00in00".into(),
@@ -993,7 +1149,11 @@ mod tests {
         // A working kernel driver (brcmsmac or b43 on a bcma core) needs nothing more.
         assert!(matches(&inventory(Some("bcma-pci-bridge"), true)).is_empty());
         // bcma binds the chip at boot without giving it an interface; wl serves it once loaded.
-        for (driver, network) in [(None, false), (Some("bcma-pci-bridge"), false), (Some("wl"), true)] {
+        for (driver, network) in [
+            (None, false),
+            (Some("bcma-pci-bridge"), false),
+            (Some("wl"), true),
+        ] {
             let rows = matches(&inventory(driver, network));
             assert_eq!(rows.len(), 1, "{driver:?}");
             assert_eq!(rows[0].driver.licence, Licence::Proprietary);
