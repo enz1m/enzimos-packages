@@ -135,8 +135,7 @@ impl Policy {
         ));
         assert!(details.is_empty() && flags <= 1 && !id.is_empty());
         self.0.actions.lock().unwrap().push((action.into(), flags));
-        if action == "dev.enzim.system.light-bar" && self.0.hold_light_bar.load(Ordering::SeqCst)
-        {
+        if action == "dev.enzim.system.light-bar" && self.0.hold_light_bar.load(Ordering::SeqCst) {
             self.0.light_bar_entered.store(true, Ordering::SeqCst);
             tokio::time::timeout(Duration::from_secs(2), async {
                 while self.0.hold_light_bar.load(Ordering::SeqCst) {
@@ -449,6 +448,7 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
     }
     let light_bar = Arc::new(light_bar::LightBar::for_bar(
         std::fs::File::open(&ec).unwrap(),
+        u8::MAX,
     ));
     api.light_bar = Some(Arc::clone(&light_bar));
     assert!(api.retained());
@@ -638,6 +638,54 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
     .await
     .expect("restore white after resume");
     assert_eq!(delays.load(Ordering::SeqCst), 3);
+    let music = frame.replace("frame", "music");
+    let approvals = || {
+        state
+            .actions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(action, _)| action == "dev.enzim.system.light-bar")
+            .count()
+    };
+    let before = approvals();
+    for level in [54, 63, 66] {
+        let response = bar_request(music.replace("64", &level.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&response).unwrap()["status"],
+            "applied"
+        );
+    }
+    assert_eq!(approvals(), before + 1);
+    state.locked.store(true, Ordering::SeqCst);
+    login
+        .emit_signal(
+            None::<&str>,
+            SESSION,
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+            &(
+                "org.freedesktop.login1.Session",
+                HashMap::from([("LockedHint", OwnedValue::from(true))]),
+                Vec::<String>::new(),
+            ),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while brightness() != "0\n" {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("locking revokes the stream and blanks the bar");
+    assert!(bar_request(music.clone()).await.is_err());
+    state.locked.store(false, Ordering::SeqCst);
+    bar_request(music).await.unwrap();
+    assert_eq!(approvals(), before + 2);
+    assert_eq!(brightness(), "64\n");
     let dark_connection = Builder::address(address.as_str())
         .unwrap()
         .build()
@@ -663,12 +711,12 @@ async fn actual_sender_authority_revocation_and_provider_owner_changes_never_rep
     drop(dark_proxy);
     dark_connection.close().await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
-        while brightness() != "255\n" || light_bar.has_dark_owner() {
+        while brightness() != "0\n" || light_bar.has_dark_owner() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .expect("restore the bar when the Off owner disconnects");
+    .expect("release the bar without relighting it when the Off owner disconnects");
     let sender = caller.unique_name().unwrap().as_str();
     let peer = approval_authority
         .authorize(

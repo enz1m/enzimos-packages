@@ -157,6 +157,11 @@ impl Drop for PendingAuthorization {
         });
     }
 }
+impl Grant {
+    pub(crate) fn belongs_to(&self, sender: &str) -> bool {
+        self.sender == sender
+    }
+}
 impl Authority {
     /// Connect to the system bus as Root and pin the logind and polkit owners.
     ///
@@ -507,6 +512,13 @@ impl Authority {
         self.recheck(&grant).await?;
         Ok(grant)
     }
+    pub(crate) fn current_grant(&self, grant: &Grant, sender: &str) -> bool {
+        !self.stale()
+            && grant.sender == sender
+            && grant.deadline > Instant::now()
+            && self.check_issuer(grant).is_ok()
+    }
+
     fn check_issuer(&self, grant: &Grant) -> Result<()> {
         require(
             self.login_owner == grant.login_owner
