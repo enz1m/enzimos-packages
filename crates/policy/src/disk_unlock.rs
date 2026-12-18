@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
-//! Enroll only the running system's LUKS2 root from its authenticated measured boot.
+//! Enroll the running encrypted root with its platform unlock method.
+#[path = "disk_unlock_lapis.rs"]
+mod lapis;
 use crate::{
     boot_entries, boot_volume::Volume, operation, pe, recovery_devices::Block, recovery_run_stage,
     secure_boot, signed_entry, storage_runtime::Guard,
@@ -311,6 +313,9 @@ fn tpm_only_boot() -> Result<()> {
 ///
 /// Fails when the installed root or its LUKS2 metadata cannot be observed.
 pub fn status() -> Result<Value> {
+    if crate::boot_management::depthcharge()? {
+        return lapis::status();
+    }
     if !measured_boot()? {
         return Ok(value!({"available":false}));
     }
@@ -428,6 +433,9 @@ pub fn set_mode(
             },
         "invalid-disk-unlock-input",
     )?;
+    if crate::boot_management::depthcharge()? {
+        return lapis::change(requested, password, authorize);
+    }
     require(measured_boot()?, "disk-unlock-unavailable")?;
     authorize()?;
     let lock = operation::lock()?;
