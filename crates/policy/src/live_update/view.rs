@@ -8,7 +8,7 @@ use std::path::Path;
 
 pub(super) const TRY_ONCE: &str = "try-once.json";
 const RESTORE: &str = "restore-transition.json";
-const ROWS: usize = 64;
+const ROWS: usize = 512;
 
 /// Why a restart is needed, from the package names that touched boot inputs.
 fn restart_reason(name: &str) -> &'static str {
@@ -41,6 +41,9 @@ fn review(state: &State, records: &[Value]) -> Result<Value> {
     let Some(review) = state.read("review.json", LIMIT)? else {
         return Ok(Value::Null);
     };
+    if !super::runtime_repair::current(&review) {
+        return Ok(Value::Null);
+    }
     let digest = json::sha256(&json::canonical(&review)?);
     // A review that a finished transaction already applied offers nothing more.
     if records
@@ -56,7 +59,7 @@ fn review(state: &State, records: &[Value]) -> Result<Value> {
     let packages = review["packages"].as_array().cloned().unwrap_or_default();
     let removals = review["removals"].as_array().cloned().unwrap_or_default();
     Ok(
-        value!({"status":review["status"],"checked_seconds":review["checked_at"],
+        value!({"status":review["status"],"runtime_action":review["runtime_action"],"runtime_repair":review["runtime_repair"],"checked_seconds":review["checked_at"],
         "review_sha256":digest,
         "count":packages.len(),"removal_count":removals.len(),
         "download_bytes":review["download_bytes"],
@@ -211,9 +214,10 @@ pub(super) fn settings() -> Result<Value> {
     let args = kernel_args();
     let preview = kernel_arguments::values(&args, "enzimos.live-preview").contains(&"1");
     let status = super::status()?;
+    let integrity = super::runtime_repair::report();
     let Some(state) = State::optional()? else {
         return Ok(
-            value!({"schema":1,"mode":"managed","preview":preview,"stage":null,"status":status,"review":null,
+            value!({"schema":1,"mode":"managed","runtime":integrity,"preview":preview,"stage":null,"status":status,"review":null,
             "points":[],"keep":boot::KEEP,"activation":null}),
         );
     };
@@ -281,7 +285,7 @@ pub(super) fn settings() -> Result<Value> {
         .ok()
         .and_then(|dir| crate::update_resources::available(&dir).ok());
     Ok(
-        value!({"schema":1,"mode":"managed","preview":preview,"stage":stage(&status),"status":status,
+        value!({"schema":1,"mode":"managed","runtime":integrity,"preview":preview,"stage":stage(&status),"status":status,
         "review":review(&state, &records)?,"points":points,"keep":boot::KEEP,
         "removable_points":removable_points,
         "boot_free_bytes":esp,"last_applied_seconds":applied.flatten(),

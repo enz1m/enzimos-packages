@@ -19,6 +19,7 @@ pub(crate) const MIGRATION_TRANSACTION: &str =
     "/usr/lib/enzimos-migration/enzimos-rolling-transaction";
 /// The alternate coordinator installed without replacing the running TUF coordinator.
 pub const MIGRATION_BACKEND: &str = "/usr/lib/enzimos-migration/enzimos-system-backend";
+pub(crate) const CACHE: &str = "/var/cache/pacman/pkg";
 const DB: &str = "/var/lib/pacman";
 const STATUS: &str = "rolling-status.json";
 const MAX: usize = 2 * 1024 * 1024;
@@ -300,7 +301,7 @@ fn repositories(configuration: &str) -> Result<Vec<String>> {
             own.contains("PackageRequired") || global.contains("PackageRequired"),
             "rolling packages must require trusted signatures",
         )?;
-        if ARCHIVE_REPOS.contains(&name) {
+        if ARCHIVE_REPOS.contains(&name) || name == "enzimos-lapis" {
             require(
                 own.contains("DatabaseRequired") && !own.contains("DatabaseOptional"),
                 "enzimOS rolling repositories must require database signatures",
@@ -416,6 +417,28 @@ fn snapshot_database(local: &File, inventory: &str, dest: &Path) -> Result<()> {
     require(expected.is_empty(), "local database changed during capture")
 }
 
+fn defer_transfer(
+    review: &Value,
+    previous: Option<&Value>,
+    metered: bool,
+    allow_metered: bool,
+) -> Result<bool> {
+    if !metered {
+        return Ok(false);
+    }
+    if !allow_metered {
+        return Ok(true);
+    }
+    // A one-time choice made on a previous quote cannot approve a different set or size.
+    if let Some(quote) = previous.filter(|quote| quote["status"] == "metered") {
+        let mut current = review.clone();
+        current["status"] = value!("metered");
+        return Ok(crate::rolling_apply::review_digest(&current)?
+            != crate::rolling_apply::review_digest(quote)?);
+    }
+    Ok(false)
+}
+
 pub(crate) struct Check {
     _workspace: tempfile::TempDir,
     pub(crate) db: PathBuf,
@@ -489,14 +512,22 @@ impl Check {
     }
 
     pub(crate) fn observe() -> Result<Self> {
-        Self::prepare(true, true)
+        if crate::boot_management::depthcharge()? {
+            let repairs = crate::live_update::runtime_repair::observe()?;
+            return Self::live(repairs);
+        }
+        Self::prepare(true, true, Value::Null)
     }
 
     pub(crate) fn ai_component(installing: bool) -> Result<Self> {
-        Self::prepare(installing, false)
+        Self::prepare(installing, false, Value::Null)
     }
 
-    fn prepare(refresh_sync: bool, rolling: bool) -> Result<Self> {
+    pub(crate) fn live(repairs: Value) -> Result<Self> {
+        Self::prepare(true, true, repairs)
+    }
+
+    fn prepare(refresh_sync: bool, rolling: bool, repairs: Value) -> Result<Self> {
         let source = source()?;
         require(
             source != Source::Tuf,
@@ -545,6 +576,16 @@ impl Check {
             review: value!({"schema":1,"source":source.name(),"inventory_sha256":json::sha256(installed.as_bytes()),
                 "config_sha256":json::sha256(&configuration),"keyring_sha256":keyring_sha256}),
         };
+        if repairs.as_array().is_some_and(|rows| !rows.is_empty()) {
+            this.review["runtime_repair"] = repairs;
+            this.review["runtime_binding"] = crate::live_update::runtime_repair::binding()?;
+            let board = crate::boot_management::depthcharge()?;
+            require(
+                board == repos.iter().any(|r| r == "enzimos-lapis"),
+                "runtime repository and boot management disagree",
+            )?;
+            this.review["runtime_board"] = value!(board);
+        }
         if refresh_sync {
             sync_result(this.run(&["-Sy"]))?;
         }
@@ -566,7 +607,7 @@ impl Check {
                 );
             } else {
                 require(
-                    !ARCHIVE_REPOS.contains(&repo.as_str()),
+                    !ARCHIVE_REPOS.contains(&repo.as_str()) && repo != "enzimos-lapis",
                     "enzimOS sync database signature missing",
                 )?;
             }
@@ -593,12 +634,38 @@ impl Check {
         Ok(this)
     }
 
+    // A check may fetch packages. Applying the resulting review must be offline.
+    fn prepare_archives(
+        &mut self,
+        allow_metered: bool,
+        previous: Option<&Value>,
+        metered: bool,
+    ) -> Result<()> {
+        let bytes = self.review["download_bytes"]
+            .as_u64()
+            .ok_or_else(|| Error("missing download size".into()))?;
+        if bytes != 0 {
+            if defer_transfer(&self.review, previous, metered, allow_metered)? {
+                self.review["status"] = value!("metered");
+                return Ok(());
+            }
+            files::directory(Path::new(CACHE), Some(0))?;
+            crate::rolling_apply::fetch(self, Path::new(CACHE))?;
+        }
+        crate::rolling_apply::cached_archives(&self.review, Path::new(CACHE), None)?;
+        self.review["download_bytes"] = value!(0);
+        Ok(())
+    }
+
     fn resolve_rolling(&mut self, installed: &str) -> Result<()> {
-        let output = self.transaction(
-            "resolve",
-            Path::new("/var/cache/pacman/pkg"),
-            Path::new("/dev/null"),
-        )?;
+        let binding = self.db.join("resolve.json");
+        let expected = if self.review["runtime_repair"].is_array() {
+            fs::write(&binding, json::canonical(&self.review)?)?;
+            binding.as_path()
+        } else {
+            Path::new("/dev/null")
+        };
+        let output = self.transaction("resolve", Path::new(CACHE), expected)?;
         match output.status.code() {
             Some(0) => {
                 let plan = json::decode(&output.stdout, MAX)?;
@@ -610,6 +677,9 @@ impl Check {
                     "available"
                 });
                 self.review["packages"] = plan["packages"].clone();
+                if let Some(kind) = plan.get("runtime_action") {
+                    self.review["runtime_action"] = kind.clone();
+                }
                 self.review["removals"] = plan["removals"].clone();
                 if plan["download_bytes"].is_u64() {
                     self.review["download_bytes"] = plan["download_bytes"].clone();
@@ -788,14 +858,33 @@ pub fn activate_migration() -> Result<Value> {
 /// # Errors
 /// Fails on a network/Pacman/configuration error or if the installed inventory changes.
 pub fn check() -> Result<Value> {
-    let _lock = operation::lock()?;
-    check_locked()
+    check_with_metered(false)
 }
 
-pub(crate) fn check_locked() -> Result<Value> {
+/// Refresh the rolling review with this check's network preference.
+///
+/// # Errors
+/// Fails if resolution or preparation of the reviewed archives fails.
+pub fn check_with_metered(allow_metered: bool) -> Result<Value> {
+    let _lock = operation::lock()?;
+    check_locked(allow_metered)
+}
+
+pub(crate) fn check_locked(allow_metered: bool) -> Result<Value> {
     let source = source()?;
-    match Check::observe() {
-        Ok(check) => write_status(&check.review),
+    let result = Check::observe().and_then(|mut check| {
+        if crate::boot_management::depthcharge()? && check.review["status"] == "available" {
+            let previous = if allow_metered { Some(status()?) } else { None };
+            check.prepare_archives(
+                allow_metered,
+                previous.as_ref(),
+                crate::hardware_drivers::network().1,
+            )?;
+        }
+        Ok(check.review)
+    });
+    match result {
+        Ok(review) => write_status(&review),
         Err(error) => {
             write_status(
                 &value!({"schema":1,"source":source.name(),"status":"failed",
@@ -822,11 +911,13 @@ pub fn status() -> Result<Value> {
     };
     let review = json::decode(&bytes, MAX)?;
     require(review["schema"] == 1, "rolling status schema differs")?;
-    if review["source"] != source.name() {
+    if review["source"] != source.name() || !crate::live_update::runtime_repair::current(&review) {
         return Ok(missing);
     }
-    if matches!(review["status"].as_str(), Some("up-to-date" | "available"))
-        && !(review["packages"].is_array() && review["removals"].is_array())
+    if matches!(
+        review["status"].as_str(),
+        Some("up-to-date" | "available" | "metered")
+    ) && !(review["packages"].is_array() && review["removals"].is_array())
     {
         return Ok(missing);
     }
@@ -844,6 +935,27 @@ pub fn status() -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metered_transfer_is_scoped_to_the_reviewed_archives() -> Result<()> {
+        let review =
+            value!({"status":"available","download_bytes":512,"packages":[{"sha256":"reviewed"}]});
+        let mut quote = review.clone();
+        quote["status"] = value!("metered");
+        quote["checked_at"] = value!(1);
+        assert!(defer_transfer(&review, None, true, false)?);
+        assert!(!defer_transfer(&review, None, false, false)?);
+        assert!(!defer_transfer(&review, Some(&quote), true, true)?);
+        for (path, changed) in [
+            ("/download_bytes", value!(513)),
+            ("/packages/0/sha256", value!("changed")),
+        ] {
+            let mut next = review.clone();
+            *next.pointer_mut(path).unwrap() = changed;
+            assert!(defer_transfer(&next, Some(&quote), true, true)?);
+        }
+        Ok(())
+    }
 
     #[test]
     fn selects_legacy_tuf_and_rejects_unknown_sources() {
@@ -866,6 +978,12 @@ mod tests {
         assert_eq!(
             repositories(good).unwrap(),
             ["enzimos-os", "enzimos", "core", "extra", "multilib"]
+        );
+        assert!(
+            repositories(&format!(
+                "{good}[enzimos-lapis]\nSigLevel = DatabaseOptional\n"
+            ))
+            .is_err()
         );
         assert!(repositories(&good.replace("DatabaseRequired", "DatabaseOptional")).is_err());
         assert!(repositories(&good.replace("PackageRequired", "PackageOptional")).is_err());

@@ -84,6 +84,12 @@ pub fn resume_at_boot() -> Result<Value> {
             && inventory_digest(&root)? == record["actual_sha256"],
         "installed root inventory changed since the verified transaction",
     )?;
+    if record["runtime_repair"].is_array() {
+        require(
+            super::runtime_repair::verify(&root)? == json!([]),
+            "unverified runtime in interrupted repair",
+        )?;
+    }
     drop(root);
     top.close()?;
     guard.recheck()?;

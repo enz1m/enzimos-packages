@@ -45,7 +45,14 @@ fn receipt(guard: &Guard) -> Result<Option<Value>> {
         return Ok(None);
     };
     let body = json::decode(&files::read_file(&file, 8192, Some(0), true)?, 8192)?;
-    json::fields(&body, "schema source generation boot_id status")?;
+    json::fields(
+        &body,
+        if body.get("runtime_repair").is_some() {
+            "schema source generation boot_id status runtime_repair"
+        } else {
+            "schema source generation boot_id status"
+        },
+    )?;
     require(
         body["schema"] == 1
             && matches!(body["source"].as_str(), Some("migration" | "rolling"))
@@ -108,7 +115,7 @@ pub(crate) fn depthcharge_settings() -> Result<Value> {
             .as_array()
             .into_iter()
             .flatten()
-            .take(64)
+            .take(512)
             .map(|row| value!({"name":row["name"],"version":row["version"]}))
             .collect::<Vec<_>>()
     };
@@ -124,6 +131,7 @@ pub(crate) fn depthcharge_settings() -> Result<Value> {
         value!({"status":"installed"})
     } else {
         value!({"status":update["status"],"checked_seconds":update["checked_at"],
+            "runtime_action":update["runtime_action"],"runtime_repair":update["runtime_repair"],
             "review_sha256":review_digest(&update)?,
             "count":update["packages"].as_array().map_or(0, Vec::len),
             "removal_count":update["removals"].as_array().map_or(0, Vec::len),
@@ -132,6 +140,7 @@ pub(crate) fn depthcharge_settings() -> Result<Value> {
     };
     Ok(
         value!({"schema":1,"mode":"managed","boot_management":"depthcharge-android-v4",
+        "runtime":crate::live_update::runtime_repair::report(),"repair_pending":pending && update["runtime_repair"]==true,
         "preview":false,"review":review,"points":[],"keep":0,"activation":published["activation"]}),
     )
 }
@@ -450,7 +459,7 @@ pub fn plan_review_digest(observation: &Value) -> Result<String> {
 }
 
 fn open_cache() -> Result<tempfile::TempDir> {
-    let cache = Path::new("/var/cache/pacman/pkg");
+    let cache = Path::new(rolling_update::CACHE);
     files::directory(cache, Some(0))?;
     let staging = tempfile::Builder::new()
         .prefix(".enzimos-rolling-")
@@ -463,7 +472,7 @@ fn boot_kernel(management: Management, package: &str) -> bool {
     package == "linux" || (management == Management::Existing && package == "linux-lts")
 }
 
-fn download(check: &Check, cache: &Path, management: Management) -> Result<Value> {
+pub(crate) fn fetch(check: &Check, cache: &Path) -> Result<()> {
     let expected = cache
         .parent()
         .ok_or_else(|| Error("rolling cache directory".into()))?;
@@ -476,6 +485,66 @@ fn download(check: &Check, cache: &Path, management: Management) -> Result<Value
     }
     if !output.status.success() {
         return Err(Error(process::refusal(check.transaction_path(), &output)));
+    }
+    Ok(())
+}
+
+// The isolated commit sees only these reviewed archives. Missing or corrupt
+// cache members require a new check, never an implicit download during apply.
+pub(crate) fn cached_archives(review: &Value, source: &Path, stage: Option<&Path>) -> Result<()> {
+    let parent = files::directory(source, Some(0))?;
+    let entries = files::directory_names(&parent, 131_072)?
+        .into_iter()
+        .filter_map(|entry| entry.into_string().ok())
+        .collect::<std::collections::BTreeSet<_>>();
+    for row in json::array(&review["packages"])? {
+        let name = text(row, "name")?;
+        let version = text(row, "version")?;
+        let digest = text(row, "sha256")?;
+        let mut found = false;
+        let prefix = format!("{name}-");
+        for filename in entries
+            .range(prefix.clone()..)
+            .take_while(|entry| entry.starts_with(&prefix))
+            .filter(|filename| crate::package_archive::filename_matches(filename, name, version))
+        {
+            let mut file = files::open_relative(&parent, Path::new(filename))?;
+            let (bytes, hash) =
+                stream_copy::hash_borrowed(&file, 16 * 1024 * 1024 * 1024, Some(0))?;
+            if hash != digest {
+                continue;
+            }
+            if let Some(stage) = stage {
+                let mut out = fs::File::create_new(stage.join(filename))?;
+                require(
+                    std::io::copy(&mut file, &mut out)? == bytes,
+                    "archive changed while staging",
+                )?;
+                let signature = format!("{filename}.sig");
+                if let Some(sig) = files::optional_relative(&parent, Path::new(&signature))? {
+                    fs::write(
+                        stage.join(signature),
+                        files::read_file(&sig, 1024 * 1024, Some(0), true)?,
+                    )?;
+                }
+            }
+            found = true;
+            break;
+        }
+        require(
+            found,
+            "reviewed archive missing or changed; check for updates again",
+        )?;
+    }
+    Ok(())
+}
+
+fn download(check: &Check, cache: &Path, management: Management) -> Result<Value> {
+    if management == Management::Depthcharge {
+        require(check.review["download_bytes"] == 0, "job-plan-changed")?;
+        cached_archives(&check.review, Path::new(rolling_update::CACHE), Some(cache))?;
+    } else {
+        fetch(check, cache)?;
     }
     let mut archives = std::collections::BTreeMap::new();
     for member in fs::read_dir(cache)? {
@@ -1146,6 +1215,13 @@ fn prepare_generation(
         run_worker(&target.path, cache, &inputs, &command, &mut checkpoint)?;
         let installed = generation_stage::inventory(&root)?;
         verify_installed(&previous, &installed, &check.review)?;
+        if check.review["runtime_repair"].is_array() {
+            let remaining = crate::live_update::runtime_repair::verify(&root)?;
+            require(
+                json::array(&remaining)?.is_empty(),
+                "damaged runtime in staged root",
+            )?;
+        }
         if let Some(config) = &check.migration {
             for (index, name) in preserved.iter().enumerate() {
                 fs::copy(
@@ -1371,7 +1447,7 @@ fn verify_installed(previous: &str, installed: &str, review: &Value) -> Result<(
 
 fn stage_failed(id: &str, error: Error) -> Result<Value> {
     if error.0 == "job-plan-changed" {
-        let _ = rolling_update::check_locked();
+        let _ = rolling_update::check_locked(false);
         return Ok(unchanged(id, "review-changed"));
     }
     failed_before_publication(id, &error)
@@ -1404,6 +1480,9 @@ pub fn apply(
     crate::identity::safe_id(id)?;
     authorize()?;
     lock.recheck()?;
+    if crate::boot_management::depthcharge()? {
+        crate::live_update::runtime_repair::authority(&files::directory(Path::new("/"), Some(0))?)?;
+    }
     let mut expected = expected.clone();
     expected["rolling_review"] = plan_review_binding(&expected)?;
     if review_for_job(lock)? != expected {
@@ -1460,6 +1539,15 @@ pub fn apply(
             return Err(error);
         }
     };
+    if management == Management::Depthcharge
+        && check.review["status"] == "available"
+        && check.review["download_bytes"] != 0
+    {
+        let mut changed = check.review.clone();
+        changed["status"] = value!("not-checked");
+        rolling_update::write_status(&changed)?;
+        return Ok(unchanged(id, "review-changed"));
+    }
     rolling_update::write_status(&check.review)?;
     if expected["rolling_review"] != review_binding(&check.review)? {
         return Ok(unchanged(id, "review-changed"));
@@ -1559,7 +1647,12 @@ pub fn apply(
         )?;
         staged.publish(id, guard, lock, authorize)?
     };
-    let receipt = value!({"schema":1,"source":expected["source"],"generation":id,"boot_id":expected["boot_id"],
+    if management == Management::Depthcharge && check.review["runtime_repair"].is_array() {
+        rolling_update::write_status(
+            &value!({"schema":1,"source":expected["source"],"status":"installed"}),
+        )?;
+    }
+    let receipt = value!({"schema":1,"source":expected["source"],"runtime_repair":check.review["runtime_repair"].is_array(),"generation":id,"boot_id":expected["boot_id"],
         "status":publication["status"]});
     files::atomic_relative_retained(
         guard.control(),

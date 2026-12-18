@@ -8,6 +8,13 @@ use std::{
     path::{Path, PathBuf},
 };
 pub(crate) const EXECUTABLE: &str = "/usr/lib/enzimos-backend/enzimos-system-backend";
+fn depthcharge_check(selection: &Value) -> Result<Value> {
+    let review =
+        enzimos_policy::rolling_update::check_with_metered(selection["allow_metered"] == true)?;
+    Ok(value!({"status":review["status"],
+        "review_sha256":enzimos_policy::rolling_apply::review_digest(&review)?}))
+}
+
 pub trait Provider: Send + Sync + 'static {
     /// Probe the publisher again when a reviewed plan is submitted.
     fn check_recovery_idle(&self) -> Result<()> {
@@ -1203,10 +1210,9 @@ impl Provider for Native {
             if enzimos_policy::boot_management::depthcharge()? {
                 let expected = &plan["observation"];
                 if live == "live-update-check" && expected["mode"] == "depthcharge-android-v4" {
-                    let review = enzimos_policy::rolling_update::check()?;
+                    let result = depthcharge_check(&plan["selection"])?;
                     self.recheck()?;
-                    return Ok(value!({"status":review["status"],
-                        "review_sha256":enzimos_policy::rolling_apply::review_digest(&review)?}));
+                    return Ok(result);
                 }
                 require(
                     live == "live-update-apply"

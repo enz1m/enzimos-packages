@@ -1,0 +1,6 @@
+[Unit]
+Description=Schedule installed system file verification
+
+[Timer]
+OnActiveSec=45s
+AccuracySec=15s
