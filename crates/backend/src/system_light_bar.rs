@@ -31,7 +31,7 @@ fn supported(dmi: &Path, ec: &Path) -> bool {
         .to_ascii_lowercase()
         .contains("googlebook")
         || (field("sys_vendor").trim() == "Google"
-            && matches!(field("board_name").trim(), "Lapis" | "Moonstone"));
+            && matches!(field("board_name").trim(), "Lapis" | "Moonstone" | "Ruby"));
     googlebook
         && fs::read_to_string(ec.join("num_segments")).is_ok_and(|value| value.trim() == "4")
         && ["userspace_control", "brightness", "led_rgb"]
@@ -879,6 +879,12 @@ mod tests {
         assert!(supported(path, path));
         fs::write(path.join("product_name"), "Generic device\n").unwrap();
         assert!(!supported(path, path));
+        fs::write(path.join("sys_vendor"), "Google").unwrap();
+        fs::write(path.join("board_name"), "Ruby").unwrap();
+        assert!(supported(path, path));
+        fs::remove_file(path.join("led_rgb")).unwrap();
+        assert!(!supported(path, path));
+        fs::write(path.join("led_rgb"), "").unwrap();
 
         let bar = LightBar::for_bar(File::open(path).unwrap(), 100);
         let mut state = bar.state.lock().unwrap();
