@@ -9,7 +9,7 @@ pub const PATH: &str = "/dev/enzim/System1";
 pub(crate) const MAX_REQUEST: usize = 4096;
 /// Operation names in their stable wire order.
 pub const OPERATIONS: [&str; 45] = enzimos_platform::system_contract::OPERATIONS;
-pub(crate) const QUERIES: [&str; 16] = [
+pub(crate) const QUERIES: [&str; 17] = [
     "system",
     "live-updates",
     "ai-components",
@@ -26,6 +26,7 @@ pub(crate) const QUERIES: [&str; 16] = [
     "memory-policy",
     "memory-events",
     "tmp-storage",
+    "set-aside-records",
 ];
 fn error(code: &str) -> Error {
     Error(code.into())
@@ -401,6 +402,7 @@ pub fn public_failure(e: &Error) -> &'static str {
         "wire-signature",
         "wire-reply-required",
         "job-result-uncertain-no-replay",
+        "job-record-quarantined",
         "job-store-busy",
         "job-capacity",
         "job-not-found",

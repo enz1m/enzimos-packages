@@ -72,6 +72,46 @@ code. `GetCapabilities` lists both destinations under `backup_create`.
 broker without accepting a client-selected PID, unit or path. It starts no
 application and grants no stop authority.
 
+## Stored records it cannot read
+
+A record that does not parse or validate never stops the service. At start
+the backend sorts each record in its ledgers under `/var/lib/enzimos-control`:
+
+- **Unavailable**: a read keeps failing (an I/O error, or bytes or the inode
+  change between reads). The record stays in place, is not served for this run,
+  and is read again at the next start.
+- **Invalid**: the same inode and bytes fail validation on two reads, or the
+  file has the wrong type, owner, mode, link count or size.
+- **Ambiguous**: a valid record whose request another invalid record also
+  names. It stays in place and is not served.
+
+Every request ID an invalid record names is fenced: the ID in its file name and
+the `request_id` it decodes to. A fenced request is never served or planned
+again (`job-record-quarantined`). What happens to an invalid record depends on
+who else reads it:
+
+| Ledger | Invalid record |
+| --- | --- |
+| `backend-jobs` (home history jobs) | One fence marker per ID, then a note, then one rename of the checked inode into `backend-quarantine/`. If the name no longer refers to that inode, the record stays in place. |
+| `backend-backup-setup` (backup setup jobs) | Moved the same way. |
+| `backend-operations` (operation jobs) | Held in place, with a note in `backend-quarantine/`. |
+
+Boot retirement, Root retirement and the update check's boot inventory read
+`backend-operations` themselves. A held operation row stays where they see it,
+and counts as retirement evidence only when its file metadata is trusted and it
+passes the same validation as the independent retirement reader
+(`boot_backend_references::validate`). Any other held row refuses boot and Root
+retirement until it is reviewed. The update ledgers, boot retirement receipts
+and Root retirement receipts belong to `enzimos-policy`. The backend does not
+read them at start, and an unreadable one keeps refusing only its own operation.
+
+`Query set-aside-records` lists the caller's own set-aside and held records
+with fixed fields and reason codes, and counts the rest. It never reads the
+record bodies.
+
+To release a record after review, remove it from the ledger or from
+`backend-quarantine/`, remove its `.fence` markers, and restart the service.
+
 ## Development and deployment
 
 Build and test from the repository root. Private-bus tests exercise sender,

@@ -65,7 +65,13 @@ fn hex(s: &str, n: usize) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
-pub(crate) fn validate(row: &Value, id: &str) -> Result<()> {
+/// Check one backend ledger row the way retirement reads it: exact envelope,
+/// known operation, sealed plan and a consistent phase and result.
+///
+/// # Errors
+///
+/// Fails for any row retirement would refuse to read.
+pub fn validate(row: &Value, id: &str) -> Result<()> {
     json::fields(
         row,
         "schema request_id owner_uid operation state progress plan plan_sha256 result",
