@@ -134,17 +134,28 @@ impl State {
         if frame == WHITE {
             self.white_writes += 1;
         }
-        let [[r0, g0, b0], [r1, g1, b1], [r2, g2, b2], [r3, g3, b3]] = frame.segments;
-        let rgb = if self
-            .frame
-            .is_some_and(|last| last.segments == frame.segments)
-        {
+        // The EC driver sends one command for each led_rgb tuple. Omit
+        // unchanged LEDs, but keep the changed ones together in one write.
+        // On claim, release or error recovery there is no cached frame.
+        let mut updates = String::new();
+        for (index, [r, g, b]) in frame.segments.into_iter().enumerate() {
+            if self
+                .frame
+                .is_some_and(|last| last.segments[index] == [r, g, b])
+            {
+                continue;
+            }
+            use std::fmt::Write as _;
+            if !updates.is_empty() {
+                updates.push(' ');
+            }
+            write!(updates, "{index} {r} {g} {b}").expect("format RGB tuple");
+        }
+        let rgb = if updates.is_empty() {
             Ok(())
         } else {
-            self.write(
-                "led_rgb",
-                &format!("0 {r0} {g0} {b0} 1 {r1} {g1} {b1} 2 {r2} {g2} {b2} 3 {r3} {g3} {b3}\n"),
-            )
+            updates.push('\n');
+            self.write("led_rgb", &updates)
         };
         let scale = |value: u8| (u16::from(value) * u16::from(self.brightness_max) + 127) / 255;
         let level = scale(frame.brightness);
@@ -864,6 +875,24 @@ mod tests {
             "0 255 255 255 1 255 255 255 2 255 255 255 3 255 255 255\n"
         );
         assert_eq!(read("userspace_control"), "0\n");
+    }
+
+    #[test]
+    fn updates_only_changed_leds_and_resets_the_cache_on_sleep() {
+        let (dir, bar) = fixture();
+        let mut state = bar.state.lock().unwrap();
+        state.apply(WHITE).unwrap();
+        let mut frame = WHITE;
+        frame.segments[1] = [8, 24, 48];
+        frame.segments[3] = [0; 3];
+        state.apply(frame).unwrap();
+        let path = dir.path().join("led_rgb");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "1 8 24 48 3 0 0 0\n");
+        state.sleep().unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "0 0 0 0 1 0 0 0 2 0 0 0 3 0 0 0\n"
+        );
     }
 
     #[test]
