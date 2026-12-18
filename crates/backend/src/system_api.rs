@@ -203,6 +203,7 @@ impl<P: Provider> Api<P> {
             "memory-policy",
             "memory-events",
             "tmp-storage",
+            "set-aside-records",
             "power-policy",
             "history",
             "snapshots",
@@ -385,6 +386,8 @@ impl<P: Provider> Api<P> {
             let updating_at_start = system && jobs.update_in_progress()?;
             let mut result = if query == "memory-events" {
                 super::memory_events::read(grant.peer.uid)?
+            } else if query == "set-aside-records" {
+                jobs.set_aside_records(grant.peer.uid)?
             } else {
                 provider.query(&query)?
             };
