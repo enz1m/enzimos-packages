@@ -1,16 +1,24 @@
 // SPDX-License-Identifier: MIT
 //! Allowlisted local inference package changes through managed libalpm.
-use crate::{live_update, operation, rolling_update};
+use crate::{live_update, operation, rolling_update, subvolume};
 use enzimos_platform::{
     Error, Result,
     ai_components::{COMPONENTS, Component, detect},
     alpm_sections, files, json, process, require,
 };
 use serde_json::{Value, json as value};
-use std::{collections::BTreeMap, fs, path::Path, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fs,
+    os::fd::AsFd,
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 const FIRST_BOOT: &str = "/etc/enzimos/ai-components-first-boot.json";
 const FIRST_BOOT_STATE: &str = "/var/lib/enzimos-control/ai-components-first-boot.json";
+const DEPTHCHARGE_COMMIT: &str = "/var/lib/enzimos-control/depthcharge-ai-commit.json";
+const DEPTHCHARGE_SNAPSHOTS: &str = "/var/lib/enzimos-control/depthcharge-ai-snapshots";
 const ORIGINS: &str = "/var/lib/enzimos/ai-components.json";
 const OWNED: &str = "/var/lib/enzimos/ai-component-dependencies.json";
 pub(crate) const ACTIVE: &str = "/run/enzimos/ai-component-active.json";
@@ -123,10 +131,15 @@ fn installed() -> Result<BTreeMap<String, String>> {
         .collect()
 }
 
+/// Whether `name` is an AI acceleration component package.
+pub fn ai_package(name: &str) -> bool {
+    COMPONENTS.iter().any(|component| component.package == name)
+}
+
 /// Whether `name` is an optional package that Settings installs by itself (AI, driver or
 /// private network provider).
 pub fn optional_package(name: &str) -> bool {
-    COMPONENTS.iter().any(|component| component.package == name)
+    ai_package(name)
         || enzimos_platform::hardware_drivers::known(name)
         || enzimos_platform::mesh_providers::known(name)
 }
@@ -211,6 +224,153 @@ pub(crate) fn enabled() -> Result<bool> {
         && !crate::storage_runtime::live_preview())
 }
 
+fn depthcharge_ai_mode() -> Result<bool> {
+    Ok(!live_update::managed()?
+        && crate::boot_management::depthcharge()?
+        && !crate::storage_runtime::live_preview())
+}
+
+/// Whether AI acceleration component transactions are available on this boot.
+///
+/// # Errors
+///
+/// Fails if the update or boot-management mode cannot be read.
+pub fn ai_enabled() -> Result<bool> {
+    Ok(enabled()? || depthcharge_ai_mode()?)
+}
+
+fn catalog_allowed(catalog: Catalog, managed_enabled: bool, depthcharge_ai: bool) -> Result<()> {
+    if managed_enabled {
+        return Ok(());
+    }
+    require(
+        matches!(catalog, Catalog::Ai) && depthcharge_ai,
+        "operation-unavailable",
+    )
+}
+
+fn depthcharge_ledger_clear(ledger: &Value) -> Result<()> {
+    if !ledger.is_null() && ledger["phase"] != "complete" {
+        return Err(Error("ai-component-repair-required".into()));
+    }
+    Ok(())
+}
+
+fn depthcharge_board_idle(published: &Value) -> Result<()> {
+    require(
+        published["activation"]["action"] != "restart",
+        operation::BUSY,
+    )
+}
+
+fn depthcharge_inputs_match(
+    plan: &Value,
+    inventory_sha256: &str,
+    config_sha256: &str,
+    keyring_sha256: &str,
+) -> Result<()> {
+    let inputs = &plan["inputs"];
+    require(
+        inputs["inventory_sha256"] == inventory_sha256
+            && inputs["config_sha256"] == config_sha256
+            && inputs["keyring_sha256"] == keyring_sha256,
+        "job-plan-changed",
+    )
+}
+
+/// Record that a Depthcharge AI transaction is entering `alpm_trans_commit`.
+///
+/// # Errors
+///
+/// Fails if the durable commit ledger is missing or cannot be updated.
+pub fn mark_depthcharge_commit_entered() -> Result<()> {
+    let mut ledger = optional(DEPTHCHARGE_COMMIT)?;
+    require(
+        ledger["phase"] == "preparing",
+        "depthcharge AI commit ledger missing before write",
+    )?;
+    ledger["phase"] = value!("commit-entered");
+    files::atomic(
+        Path::new(DEPTHCHARGE_COMMIT),
+        &json::canonical(&ledger)?,
+        0o600,
+        Some(0),
+        true,
+    )
+}
+
+fn depthcharge_outcome(
+    commit_entered: bool,
+    commit_ok: bool,
+    expected_present: bool,
+    actual_present: bool,
+) -> &'static str {
+    if commit_ok && expected_present == actual_present {
+        "complete"
+    } else if !commit_ok && !commit_entered {
+        "prewrite-failed"
+    } else {
+        "partial-failure"
+    }
+}
+
+fn create_depthcharge_snapshot() -> Result<(String, Value)> {
+    let dir = files::ensure_directory(Path::new(DEPTHCHARGE_SNAPSHOTS), 0o700, 0)?;
+    let root = files::directory(Path::new("/"), Some(0))?;
+    let root_identity = subvolume::containing_identity(root.as_fd())?;
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error("system clock precedes Unix epoch".into()))?
+        .as_secs();
+    let nonce = files::read_kernel(Path::new("/proc/sys/kernel/random/uuid"), 64)?;
+    let nonce = std::str::from_utf8(&nonce)
+        .map_err(|_| Error("restore snapshot ID encoding".into()))?
+        .trim();
+    crate::identity::uuid(nonce)?;
+    let point = format!("pre-ai-{timestamp}-{nonce}");
+    subvolume::snapshot(dir.as_fd(), root.as_fd(), &point, true)?;
+    subvolume::sync(dir.as_fd())?;
+    let saved = files::directory_relative(&dir, Path::new(&point), Some(0))?;
+    let (observed, readonly) = subvolume::observe(saved.as_fd(), &point)?;
+    require(
+        readonly
+            && subvolume::containing_identity(saved.as_fd())?["parent_uuid"]
+                == root_identity["uuid"],
+        "AI restore snapshot differs from the verified live root",
+    )?;
+    Ok((point, observed))
+}
+
+fn remove_depthcharge_snapshot(name: &str, expected: &Value) {
+    if let Ok(dir) = files::directory(Path::new(DEPTHCHARGE_SNAPSHOTS), Some(0))
+        && let Ok(saved) = files::directory_relative(&dir, Path::new(name), Some(0))
+    {
+        let _ = subvolume::destroy_readonly_original(dir.as_fd(), saved.as_fd(), expected);
+    }
+}
+
+fn prune_depthcharge_snapshots(keep: &str) {
+    let Ok(dir) = files::directory(Path::new(DEPTHCHARGE_SNAPSHOTS), Some(0)) else {
+        return;
+    };
+    let Ok(entries) = files::directory_names(&dir, 64) else {
+        return;
+    };
+    for entry in entries {
+        let Some(name) = entry.to_str() else {
+            continue;
+        };
+        if name == keep || !name.starts_with("pre-ai-") {
+            continue;
+        }
+        if let Ok(saved) = files::directory_relative(&dir, Path::new(name), Some(0))
+            && let Ok((observed, true)) = subvolume::observe(saved.as_fd(), name)
+        {
+            let _ = subvolume::destroy_readonly_original(dir.as_fd(), saved.as_fd(), &observed);
+        }
+    }
+}
+
 /// Describe detected units, installed components and their recorded origins.
 ///
 /// # Errors
@@ -244,7 +404,7 @@ pub fn status() -> Result<Value> {
             })
         })
         .collect::<Vec<_>>();
-    Ok(value!({"schema":1,"available":enabled()?,"components":rows}))
+    Ok(value!({"schema":1,"available":ai_enabled()?,"components":rows}))
 }
 
 fn component(package: &str) -> Result<Component> {
@@ -349,6 +509,7 @@ fn owned_dependencies(db: &Path, recorded: &Value) -> Result<Value> {
 }
 
 fn resolve(selection: &Value, catalog: Catalog) -> Result<(rolling_update::Check, Value)> {
+    catalog_allowed(catalog, enabled()?, depthcharge_ai_mode()?)?;
     let current = catalog.current(selection)?;
     let action = json::string(&selection["change"])?;
     let (package, extras) = catalog.target(selection, &current)?;
@@ -552,36 +713,129 @@ pub(crate) fn transact(
     }
     let active = json::canonical(&value!({"plan":plan,"sync":check.db.join("sync")}))?;
     let digest = json::sha256(&active);
-    files::atomic(Path::new(ACTIVE), &active, 0o600, Some(0), true)?;
-    let output = process::run(
-        rolling_update::TRANSACTION,
-        &["ai-component", path_string(&check.configuration)?, ACTIVE],
-        &[],
-        Duration::from_secs(900),
-        LIMIT,
-    );
-    fs::remove_file(ACTIVE)?;
-    let error = match output {
-        Ok(output) if output.status.success() => None,
-        Ok(output) => Some(String::from_utf8_lossy(&output.stderr).into_owned()),
-        Err(error) => Some(error.0),
-    };
-    if let Some(detail) = error {
-        eprintln!(
-            "optional component commit: {}",
-            crate::diagnostic::bounded(&detail)
+    let depthcharge_ai = depthcharge_ai_mode()?;
+    if depthcharge_ai {
+        require(matches!(catalog, Catalog::Ai) && ai_package(package), "operation-unavailable")?;
+        require(plan["extras"].is_null(), "job-plan-invalid")?;
+        let _op_lock = operation::lock()?;
+        depthcharge_ledger_clear(&optional(DEPTHCHARGE_COMMIT)?)?;
+        let published = crate::boot_management::publisher(&["status"], &mut || Ok(()))?;
+        depthcharge_board_idle(&published)?;
+        let current_inventory_sha = json::sha256(rolling_update::inventory()?.as_bytes());
+        let (current_config, _) = rolling_update::config()?;
+        let current_keyring_sha = rolling_update::keyring(Path::new("/etc/pacman.d/gnupg"), None)?;
+        depthcharge_inputs_match(
+            &plan,
+            &current_inventory_sha,
+            &json::sha256(&current_config),
+            &current_keyring_sha,
+        )?;
+        if adding {
+            live_update::verify_component_sync(&check.db.join("sync"), &plan["inputs"])?;
+        }
+        let (snapshot, snapshot_identity) = create_depthcharge_snapshot()?;
+        let mut ledger = value!({
+            "schema": 1,
+            "phase": "preparing",
+            "boot_id": operation::boot_id()?,
+            "package": package,
+            "change": plan["change"],
+            "review_sha256": digest,
+            "inventory_sha256": current_inventory_sha,
+            "snapshot": snapshot,
+            "snapshot_identity": snapshot_identity,
+        });
+        files::atomic(
+            Path::new(DEPTHCHARGE_COMMIT),
+            &json::canonical(&ledger)?,
+            0o600,
+            Some(0),
+            true,
+        )?;
+        files::atomic(Path::new(ACTIVE), &active, 0o600, Some(0), true)?;
+        let output = process::run(
+            rolling_update::TRANSACTION,
+            &["ai-component", path_string(&check.configuration)?, ACTIVE],
+            &[],
+            Duration::from_secs(900),
+            LIMIT,
         );
-        let status = live_update::component_failure(&digest).unwrap_or("repair-required");
-        return Err(Error(if status == "failed" {
-            commit_refusal(&detail).into()
-        } else {
-            status.into()
-        }));
+        let _ = fs::remove_file(ACTIVE);
+        let error = match output {
+            Ok(output) if output.status.success() => None,
+            Ok(output) => Some(String::from_utf8_lossy(&output.stderr).into_owned()),
+            Err(error) => Some(error.0),
+        };
+        let commit_entered = optional(DEPTHCHARGE_COMMIT)?
+            .get("phase")
+            .and_then(Value::as_str)
+            != Some("preparing");
+        let actual_present = installed_version(package)?.is_some();
+        match depthcharge_outcome(commit_entered, error.is_none(), adding, actual_present) {
+            "complete" => {
+                let _ = fs::remove_file(DEPTHCHARGE_COMMIT);
+                prune_depthcharge_snapshots(&snapshot);
+            }
+            "prewrite-failed" => {
+                let _ = fs::remove_file(DEPTHCHARGE_COMMIT);
+                remove_depthcharge_snapshot(&snapshot, &snapshot_identity);
+                let detail = error.unwrap_or_default();
+                eprintln!(
+                    "optional component commit: {}",
+                    crate::diagnostic::bounded(&detail)
+                );
+                return Err(Error(commit_refusal(&detail).into()));
+            }
+            _ => {
+                ledger["phase"] = value!("partial-failure");
+                let _ = files::atomic(
+                    Path::new(DEPTHCHARGE_COMMIT),
+                    &json::canonical(&ledger)?,
+                    0o600,
+                    Some(0),
+                    true,
+                );
+                if let Some(detail) = error {
+                    eprintln!(
+                        "optional component partial commit: {}",
+                        crate::diagnostic::bounded(&detail)
+                    );
+                }
+                return Err(Error("repair-required".into()));
+            }
+        }
+    } else {
+        files::atomic(Path::new(ACTIVE), &active, 0o600, Some(0), true)?;
+        let output = process::run(
+            rolling_update::TRANSACTION,
+            &["ai-component", path_string(&check.configuration)?, ACTIVE],
+            &[],
+            Duration::from_secs(900),
+            LIMIT,
+        );
+        fs::remove_file(ACTIVE)?;
+        let error = match output {
+            Ok(output) if output.status.success() => None,
+            Ok(output) => Some(String::from_utf8_lossy(&output.stderr).into_owned()),
+            Err(error) => Some(error.0),
+        };
+        if let Some(detail) = error {
+            eprintln!(
+                "optional component commit: {}",
+                crate::diagnostic::bounded(&detail)
+            );
+            let status = live_update::component_failure(&digest).unwrap_or("repair-required");
+            return Err(Error(if status == "failed" {
+                commit_refusal(&detail).into()
+            } else {
+                status.into()
+            }));
+        }
+        require(
+            installed_version(package)?.is_some() == adding,
+            "AI package state differs from the requested change",
+        )?;
     }
-    require(
-        installed_version(package)?.is_some() == adding,
-        "AI package state differs from the requested change",
-    )?;
     let mut owned = optional(OWNED)?.as_object().cloned().unwrap_or_default();
     if adding {
         for row in json::array(&plan["packages"])? {
@@ -684,7 +938,7 @@ pub fn change(selection: &Value, expected: &Value) -> Result<Value> {
 pub fn first_boot() -> Result<Value> {
     operation::root_only()?;
     let _lock = lock()?;
-    require(enabled()?, "managed live updates are unavailable")?;
+    require(ai_enabled()?, "managed live updates are unavailable")?;
     let mut record = import_first_boot()?;
     let mut failure = None;
     for component in COMPONENTS {
@@ -765,6 +1019,89 @@ mod tests {
         assert_eq!(
             first_boot_record(retry, &manifest).unwrap()["pending"],
             value!({})
+        );
+    }
+
+    #[test]
+    fn depthcharge_exception_is_scoped_strictly_to_ai_catalog() {
+        assert!(catalog_allowed(Catalog::Ai, false, true).is_ok());
+        assert!(catalog_allowed(Catalog::Driver, false, true).is_err());
+        assert!(catalog_allowed(Catalog::Mesh, false, true).is_err());
+        assert!(catalog_allowed(Catalog::Ai, false, false).is_err());
+        assert!(catalog_allowed(Catalog::Driver, true, false).is_ok());
+        assert!(catalog_allowed(Catalog::Mesh, true, false).is_ok());
+        assert!(ai_package("enzimos-openvino"));
+        assert!(ai_package("enzimos-openvino-gpu"));
+        assert!(ai_package("enzimos-openvino-npu"));
+        assert!(!ai_package("tailscale"));
+        assert!(!ai_package("nvidia-open-dkms"));
+    }
+
+    #[test]
+    fn depthcharge_safeguards_reject_pending_updates_changed_inputs_and_partial_commits() {
+        assert!(depthcharge_board_idle(&value!({"activation":{"action":"none"}})).is_ok());
+        assert_eq!(
+            depthcharge_board_idle(&value!({"activation":{"action":"restart"}}))
+                .unwrap_err()
+                .0,
+            operation::BUSY
+        );
+
+        let plan = value!({"inputs":{
+            "inventory_sha256":"inv1",
+            "config_sha256":"cfg1",
+            "keyring_sha256":"key1",
+        }});
+        assert!(depthcharge_inputs_match(&plan, "inv1", "cfg1", "key1").is_ok());
+        assert_eq!(
+            depthcharge_inputs_match(&plan, "inv2", "cfg1", "key1")
+                .unwrap_err()
+                .0,
+            "job-plan-changed"
+        );
+        assert_eq!(
+            depthcharge_inputs_match(&plan, "inv1", "cfg2", "key1")
+                .unwrap_err()
+                .0,
+            "job-plan-changed"
+        );
+        assert_eq!(
+            depthcharge_inputs_match(&plan, "inv1", "cfg1", "key2")
+                .unwrap_err()
+                .0,
+            "job-plan-changed"
+        );
+
+        assert_eq!(depthcharge_outcome(true, true, true, true), "complete");
+        assert_eq!(depthcharge_outcome(true, true, false, false), "complete");
+        // Only a positively identified pre-commit refusal (alpm_trans_commit never entered)
+        // is safe to discard without repair.
+        assert_eq!(depthcharge_outcome(false, false, true, false), "prewrite-failed");
+        // Interruption after commit entered (e.g. during file extraction before the local
+        // package DB updates, leaving inventory unchanged) MUST require repair and keep
+        // the ledger and restore snapshot.
+        assert_eq!(depthcharge_outcome(true, false, true, false), "partial-failure");
+        assert_eq!(depthcharge_outcome(true, true, true, false), "partial-failure");
+
+        assert!(depthcharge_ledger_clear(&Value::Null).is_ok());
+        assert!(depthcharge_ledger_clear(&value!({"phase":"complete"})).is_ok());
+        assert_eq!(
+            depthcharge_ledger_clear(&value!({"phase":"preparing"}))
+                .unwrap_err()
+                .0,
+            "ai-component-repair-required"
+        );
+        assert_eq!(
+            depthcharge_ledger_clear(&value!({"phase":"commit-entered"}))
+                .unwrap_err()
+                .0,
+            "ai-component-repair-required"
+        );
+        assert_eq!(
+            depthcharge_ledger_clear(&value!({"phase":"partial-failure"}))
+                .unwrap_err()
+                .0,
+            "ai-component-repair-required"
         );
     }
 }
