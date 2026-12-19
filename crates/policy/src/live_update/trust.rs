@@ -64,15 +64,20 @@ fn epoch_required(state: &State) -> Result<bool> {
     Ok(state.read("epoch-watermark.json", 4096)?.is_some())
 }
 
+pub(super) fn verify_covered_signatures(databases: &Value) -> Result<()> {
+    for repo in COVERED {
+        require(
+            databases[repo]["sig_sha256"].is_string(),
+            "enzimOS repository database signature missing",
+        )?;
+    }
+    Ok(())
+}
+
 /// The admitted release epoch, or `null` fields when none is enrolled.
 pub(super) fn epoch(state: &State, databases: &Value) -> Result<Value> {
     if !epoch_required(state)? {
-        for repo in COVERED {
-            require(
-                databases[repo]["sig_sha256"].is_string(),
-                "enzimOS repository database signature missing",
-            )?;
-        }
+        verify_covered_signatures(databases)?;
         return Ok(value!({"manifest":null,"manifest_sha256":null}));
     }
     let epoch = state
