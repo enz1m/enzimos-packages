@@ -625,36 +625,8 @@ fn wire_affected(t: &Transaction) -> u64 {
 }
 
 pub(crate) fn component_trust(review: &Value) -> Result<()> {
-    let databases = worker::recorded_databases(review)?;
-    if crate::boot_management::depthcharge()? {
-        match State::optional()? {
-            Some(state) => {
-                trust::epoch(&state, &databases)?;
-            }
-            None => {
-                trust::verify_covered_signatures(&databases)?;
-            }
-        }
-        return Ok(());
-    }
-    trust::epoch(&State::open(false)?, &databases)?;
+    trust::epoch(&State::open(false)?, &worker::recorded_databases(review)?)?;
     Ok(())
-}
-
-pub(crate) fn verify_component_sync(sync: &Path, review: &Value) -> Result<()> {
-    let recorded = worker::recorded_databases(review)?;
-    let repos: Vec<String> = recorded
-        .as_object()
-        .ok_or_else(|| Error("missing recorded AI repositories".into()))?
-        .keys()
-        .cloned()
-        .collect();
-    let databases = trust::databases_at(sync, &repos)?;
-    require(
-        databases == recorded,
-        "AI repository bytes differ from the review",
-    )?;
-    component_trust(review)
 }
 
 fn component_change(t: &Transaction, live: &BTreeMap<String, String>) -> Result<Option<Value>> {

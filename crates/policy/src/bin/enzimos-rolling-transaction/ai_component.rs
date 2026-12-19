@@ -284,30 +284,20 @@ pub(super) fn download(configuration: &str, db: &str, gpg: &str, plan: &Value) -
     session.check(unsafe { alpm_trans_commit(session.0.as_ptr(), &mut diagnostics) })
 }
 
-fn commit_allowed(managed: bool, depthcharge_ai: bool, name: &str, extras: &[&str]) -> Result<()> {
-    if managed {
-        require(
-            enzimos_policy::ai_components::optional_package(name),
-            "unknown AI component",
-        )?;
-        return Ok(());
-    }
-    require(depthcharge_ai, "managed live update mode disabled")?;
-    require(
-        enzimos_policy::ai_components::ai_package(name) && extras.is_empty(),
-        "only AI components are allowed without managed live updates",
-    )
-}
-
 pub(super) fn commit(configuration: &str, active: &Value) -> Result<()> {
-    let managed = enzimos_policy::live_update::managed()?;
-    let depthcharge_ai = !managed && enzimos_policy::ai_components::ai_enabled()?;
+    require(
+        enzimos_policy::live_update::managed()?,
+        "managed live update mode disabled",
+    )?;
     let plan = &active["plan"];
     let name = json::string(&plan["package"])?;
-    let extras = extras(plan)?;
-    commit_allowed(managed, depthcharge_ai, name, &extras)?;
+    require(
+        enzimos_policy::ai_components::optional_package(name),
+        "unknown AI component",
+    )?;
     let installing = plan["change"] == "install";
     let adding = plan["change"] != "remove";
+    let extras = extras(plan)?;
     if installing {
         require(
             enzimos_policy::ai_components::optional_detected(name),
@@ -337,25 +327,21 @@ pub(super) fn commit(configuration: &str, active: &Value) -> Result<()> {
     let mut diagnostics = ptr::null_mut();
     // SAFETY: The handle owns the prepared transaction. Both adapter setters have the same ABI.
     unsafe {
-        if managed {
-            for (symbol, value) in [
-                (c"alpm_enzimos_live_component", &name),
-                (c"alpm_enzimos_live_review", &digest),
-            ] {
-                let symbol = libc::dlsym(libc::RTLD_DEFAULT, symbol.as_ptr());
-                require(
-                    !symbol.is_null(),
-                    "managed AI package admission is unavailable",
-                )?;
-                let bind: unsafe extern "C" fn(*mut Handle, *const c_char) -> i32 =
-                    std::mem::transmute(symbol);
-                require(
-                    bind(handle, value.as_ptr()) == 0,
-                    "could not bind the reviewed AI plan",
-                )?;
-            }
-        } else {
-            enzimos_policy::ai_components::mark_depthcharge_commit_entered()?;
+        for (symbol, value) in [
+            (c"alpm_enzimos_live_component", &name),
+            (c"alpm_enzimos_live_review", &digest),
+        ] {
+            let symbol = libc::dlsym(libc::RTLD_DEFAULT, symbol.as_ptr());
+            require(
+                !symbol.is_null(),
+                "managed AI package admission is unavailable",
+            )?;
+            let bind: unsafe extern "C" fn(*mut Handle, *const c_char) -> i32 =
+                std::mem::transmute(symbol);
+            require(
+                bind(handle, value.as_ptr()) == 0,
+                "could not bind the reviewed AI plan",
+            )?;
         }
         session.check(alpm_trans_commit(handle, &mut diagnostics))
     }
@@ -393,17 +379,5 @@ mod tests {
         ] {
             assert!(!same_transaction(&changed, &approved));
         }
-    }
-
-    #[test]
-    fn depthcharge_commit_boundary_admits_only_ai_packages_without_extras() {
-        assert!(commit_allowed(false, true, "enzimos-openvino-npu", &[]).is_ok());
-        assert!(commit_allowed(false, true, "enzimos-openvino", &[]).is_ok());
-        assert!(commit_allowed(false, false, "enzimos-openvino-npu", &[]).is_err());
-        assert!(commit_allowed(false, true, "enzimos-openvino-npu", &["linux-headers"]).is_err());
-        assert!(commit_allowed(false, true, "tailscale", &[]).is_err());
-        assert!(commit_allowed(false, true, "netbird", &[]).is_err());
-        assert!(commit_allowed(false, true, "nvidia-open-dkms", &[]).is_err());
-        assert!(commit_allowed(true, false, "tailscale", &[]).is_ok());
     }
 }
