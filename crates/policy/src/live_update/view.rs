@@ -92,6 +92,10 @@ fn restored_as(args: &str) -> Option<String> {
         .map(|id| (*id).to_owned())
 }
 
+fn is_baseline(record: &Value) -> bool {
+    record["reason"] == "before-live-updates"
+}
+
 fn point(record: &Value, state: &str, interrupted: bool) -> Value {
     let packages = record["packages"].as_array().map_or(0, Vec::len);
     let removals = record["removals"].as_array().map_or(0, Vec::len);
@@ -110,6 +114,7 @@ fn point(record: &Value, state: &str, interrupted: bool) -> Value {
     value!({"id":record["id"],"utc_seconds":record["utc_seconds"],"state":state,
         "changes":packages + removals,"kernel":record["publication"]["kernels"]["linux"],
         "kernel_changed":kernel_changed,"result":record["result"],"pinned":record["pinned"] == true,
+        "baseline":is_baseline(record),
         "interrupted":interrupted && pending(record)})
 }
 
@@ -184,6 +189,17 @@ pub(super) fn stage(status: &Value) -> Option<&'static str> {
         Some("commit-entered") => "installing",
         _ => "finishing",
     })
+}
+
+fn last_applied_seconds(records: &[Value]) -> Option<u64> {
+    records
+        .iter()
+        .find(|row| row["phase"] == "applied" && !is_baseline(row))
+        .and_then(|row| {
+            row["applied_seconds"]
+                .as_u64()
+                .or_else(|| row["utc_seconds"].as_u64())
+        })
 }
 
 fn removable_count(bootable: &[(&Value, &str)]) -> usize {
@@ -268,15 +284,7 @@ pub(super) fn settings() -> Result<Value> {
         bootable.push((record, state));
         points.push(point(record, state, status["interrupted"] == true));
     }
-    let applied = records
-        .iter()
-        .find(|row| row["phase"] == "applied")
-        .map(|row| {
-            row["applied_seconds"]
-                .clone()
-                .as_u64()
-                .or(row["utc_seconds"].as_u64())
-        });
+    let applied = last_applied_seconds(&records);
     let awaiting_keep = restore.as_ref().is_some_and(|r| {
         r["phase"] == "boot-ready" && running_clone.as_deref() == r["id"].as_str()
     });
@@ -288,7 +296,7 @@ pub(super) fn settings() -> Result<Value> {
         value!({"schema":1,"mode":"managed","runtime":integrity,"preview":preview,"stage":stage(&status),"status":status,
         "review":review(&state, &records)?,"points":points,"keep":boot::KEEP,
         "removable_points":removable_points,
-        "boot_free_bytes":esp,"last_applied_seconds":applied.flatten(),
+        "boot_free_bytes":esp,"last_applied_seconds":applied,
         "restored":running_clone.as_ref().map(|_| value!({"awaiting_keep":awaiting_keep,
             "id":restore.as_ref().map(|r| r["id"].clone()),"source":restore.as_ref().map(|r| r["source"].clone())})),
         "repair":match status["result"].as_str() {
@@ -397,5 +405,33 @@ mod tests {
             ]),
             1
         );
+    }
+
+    #[test]
+    fn baseline_adoption_is_marked_and_excluded_from_last_applied() {
+        let baseline = value!({
+            "id": "pre-update-1",
+            "phase": "applied",
+            "reason": "before-live-updates",
+            "utc_seconds": 100,
+            "applied_seconds": 101,
+            "packages": [],
+            "removals": [],
+            "publication": {"kernels": {"linux": "6.12"}}
+        });
+        assert_eq!(point(&baseline, "previous", false)["baseline"], value!(true));
+        assert_eq!(last_applied_seconds(std::slice::from_ref(&baseline)), None);
+
+        let update = value!({
+            "id": "pre-update-2",
+            "phase": "applied",
+            "utc_seconds": 200,
+            "applied_seconds": 205,
+            "packages": [{"name": "bash"}],
+            "removals": [],
+            "publication": {"kernels": {"linux": "6.12"}}
+        });
+        assert_eq!(point(&update, "previous", false)["baseline"], value!(false));
+        assert_eq!(last_applied_seconds(&[update, baseline]), Some(205));
     }
 }
