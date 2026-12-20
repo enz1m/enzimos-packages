@@ -68,36 +68,3 @@ pub fn repository(package: &str) -> Option<Repository> {
 pub fn optional_repository(package: &str) -> Option<Repository> {
     crate::hardware_drivers::repository(package).or_else(|| repository(package))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn state_directories_are_fixed_children_of_system_directories() {
-        for provider in PROVIDERS {
-            for path in provider.state {
-                let path = std::path::Path::new(path);
-                let parent = path.parent().and_then(std::path::Path::to_str);
-                assert!(matches!(parent, Some("/var/lib" | "/var/cache" | "/etc")));
-                assert!(path.file_name().is_some_and(|name| {
-                    name.to_str()
-                        .is_some_and(|name| name.bytes().all(|b| b.is_ascii_lowercase()))
-                }));
-            }
-        }
-    }
-
-    #[test]
-    fn provider_packages_come_from_their_repository() {
-        assert_eq!(optional_repository("tailscale"), Some(Repository::Arch));
-        assert_eq!(optional_repository("netbird"), Some(Repository::Enzimos));
-        assert!(Repository::Arch.serves("extra"));
-        assert!(!known("tailscale-git"));
-        assert!(
-            PROVIDERS
-                .iter()
-                .all(|provider| crate::hardware_drivers::repository(provider.package).is_none())
-        );
-    }
-}

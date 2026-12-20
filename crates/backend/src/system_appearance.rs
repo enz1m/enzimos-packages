@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
-//! Publish caller-selected public login data through the existing session authority.
+//! Caller-selected public login data through the existing session authority.
 use super::{Alive, Api};
 use crate::{
+    authority::Grant,
     system_provider::Provider,
     system_service::{Call, Reply},
     system_wire,
@@ -26,20 +27,8 @@ impl<P: Provider> Api<P> {
             system_wire::MAX_REQUEST,
         )?;
         enzimos_policy::login_appearance::request(&request)?;
-        let grant = self
-            .authority
-            .authorize(
-                &call.sender,
-                "dev.enzim.system.login-appearance",
-                request["allow_interaction"].as_bool().unwrap_or(false),
-                call.arrived,
-                150000,
-            )
-            .await?;
-        require(
-            grant.peer.uid >= 1000 && matches!(grant.peer.kind.as_str(), "wayland" | "x11"),
-            "not-authorized",
-        )?;
+        let arrival = enzimos_policy::login_sharing::Arrival::now();
+        let grant = self.appearance_grant(&call).await?;
         let descriptor = call
             .descriptor
             .ok_or_else(|| Error("wire-signature".into()))?;
@@ -53,6 +42,7 @@ impl<P: Provider> Api<P> {
                 grant.peer.uid,
                 &request,
                 &descriptor,
+                arrival,
                 &|| {
                     require(active.load(Ordering::Acquire), "request-cancelled")?;
                     runtime.block_on(authority.recheck(&grant))
@@ -63,5 +53,41 @@ impl<P: Provider> Api<P> {
         .map_err(|_| Error("backend-result-unknown-do-not-retry-automatically".into()))??;
         drop(alive);
         Ok(result.into())
+    }
+
+    /// Unlike a publication, this takes no shared permit: image work must not refuse an opt-out.
+    pub(super) async fn sharing(&self, call: Call) -> Result<Reply> {
+        require(
+            self.provider.login_appearance_supported(),
+            "operation-unavailable",
+        )?;
+        let request = system_wire::decode(
+            call.body.as_deref().unwrap_or("").as_bytes(),
+            system_wire::MAX_REQUEST,
+        )?;
+        enzimos_policy::login_sharing::request(&request)?;
+        let uid = self.appearance_grant(&call).await?.peer.uid;
+        tokio::task::spawn_blocking(move || enzimos_policy::login_sharing::respond(uid, &request))
+            .await
+            .map_err(|_| Error("backend-result-unknown-do-not-retry-automatically".into()))?
+            .map(Into::into)
+    }
+
+    async fn appearance_grant(&self, call: &Call) -> Result<Grant> {
+        let grant = self
+            .authority
+            .authorize(
+                &call.sender,
+                "dev.enzim.system.login-appearance",
+                false,
+                call.arrived,
+                150000,
+            )
+            .await?;
+        require(
+            grant.peer.uid >= 1000 && matches!(grant.peer.kind.as_str(), "wayland" | "x11"),
+            "not-authorized",
+        )?;
+        Ok(grant)
     }
 }

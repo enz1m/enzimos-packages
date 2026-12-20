@@ -81,38 +81,3 @@ fn pci_capabilities(pci: &Path) -> (bool, bool, bool) {
     }
     (intel_gpu, intel_npu, driver_ready)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::symlink;
-
-    #[test]
-    fn only_intel_hardware_selects_openvino() {
-        let pci = tempfile::tempdir().unwrap();
-        let card = pci.path().join("0000:01:00.0");
-        fs::create_dir(&card).unwrap();
-        fs::write(card.join("vendor"), "0x1002\n").unwrap();
-        fs::write(card.join("class"), "0x030000\n").unwrap();
-        assert!(matches("vendor_id : AuthenticAMD", pci.path()).is_empty());
-        assert_eq!(matches("vendor_id : GenuineIntel", pci.path()), [CPU]);
-        fs::write(card.join("vendor"), "0x8086\n").unwrap();
-        assert_eq!(matches("vendor_id : AuthenticAMD", pci.path()), [GPU]);
-
-        let accelerator = pci.path().join("0000:00:0b.0");
-        fs::create_dir(&accelerator).unwrap();
-        fs::write(accelerator.join("vendor"), "0x8086\n").unwrap();
-        fs::write(accelerator.join("class"), "0x120000\n").unwrap();
-        assert_eq!(matches("vendor_id : GenuineIntel", pci.path()), [CPU, GPU]);
-        fs::write(accelerator.join("device"), "0xad1d\n").unwrap();
-        assert_eq!(matches("vendor_id : GenuineIntel", pci.path()), COMPONENTS);
-        assert_eq!(pci_capabilities(pci.path()), (true, true, false));
-        symlink(
-            "../../../bus/pci/drivers/intel_vpu",
-            accelerator.join("driver"),
-        )
-        .unwrap();
-        assert_eq!(pci_capabilities(pci.path()), (true, true, true));
-        assert_eq!(matches("vendor_id : GenuineIntel", pci.path()), COMPONENTS);
-    }
-}

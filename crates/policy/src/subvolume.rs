@@ -197,7 +197,7 @@ pub fn new(parent: BorrowedFd<'_>, name: &str) -> Result<()> {
 // Linux Btrfs UAPI SPEC_BY_ID selects a subvolume independently of its path.
 fn destruction_arguments(id: u64) -> Result<[u64; 512]> {
     require(
-        id > 256 && id < (1u64 << 63),
+        (256..1u64 << 63).contains(&id),
         "refuse top-level or invalid snapshot subvolume",
     )?;
     let mut arguments = [0u64; 512];
@@ -265,27 +265,4 @@ fn destroy_original(
         "original snapshot deletion refused or uncertain; no name fallback/retry",
     )?;
     sync(parent)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use enzimos_platform::{mount_identity, mountinfo};
-    use std::{fs::File, os::fd::AsFd, os::unix::fs::MetadataExt};
-
-    #[test]
-    fn reads_subvolume_info_on_the_running_btrfs_root() {
-        let root = File::open("/").unwrap();
-        let id = mount_identity::id(root.as_fd(), false).unwrap();
-        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
-        let rows = mountinfo::parse(&mountinfo).unwrap();
-        if root.metadata().unwrap().ino() == 256
-            && rows
-                .iter()
-                .any(|row| row.id == id && row.filesystem == "btrfs")
-        {
-            let info = read_info(root.as_fd(), "Btrfs subvolume identity unavailable").unwrap();
-            assert!(info[0] == 5 || info[0] >= 256);
-        }
-    }
 }

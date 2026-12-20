@@ -24,11 +24,12 @@ impl PacmanLock {
     }
     // A crash between acquiring db.lck and writing a receipt must not
     // leave an unidentifiable lock. Publish an exclusive hard link to a
-    // durable private inode. Only reconciliation uses it, always under the
-    // operation lock. Never infer ownership from a lock's age or mode.
+    // durable private inode. Only reconciliation and the keyring refresh use it,
+    // always under the operation lock. Never infer ownership from a lock's age or mode.
     pub(crate) fn reconcile(lock: &files::Lock) -> Result<Self> {
         crate::storage_runtime::initial_namespace()?;
         lock.recheck()?;
+        Self::recover(lock)?;
         Self::linked(Path::new("/var/lib/pacman"), 0, true)?
             .ok_or_else(|| enzimos_platform::Error("missing reconciliation lock".into()))
     }
@@ -36,8 +37,45 @@ impl PacmanLock {
     pub(crate) fn retire_reconcile(lock: &files::Lock) -> Result<()> {
         crate::storage_runtime::initial_namespace()?;
         lock.recheck()?;
+        Self::recover(lock)?;
         Self::linked(Path::new("/var/lib/pacman"), 0, false)?;
         Ok(())
+    }
+
+    /// Finish what an interrupted refresh of the trusted keys left, with or without its
+    /// lock. While it is repaired Pacman cannot start.
+    fn recover(lock: &files::Lock) -> Result<()> {
+        if !crate::authority_publish::interrupted() {
+            return Ok(());
+        }
+        let link_count = |name: &str| match std::fs::symlink_metadata(name) {
+            Ok(m) => Ok(m.nlink()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(e),
+        };
+        let ours = link_count("/var/lib/pacman/.enzimos-reconcile")? == 2;
+        if !ours && link_count("/var/lib/pacman/db.lck")? != 0 {
+            return Ok(()); // Someone else's lock: the caller refuses it.
+        }
+        let mut keys_touched = false;
+        let repaired = (|| {
+            let mut held = Self::linked(Path::new("/var/lib/pacman"), 0, true)?
+                .ok_or_else(|| enzimos_platform::Error("missing reconciliation lock".into()))?;
+            let result = crate::authority_publish::recover_locked(lock, &mut held);
+            keys_touched = held.retain_on_drop;
+            result?;
+            held.close()
+        })();
+        match repaired {
+            Err(error) if keys_touched => Err(error),
+            // No key was touched. The record still refuses package changes, and other
+            // work, such as making room, stays possible.
+            Err(error) => {
+                eprintln!("trusted package keys not repaired yet: {}", error.0);
+                Ok(())
+            }
+            done => done,
+        }
     }
 
     fn linked(path: &Path, owner: u32, acquire: bool) -> Result<Option<Self>> {
@@ -154,8 +192,8 @@ impl PacmanLock {
             "package lock identity changed",
         )
     }
-    /// Once trust publication can mutate, an interrupted caller leaves the
-    /// package-manager lock present until the retained receipt is reviewed.
+    /// Once the caller changes something, an interruption leaves the lock present
+    /// until the next holder of the operation lock has recovered.
     pub(crate) fn retain_on_failure(&mut self) -> Result<()> {
         self.recheck()?;
         self.retain_on_drop = true;

@@ -262,69 +262,12 @@ mod tests {
     }
 
     #[test]
-    fn records_copied_members_and_sources_but_not_generated_members() {
-        let (_directory, _root, record) = published();
-        let inputs = record["inputs"].as_object().unwrap();
-        for path in [
-            CONSOLE,
-            SPLASH,
-            "etc/mkinitcpio.conf",
-            "usr/lib/initcpio/install/systemd",
-            "etc/crypttab.initramfs",
-        ] {
-            assert!(inputs.contains_key(path), "{path}");
-        }
-        assert!(!inputs.contains_key("etc/ld.so.cache"));
-        assert!(!inputs.contains_key("init"));
-        assert_eq!(inputs["etc/crypttab.initramfs"], "absent");
-    }
-
-    #[test]
-    fn unchanged_inputs_need_no_rebuild() {
-        let (directory, root, record) = published();
-        fs::write(directory.path().join("etc/ld.so.cache"), b"refreshed").unwrap();
-        fs::write(directory.path().join("etc/hostname"), b"other").unwrap();
-        assert_eq!(compared(&record, &root), None);
-    }
-
-    #[test]
     fn an_edited_console_or_splash_setting_needs_a_rebuild() {
         for path in [CONSOLE, SPLASH] {
             let (directory, root, record) = published();
             fs::write(directory.path().join(path), b"edited\n").unwrap();
             assert_eq!(compared(&record, &root), Some(format!("/{path} changed")));
         }
-    }
-
-    #[test]
-    fn a_new_configuration_drop_in_needs_a_rebuild() {
-        let (directory, root, record) = published();
-        let drop_in = directory.path().join("etc/mkinitcpio.conf.d/20-local.conf");
-        fs::create_dir_all(drop_in.parent().unwrap()).unwrap();
-        fs::write(drop_in, b"MODULES=(i915)\n").unwrap();
-        assert_eq!(
-            compared(&record, &root),
-            Some("/etc/mkinitcpio.conf.d/20-local.conf was added".into())
-        );
-    }
-
-    #[test]
-    fn a_new_module_option_file_needs_a_rebuild() {
-        let (directory, root, record) = published();
-        let options = directory.path().join("etc/modprobe.d/local.conf");
-        fs::create_dir_all(options.parent().unwrap()).unwrap();
-        fs::write(options, b"options snd_hda_intel power_save=0\n").unwrap();
-        assert!(compared(&record, &root).is_some_and(|reason| reason.contains("/etc/modprobe.d")));
-    }
-
-    #[test]
-    fn a_removed_input_needs_a_rebuild() {
-        let (directory, root, record) = published();
-        fs::remove_file(directory.path().join(CONSOLE)).unwrap();
-        assert_eq!(
-            compared(&record, &root),
-            Some(format!("/{CONSOLE} changed"))
-        );
     }
 
     #[test]

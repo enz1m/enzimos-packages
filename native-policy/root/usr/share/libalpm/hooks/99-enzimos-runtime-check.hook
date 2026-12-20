@@ -7,4 +7,4 @@ Target = *
 [Action]
 Description = Scheduling system file verification...
 When = PostTransaction
-Exec = /usr/bin/sh -c 'if test -d /run/systemd/system; then systemctl --no-block restart enzimos-runtime-check.timer || echo "Runtime verification deferred until boot" >&2; fi'
+Exec = /usr/bin/sh -c 'test ! -d /run/systemd/system || systemctl --no-block restart enzimos-runtime-check.timer || { s=$?; echo "enzimOS: system file verification start failed with status $s; continuing" >&2; logger -t enzimos-package-step -p user.warning "system file verification start failed with status $s" 2>/dev/null; }; exit 0'

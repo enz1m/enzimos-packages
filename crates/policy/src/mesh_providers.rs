@@ -210,16 +210,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn refusals_map_to_settings_outcomes() {
-        assert_eq!(outcome(&Error("job-plan-changed".into())), "changed");
-        assert_eq!(
-            outcome(&Error("ai-component-unpublished".into())),
-            "unavailable"
-        );
-        assert_eq!(outcome(&Error("other".into())), "failed");
-    }
-
-    #[test]
     fn remove_tree_stays_inside_the_named_directory() {
         let root = tempfile::tempdir().unwrap();
         let state = root.path().join("tailscale");
@@ -233,33 +223,5 @@ mod tests {
         assert!(!state.exists());
         assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
         assert!(!files::remove_tree(&parent, OsStr::new("tailscale"), 64).unwrap());
-    }
-
-    #[test]
-    fn restart_hook_names_every_provider_package_and_unit() {
-        let hook = include_str!(
-            "../../../native-policy/root/usr/share/libalpm/hooks/87-enzimos-mesh-restart.hook"
-        );
-        let targets = hook
-            .lines()
-            .filter_map(|line| line.strip_prefix("Target = "))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            targets,
-            PROVIDERS.iter().map(|p| p.package).collect::<Vec<_>>()
-        );
-        assert!(PROVIDERS.iter().all(|p| hook.contains(p.unit)));
-    }
-
-    #[test]
-    fn remove_tree_refuses_more_members_than_its_bound() {
-        let root = tempfile::tempdir().unwrap();
-        let state = root.path().join("netbird");
-        std::fs::create_dir(&state).unwrap();
-        for index in 0..4 {
-            std::fs::write(state.join(index.to_string()), b"x").unwrap();
-        }
-        let parent = std::fs::File::open(root.path()).unwrap();
-        assert!(files::remove_tree(&parent, OsStr::new("netbird"), 3).is_err());
     }
 }

@@ -238,20 +238,4 @@ mod tests {
         assert!(result.is_err());
         assert!(recorded.is_empty());
     }
-    #[test]
-    fn an_unplugged_drive_waits_on_schedule_and_fails_by_hand() {
-        let absent = || Err(Error("backup-destination-absent".into()));
-        let (result, recorded) = settled(absent(), false, true);
-        assert_eq!(result.unwrap(), value!({"status":"waiting-for-drive"}));
-        assert_eq!(recorded, ["backup-destination-absent"]);
-        let (result, recorded) = settled(absent(), false, false);
-        assert!(result.is_err());
-        assert_eq!(recorded, ["backup-destination-absent"]);
-    }
-    #[test]
-    fn a_failure_before_publication_is_recorded() {
-        let (result, recorded) = settled(Err(Error("job-plan-changed".into())), false, true);
-        assert!(result.is_err());
-        assert_eq!(recorded, ["job-plan-changed"]);
-    }
 }

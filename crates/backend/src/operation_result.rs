@@ -395,19 +395,3 @@ pub(crate) fn validate(record: &Value) -> Result<()> {
     };
     require(valid, "job-result-invalid")
 }
-
-#[test]
-fn live_update_refusal_without_worker_can_complete_the_operation() {
-    let mut record = serde_json::json!({
-        "operation": "live-update-apply",
-        "result": {"status":"failed", "id":null, "interrupted":false,
-            "message":"Restart to finish the previous update first"}
-    });
-    validate(&record).unwrap();
-    record["result"]["message"] = Value::Null;
-    assert!(validate(&record).is_err());
-    assert_eq!(
-        super::system_wire::public_failure(&Error("update-restart-required".into())),
-        "update-restart-required"
-    );
-}

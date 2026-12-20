@@ -3,7 +3,7 @@
 use crate::{
     media_auth, media_origin, media_plan, operation, recovery_bootstrap,
     recovery_devices::{self, Block},
-    storage,
+    recovery_key, storage,
     storage_runtime::IndependentGuard,
 };
 use enzimos_platform::{Error, Result, files, json, process, require};
@@ -207,7 +207,10 @@ pub(crate) fn esp_uuid(fstab: &str) -> Result<String> {
     Ok(rows[0].to_owned())
 }
 pub(crate) fn installation_name(name: &str) -> bool {
-    name == "enzimos-root"
+    matches!(name, "enzimos-root" | "enzimos-root-updated")
+        || name
+            .strip_prefix("restored-")
+            .is_some_and(|rest| rest.len() == 24 && rest.bytes().all(|b| b.is_ascii_hexdigit()))
         || name.strip_prefix("enzimos-recovered-").is_some_and(|rest| {
             !rest.is_empty()
                 && rest
@@ -463,18 +466,20 @@ fn unlock(
     arguments.extend(["@fd:0", MAPPER]);
     loop {
         let secret = console.secret("Disk password: ")?;
-        device.recheck()?;
-        let result = process::recovery_cryptsetup(
-            &arguments,
-            &secret,
-            Duration::from_secs(120),
-            &[device.file.as_fd()],
-        )?;
-        if result.status.success() {
-            owned.mapper = true;
-            let mapped = mapped_device(MAPPER)?;
-            mapped.mapped_from(device, read_only)?;
-            return Ok(mapped);
+        for candidate in recovery_key::candidates(&secret) {
+            device.recheck()?;
+            let result = process::recovery_cryptsetup(
+                &arguments,
+                &candidate,
+                Duration::from_secs(120),
+                &[device.file.as_fd()],
+            )?;
+            if result.status.success() {
+                owned.mapper = true;
+                let mapped = mapped_device(MAPPER)?;
+                mapped.mapped_from(device, read_only)?;
+                return Ok(mapped);
+            }
         }
         console.say("Disk password incorrect, or disk cannot be unlocked. Try again.");
     }
@@ -766,6 +771,13 @@ pub fn main() -> ! {
 #[cfg(test)]
 mod mount_tests {
     use super::*;
+
+    #[test]
+    fn a_root_from_a_restore_point_is_an_installation() {
+        assert!(installation_name("restored-0123456789abcdef01234567"));
+        assert!(installation_name("enzimos-root-updated"));
+        assert!(!installation_name("restored-20260101-120000"));
+    }
 
     #[test]
     fn inspection_disables_log_replay_until_restore_is_confirmed() {

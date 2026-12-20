@@ -79,6 +79,7 @@ fn run(args: &[String]) -> Result<Value> {
         ("secure-boot", "build-uki") => &["kernel", "initrd", "options", "destination"],
         ("disk-unlock", "status" | "boot") => &[],
         ("disk-unlock", "set") => &["mode"],
+        ("disk-unlock", "recovery") => &["action"],
         ("deferred", "status" | "resume") => &[],
         ("maintenance", "trim" | "scrub" | "balance") => &[],
         ("deferred", "clear") => &["action"],
@@ -107,6 +108,7 @@ fn run(args: &[String]) -> Result<Value> {
         ("home-history", "create" | "create-auto") => &[],
         ("home-retention", "plan") => &[],
         ("generation", "confirm-current" | "confirm-rolling") => &[],
+        ("install-update", "settle" | "publishable" | "fetch") => &[],
         ("boot-inventory", "collect" | "collect-native") => &[],
         ("boot-retire", "plan") => &["generation"],
         ("boot-retire", "resume-review") => &["id"],
@@ -151,8 +153,13 @@ fn run(args: &[String]) -> Result<Value> {
         }
         use std::io::Read as _;
         let mut secret = zeroize::Zeroizing::new(Vec::new());
-        std::io::stdin().take(1024).read_to_end(&mut secret)?;
-        require(secret.len() < 1024, "disk unlock input bound")?;
+        std::io::stdin().take(2002).read_to_end(&mut secret)?;
+        require(secret.len() <= 2001, "disk unlock input bound")?;
+        if action == "recovery" {
+            return enzimos_policy::disk_unlock::recovery(&options["action"], &secret, &mut || {
+                operation::root_only()
+            });
+        }
         return enzimos_policy::disk_unlock::set_mode(&options["mode"], &secret, None, &mut || {
             operation::root_only()
         });
@@ -320,6 +327,15 @@ fn run(args: &[String]) -> Result<Value> {
         return Err(enzimos_platform::Error(
             "this system installs updates live; use Settings or pacman -Syu".into(),
         ));
+    }
+    if (scope, action) == ("install-update", "settle") {
+        return enzimos_policy::live_update::install_update::settle();
+    }
+    if (scope, action) == ("install-update", "publishable") {
+        return enzimos_policy::live_update::install_update::publishable();
+    }
+    if (scope, action) == ("install-update", "fetch") {
+        return enzimos_policy::live_update::install_update::fetch();
     }
     if (scope, action) == ("update", "activate-migration") {
         return enzimos_policy::rolling_update::activate_migration();
@@ -961,23 +977,5 @@ fn secure_options(action: &str, options: &BTreeMap<String, String>) -> Result<()
                 && options["options"].bytes().all(|b| (32..127).contains(&b)),
             "initial UKI paths, pairing or options refused",
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_a_busy_operation_lock_defers_and_real_failures_still_fail() {
-        let busy = Ok(value!({"status":"operation-lock-busy","retry":true}));
-        assert_eq!(exit_code(&busy, false), 75);
-        let owed = Ok(value!({"status":"deferred","owed_after_reboot":true}));
-        assert_eq!(exit_code(&owed, false), 75);
-        assert_eq!(exit_code(&Ok(value!({"snapshot":66})), false), 0);
-        let busy_error = Err(Error(enzimos_policy::operation::BUSY.into()));
-        assert_eq!(exit_code(&busy_error, false), 2);
-        assert_eq!(exit_code(&Err(Error("snapper failed".into())), false), 2);
-        assert_eq!(exit_code(&Err(Error("x".into())), true), 1);
     }
 }

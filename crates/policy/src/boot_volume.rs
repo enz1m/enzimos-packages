@@ -8,24 +8,22 @@ use std::{
     path::{Component, Path, PathBuf},
     time::Duration,
 };
-fn probe_uuid(device: &File) -> Result<String> {
+fn probe(device: &File, tag: &str) -> Result<String> {
     let output = process::run_with_fds_and_inactivity(
         "/usr/bin/blkid",
-        &["-p", "-s", "UUID", "-o", "value", "@fd:0"],
+        &["-p", "-s", tag, "-o", "value", "@fd:0"],
         Duration::from_secs(3600),
         Duration::from_secs(300),
         4096,
         &[device.as_fd()],
     )?;
     require(output.status.success(), "mounted ESP UUID probe refused")?;
-    let uuid = std::str::from_utf8(&output.stdout)
+    Ok(std::str::from_utf8(&output.stdout)
         .map_err(|_| Error("boot UUID encoding".into()))?
         .trim()
-        .to_owned();
-    recovery_records::fat_uuid(&uuid)?;
-    Ok(uuid)
+        .to_owned())
 }
-/// The mounted ESP at `/boot`, retained by its root directory, mount and disk topology.
+/// The mounted ESP, normally at `/boot`, retained by its root directory, mount and disk topology.
 pub struct Volume {
     /// Root directory of the ESP mount.
     pub directory: File,
@@ -33,6 +31,7 @@ pub struct Volume {
     pub uuid: String,
     /// Boot-unique mount ID of the ESP.
     pub unique: u64,
+    mount: PathBuf,
     normal: u64,
     device: topology::Device,
     topology: topology::Graph,
@@ -48,7 +47,7 @@ impl Volume {
         let rows = storage_runtime::rows()?;
         let row = rows
             .iter()
-            .find(|r| r.target == "/boot")
+            .find(|r| self.mount == Path::new(&r.target))
             .ok_or_else(|| Error("boot mount missing".into()))?;
         require(
             row.options.split(',').any(|s| s == "rw") && !row.options.split(',').any(|s| s == "ro"),
@@ -70,14 +69,22 @@ impl Volume {
     ///
     /// Fails when `/boot` is not a vfat mount or its identity changes while observed.
     pub fn observe() -> Result<Self> {
+        Self::observe_at(Path::new("/boot"))
+    }
+    /// Observe the vfat filesystem of an installation mounted elsewhere.
+    ///
+    /// # Errors
+    ///
+    /// As [`Volume::observe`], for the mount point `mount`.
+    pub fn observe_at(mount: &Path) -> Result<Self> {
         storage_runtime::initial_namespace()?;
-        let directory = files::directory(Path::new("/boot"), Some(0))?;
+        let directory = files::directory(mount, Some(0))?;
         let unique = mount_identity::id(directory.as_fd(), true)?;
         let normal = mount_identity::id(directory.as_fd(), false)?;
         let rows = storage_runtime::rows()?;
         let rows = rows
             .iter()
-            .filter(|row| row.target == "/boot")
+            .filter(|row| mount == Path::new(&row.target))
             .collect::<Vec<_>>();
         require(
             rows.len() == 1 && rows[0].id == normal && rows[0].filesystem == "vfat",
@@ -87,7 +94,8 @@ impl Volume {
         // Probe the mounted block itself. RAM recovery has no udev tag cache,
         // so findmnt's UUID column can be empty despite a valid mounted ESP.
         let block = recovery_devices::Block::by_device(device)?;
-        let uuid = probe_uuid(&block.file)?;
+        let uuid = probe(&block.file, "UUID")?;
+        recovery_records::fat_uuid(&uuid)?;
         block.recheck()?;
 
         let graph = topology::observe(&[device])?;
@@ -95,6 +103,7 @@ impl Volume {
             directory,
             uuid,
             unique,
+            mount: mount.into(),
             normal,
             device,
             topology: graph,
@@ -109,7 +118,7 @@ impl Volume {
     /// Fails when the mount was replaced, shadowed or the disk topology changed.
     pub fn recheck(&self) -> Result<()> {
         storage_runtime::initial_namespace()?;
-        let current = files::directory(Path::new("/boot"), Some(0))?;
+        let current = files::directory(&self.mount, Some(0))?;
         let a = self.directory.metadata()?;
         let b = current.metadata()?;
         require(
@@ -121,7 +130,7 @@ impl Volume {
         let rows = storage_runtime::rows()?;
         let found = rows
             .iter()
-            .filter(|r| r.target == "/boot")
+            .filter(|r| self.mount == Path::new(&r.target))
             .collect::<Vec<_>>();
         require(
             found.len() == 1
@@ -134,6 +143,14 @@ impl Volume {
             topology::observe(&[self.device])? == self.topology,
             "boot disk topology or disk sequence changed",
         )
+    }
+    /// GPT partition UUID of the ESP.
+    pub(crate) fn partition(&self) -> Result<String> {
+        let block = recovery_devices::Block::by_device(self.device)?;
+        let uuid = probe(&block.file, "PART_ENTRY_UUID")?;
+        block.recheck()?;
+        crate::identity::uuid(&uuid)?;
+        Ok(uuid)
     }
     /// Open a directory below the ESP root without leaving its mount.
     ///
@@ -150,7 +167,7 @@ impl Volume {
         self.recheck()?;
         Ok(file)
     }
-    /// Absolute path of `relative` below `/boot`.
+    /// Absolute path of `relative` below the mount point.
     ///
     /// # Errors
     ///
@@ -164,7 +181,7 @@ impl Volume {
                 && relative.as_os_str().len() <= 4096,
             "invalid relative boot path",
         )?;
-        Ok(Path::new("/boot").join(relative))
+        Ok(self.mount.join(relative))
     }
     pub(crate) fn read_optional_config(
         &self,

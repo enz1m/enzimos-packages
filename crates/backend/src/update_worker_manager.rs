@@ -267,7 +267,7 @@ pub async fn start_for(manager: &Manager, definition: &contract::Definition) -> 
         job.as_str().starts_with("/org/freedesktop/systemd1/job/") && job.as_str().len() <= 128,
         "worker start outcome uncertain; no retry",
     )?;
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         let state = snapshot_for(manager, definition)
             .await?

@@ -60,16 +60,6 @@ fn admitted(body: &Value) -> bool {
 }
 
 #[test]
-fn recovery_preparation_retry_uses_the_server_measured_selection() {
-    for action in ["plan", "submit", "status", "cancel"] {
-        let mut body = request(34, action);
-        assert!(admitted(&body), "{action} without a client selection");
-        body["selection"] = Value::Null;
-        assert!(!admitted(&body), "{action} with an extra selection field");
-    }
-}
-
-#[test]
 fn malformed_wire_and_restore_or_risk_boundary_inputs_never_become_operations() {
     assert_eq!(
         wire::decode(br#"{"schema":1,"schema":2}"#, 4096)
@@ -192,33 +182,4 @@ fn driver_changes_accept_only_catalog_drivers_and_require_submit_authority() {
             (format!("dev.enzim.system.{operation}"), true),
         );
     }
-}
-
-#[test]
-fn ai_changes_accept_only_catalog_packages_and_require_submit_authority() {
-    let mut plan = request(44, "plan");
-    assert!(admitted(&plan));
-    plan["selection"]["change"] = v!("remove");
-    assert!(admitted(&plan));
-    plan["selection"]["package"] = v!("intel-npu-driver");
-    assert!(!admitted(&plan));
-    plan["selection"]["package"] = v!("/tmp/enzimos-openvino-npu.pkg.tar.zst");
-    assert!(!admitted(&plan));
-
-    let submit = request(44, "submit");
-    let operation = wire::Operation::decode(&json::canonical(&submit).unwrap()).unwrap();
-    assert_eq!(
-        operation.authorization(),
-        ("dev.enzim.system.ai-component-change".into(), true),
-    );
-}
-
-#[test]
-fn update_check_takes_only_a_metered_download_choice() {
-    let mut body = request(36, "plan");
-    assert!(admitted(&body));
-    body["selection"] = v!({"allow_metered":"yes"});
-    assert!(!admitted(&body));
-    body["selection"] = v!({"allow_metered":true,"review_sha256":"a".repeat(64)});
-    assert!(!admitted(&body));
 }

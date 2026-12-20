@@ -28,14 +28,39 @@ impl<P: Provider> Api<P> {
         json::fields(&request, "schema mode allow_interaction")?;
         let mode = json::string(&request["mode"])?.to_owned();
         require(
-            request["schema"] == 1 && matches!(mode.as_str(), "tpm" | "pin" | "passphrase"),
+            request["schema"] == 1
+                && matches!(
+                    mode.as_str(),
+                    "tpm"
+                        | "pin"
+                        | "passphrase"
+                        | "check-passphrase"
+                        | "check-recovery-key"
+                        | "set-recovery-key"
+                        | "set-passphrase"
+                ),
             "invalid-disk-unlock-input",
         )?;
+        // Making a recovery key takes two requests, so only that action keeps its approval, and only
+        // for the program that asked.
+        let recovery = matches!(
+            mode.as_str(),
+            "check-passphrase" | "check-recovery-key" | "set-recovery-key"
+        );
+        // These four change nothing that a start file knows, so either version can do them.
+        if !recovery && mode != "set-passphrase" {
+            // Nobody should confirm a change that has to wait anyway.
+            enzimos_policy::live_update::install_update::disk_unlock_allowed()?;
+        }
         let grant = self
             .authority
             .authorize(
                 &call.sender,
-                "dev.enzim.system.disk-unlock",
+                if recovery {
+                    "dev.enzim.system.recovery-key"
+                } else {
+                    "dev.enzim.system.disk-unlock"
+                },
                 json::boolean(&request["allow_interaction"])?,
                 call.arrived,
                 150000,
@@ -61,8 +86,12 @@ impl<P: Provider> Api<P> {
             };
             checkpoint()?;
             let secret =
-                zeroize::Zeroizing::new(memfile::read_sealed(&descriptor, 1023, grant.peer.uid)?);
-            enzimos_policy::disk_unlock::set_mode(&mode, &secret, Some(owner), &mut checkpoint)
+                zeroize::Zeroizing::new(memfile::read_sealed(&descriptor, 2001, grant.peer.uid)?);
+            if recovery || mode == "set-passphrase" {
+                enzimos_policy::disk_unlock::recovery(&mode, &secret, &mut checkpoint)
+            } else {
+                enzimos_policy::disk_unlock::set_mode(&mode, &secret, Some(owner), &mut checkpoint)
+            }
         })
         .await
         .map_err(|_| Error("backend-result-unknown-do-not-retry-automatically".into()))??;

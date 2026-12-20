@@ -2,7 +2,7 @@
 //! Continue a verified recovery publication from retained artifacts.
 use crate::{
     boot_entries,
-    boot_volume::{Artifact, ReplacedArtifact, Volume},
+    boot_volume::{Artifact, Volume},
     native_policy_files, operation, recovery_image,
     recovery_journal::{Journal, Kind},
     recovery_publication::{self, State},
@@ -85,22 +85,6 @@ impl Directory {
         self.recheck(volume, None)
     }
 }
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Built once per operation and rarely moved; boxing would only add an allocation."
-)]
-enum Bios {
-    Original(Artifact),
-    Replaced(ReplacedArtifact),
-}
-impl Bios {
-    fn recheck(&self) -> Result<()> {
-        match self {
-            Self::Original(a) => a.recheck(),
-            Self::Replaced(a) => a.recheck(),
-        }
-    }
-}
 struct Admission {
     id: String,
     journal: Journal,
@@ -110,20 +94,16 @@ struct Admission {
     artifacts: recovery_image::Artifacts,
     volume: Volume,
     defaults: Artifact,
-    bios: Option<Bios>,
     entry: Option<Artifact>,
     published_entry: Option<Committed>,
     entry_directory: Directory,
-    bios_directory: Directory,
     signature: Option<signed_entry::Verification>,
     record: Value,
     intent: Value,
     uefi: String,
     signing_pending: bool,
-    bios_after: String,
     entry_name: String,
     uefi_state: State,
-    bios_state: State,
 }
 fn body(artifact: &Artifact) -> Result<String> {
     String::from_utf8(files::read_file(
@@ -133,16 +113,6 @@ fn body(artifact: &Artifact) -> Result<String> {
         true,
     )?)
     .map_err(|_| Error("loader text encoding".into()))
-}
-fn legal_order(ready: bool, uefi: State, bios: State) -> Result<()> {
-    require(
-        !(bios == State::After && uefi == State::Before),
-        "out-of-order loader publication",
-    )?;
-    require(
-        !ready || (uefi == State::After && bios == State::After),
-        "ready publication binding drift",
-    )
 }
 impl Admission {
     fn observe(id: &str, lock: &files::Lock, retry_signing: bool) -> Result<Self> {
@@ -184,30 +154,16 @@ impl Admission {
             body(&defaults)? == intent["default_before"],
             "selected default changed since intent",
         )?;
-        let original_bios = volume.artifact(
-            Path::new("limine/limine.conf"),
-            boot_entries::MAX_TEXT as u64,
-        )?;
         let (entry_name, _) = recovery_image::entry_names(id)?;
-        let (plain, addition) =
-            recovery_image::entry_texts(id, recovery_records::text(&record, "options")?)?;
-        let bios_after = format!(
-            "{}\n{addition}",
-            recovery_records::text(&intent, "bios_before")?.trim_end()
-        );
-        boot_entries::menu(&bios_after)?;
+        let plain = recovery_image::entry_text(id, recovery_records::text(&record, "options")?)?;
         let entry_directory = Directory::observe(&volume, "loader/entries")?;
-        let bios_directory = Directory::observe(&volume, "limine")?;
-        for (directory, leaf) in [
-            (&entry_directory, entry_name.as_str()),
-            (&bios_directory, "limine.conf"),
-        ] {
-            require(
-                !directory.names.contains(&format!("{leaf}.partial"))
-                    && !directory.names.contains(&format!("{leaf}.new")),
-                "interrupted loader publication requires review",
-            )?;
-        }
+        require(
+            !entry_directory
+                .names
+                .contains(&format!("{entry_name}.partial"))
+                && !entry_directory.names.contains(&format!("{entry_name}.new")),
+            "interrupted loader publication requires review",
+        )?;
         let entry = if entry_directory.names.contains(&entry_name) {
             Some(volume.artifact(
                 Path::new(&format!("loader/entries/{entry_name}")),
@@ -227,12 +183,10 @@ impl Admission {
         let actual = entry.as_ref().map(body).transpose()?;
         let uefi_state =
             recovery_publication::classify(&value!(actual), &Value::Null, &value!(uefi))?;
-        let bios_state = recovery_publication::classify(
-            &value!(body(&original_bios)?),
-            &intent["bios_before"],
-            &value!(bios_after),
+        require(
+            record["phase"] != "ready" || uefi_state == State::After,
+            "ready publication binding drift",
         )?;
-        legal_order(record["phase"] == "ready", uefi_state, bios_state)?;
         let this = Self {
             id: id.into(),
             journal,
@@ -242,30 +196,21 @@ impl Admission {
             artifacts,
             volume,
             defaults,
-            bios: Some(Bios::Original(original_bios)),
             entry,
             published_entry: None,
             entry_directory,
-            bios_directory,
             signature,
             record,
             intent,
             uefi,
             signing_pending,
-            bios_after,
             entry_name,
             uefi_state,
-            bios_state,
         };
-        this.recheck(lock, None, None)?;
+        this.recheck(lock, None)?;
         Ok(this)
     }
-    fn recheck(
-        &self,
-        lock: &files::Lock,
-        entry_pending: Option<&str>,
-        bios_pending: Option<&str>,
-    ) -> Result<()> {
+    fn recheck(&self, lock: &files::Lock, entry_pending: Option<&str>) -> Result<()> {
         operation::root_only()?;
         crate::namespaces::initial()?;
         lock.recheck()?;
@@ -276,10 +221,6 @@ impl Admission {
         self.artifacts.recheck()?;
         self.volume.recheck()?;
         self.defaults.recheck()?;
-        self.bios
-            .as_ref()
-            .ok_or_else(|| Error("original BIOS actor missing".into()))?
-            .recheck()?;
         if let Some(a) = &self.entry {
             a.recheck()?;
         }
@@ -290,11 +231,10 @@ impl Admission {
             a.recheck()?;
         }
         self.entry_directory.recheck(&self.volume, entry_pending)?;
-        self.bios_directory.recheck(&self.volume, bios_pending)?;
         lock.recheck()
     }
     fn review(&self) -> Value {
-        value!({"id":self.id,"journal_sha256":self.intent["journal_sha256"],"phase":self.record["phase"],"metadata_states":{"uefi":if self.uefi_state==State::Before{"before"}else{"after"},"bios":if self.bios_state==State::Before{"before"}else{"after"}},"resume_available":self.record["phase"]=="artifacts","artifact_replay_available":false,"selection_changes":false,"retirement_enabled":false})
+        value!({"id":self.id,"journal_sha256":self.intent["journal_sha256"],"phase":self.record["phase"],"metadata_states":{"uefi":if self.uefi_state==State::Before{"before"}else{"after"}},"resume_available":self.record["phase"]=="artifacts","artifact_replay_available":false,"selection_changes":false,"retirement_enabled":false})
     }
     fn execute(
         mut self,
@@ -307,20 +247,20 @@ impl Admission {
             self.intent["journal_sha256"] == digest,
             "stale publication journal digest",
         )?;
-        self.recheck(lock, None, None)?;
+        self.recheck(lock, None)?;
         if self.record["phase"] == "ready" {
             return Ok(
                 value!({"id":self.id,"status":"already-ready","retirement_enabled":false,"selection_changed":false}),
             );
         }
         if self.signing_pending {
-            let (plain, _) = recovery_image::entry_texts(
+            let plain = recovery_image::entry_text(
                 &self.id,
                 recovery_records::text(&self.record, "options")?,
             )?;
             let mut check = || {
                 authorize()?;
-                self.recheck(lock, None, None)
+                self.recheck(lock, None)
             };
             let signed = signed_entry::retry_recovery_signing(&plain, lock, &mut check)?;
             require(
@@ -328,7 +268,7 @@ impl Admission {
                 "signed recovery entry changed",
             )?;
             self.signature = signed_entry::retain(&boot_entries::fields(&self.uefi, false)?)?;
-            self.recheck(lock, None, None)?;
+            self.recheck(lock, None)?;
         }
         if self.uefi_state == State::Before {
             authorize()?;
@@ -342,43 +282,18 @@ impl Admission {
             let pending = prepared
                 .pending_name(&self.entry_directory.file, Path::new(&self.entry_name))?
                 .to_owned();
-            self.recheck(lock, Some(&pending), None)?;
+            self.recheck(lock, Some(&pending))?;
             self.volume.writable()?;
             let committed = prepared.commit_retained(false)?;
             self.entry_directory
                 .advance_new(&self.volume, &self.entry_name, &committed)?;
             self.published_entry = Some(committed);
             self.uefi_state = State::After;
-            self.recheck(lock, None, None)?;
-        }
-        if self.bios_state == State::Before {
-            authorize()?;
-            self.volume.writable()?;
-            let prepared = Prepared::write(
-                &self.volume.path(Path::new("limine/limine.conf"))?,
-                self.bios_after.as_bytes(),
-                0,
-            )?;
-            let Some(Bios::Original(original)) = self.bios.as_ref() else {
-                return Err(Error("original BIOS publication actor required".into()));
-            };
-            original.require_original_publication(&prepared)?;
-            let pending = prepared
-                .pending_name(&self.bios_directory.file, Path::new("limine.conf"))?
-                .to_owned();
-            self.recheck(lock, None, Some(&pending))?;
-            self.volume.writable()?;
-            let committed = prepared.commit_retained(true)?;
-            let Some(Bios::Original(original)) = self.bios.take() else {
-                unreachable!()
-            };
-            self.bios = Some(Bios::Replaced(original.into_replaced(committed)?));
-            self.bios_state = State::After;
-            self.recheck(lock, None, None)?;
+            self.recheck(lock, None)?;
         }
         let published = recovery_image::Published::observe(&self.record)?;
         published.recheck()?;
-        self.recheck(lock, None, None)?;
+        self.recheck(lock, None)?;
         authorize()?;
         let mut next = self.record.clone();
         next["phase"] = value!("ready");
@@ -387,7 +302,7 @@ impl Admission {
         self.idle
             .publication_checkpoint(&self.id, Some(&next), None)?;
         self.record = next;
-        self.recheck(lock, None, None)?;
+        self.recheck(lock, None)?;
         published.recheck()?;
         Ok(
             value!({"id":self.id,"status":"publication-resumed","artifact_bytes_replayed":false,"packages_replayed":false,"selection_changed":false,"retirement_enabled":false}),
@@ -402,7 +317,7 @@ impl Admission {
 pub fn review_locked(id: &str, lock: &files::Lock) -> Result<Value> {
     let original = Admission::observe(id, lock, false)?;
     let data = original.review();
-    original.recheck(lock, None, None)?;
+    original.recheck(lock, None)?;
     Ok(data)
 }
 /// Resume publication `id` reviewed as `digest`.

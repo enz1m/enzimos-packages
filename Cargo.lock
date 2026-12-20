@@ -179,6 +179,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "enzimos-disk-prompt"
+version = "0.2.1"
+dependencies = [
+ "enzimos-recovery-key",
+ "rustix",
+ "serde_json",
+ "zeroize",
+]
+
+[[package]]
 name = "enzimos-platform"
 version = "0.2.1"
 dependencies = [
@@ -195,6 +205,7 @@ version = "0.2.1"
 dependencies = [
  "chrono",
  "enzimos-platform",
+ "enzimos-recovery-key",
  "flate2",
  "libc",
  "openssl",
@@ -209,6 +220,14 @@ dependencies = [
  "zbus",
  "zeroize",
  "zstd",
+]
+
+[[package]]
+name = "enzimos-recovery-key"
+version = "0.2.1"
+dependencies = [
+ "serde_json",
+ "zeroize",
 ]
 
 [[package]]

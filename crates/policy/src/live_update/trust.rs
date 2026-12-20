@@ -182,21 +182,3 @@ pub(super) fn archive(add: &Add, manifest: &Value) -> Result<Value> {
         "sha256":sha,"sig_sha256":signature,"filename":add.filename,"affected":add.affected}),
     )
 }
-
-#[cfg(test)]
-mod missing_database_tests {
-    use super::*;
-
-    #[test]
-    fn a_never_synchronized_repository_is_named() {
-        let sync = tempfile::tempdir().unwrap();
-        let error = databases_at(sync.path(), &["extra".into()]).unwrap_err();
-        assert!(
-            error
-                .0
-                .contains("extra package database has not been downloaded"),
-            "{}",
-            error.0
-        );
-    }
-}

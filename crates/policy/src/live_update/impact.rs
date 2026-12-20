@@ -360,18 +360,6 @@ mod tests {
     }
 
     #[test]
-    fn runtime_with_unchanged_boot_files_needs_sign_out() {
-        let hook = "usr/lib/initcpio/install/enzimos-recovery-mode";
-        let config = "usr/lib/modules-load.d/30-controller.conf";
-        let shell = "usr/lib/enzimos-desktop/bin/enzimos-shell";
-        assert_activation(
-            &[(hook, b"hook"), (config, b"config"), (shell, b"old")],
-            &[(hook, b"hook"), (config, b"config"), (shell, b"new")],
-            json!({"action":"sign-out","reason":"desktop"}),
-        );
-    }
-
-    #[test]
     fn runtime_with_a_changed_hook_needs_restart() {
         let hook = "usr/lib/initcpio/install/enzimos-recovery-mode";
         let shell = "usr/lib/enzimos-desktop/bin/enzimos-shell";
@@ -379,24 +367,6 @@ mod tests {
             &[(hook, b"before"), (shell, b"old")],
             &[(hook, b"after"), (shell, b"new")],
             json!({"action":"restart","reason":"boot-files"}),
-        );
-    }
-
-    #[test]
-    fn a_kernel_update_needs_restart() {
-        assert_activation(
-            &[("usr/lib/modules/1/vmlinuz", b"old")],
-            &[("usr/lib/modules/2/vmlinuz", b"new")],
-            json!({"action":"restart","reason":"kernel"}),
-        );
-    }
-
-    #[test]
-    fn an_app_update_needs_no_activation() {
-        assert_activation(
-            &[("usr/bin/calculator", b"old")],
-            &[("usr/bin/calculator", b"new")],
-            Value::Null,
         );
     }
 

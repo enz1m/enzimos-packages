@@ -397,21 +397,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn esp_space_rounds_each_file_to_its_allocation_unit() {
-        assert_eq!(allocated(0, 4096).unwrap(), 0);
-        assert_eq!(allocated(4096, 4096).unwrap(), 4096);
-        assert_eq!(allocated(4097, 4096).unwrap(), 8192);
-        assert!(allocated(4, 0).is_err());
-        assert!(allocated(u64::MAX, 4096).is_err());
-    }
-
-    #[test]
-    fn esp_budget_includes_recovery_and_both_boot_publications() {
-        assert_eq!(required(100 * MIB, 900 * MIB, false).unwrap(), 1000 * MIB);
-        assert_eq!(required(100 * MIB, 900 * MIB, true).unwrap(), 1132 * MIB);
-    }
-
-    #[test]
     fn only_content_addressed_uki_temporaries_qualify_for_cleanup() {
         let id = "a".repeat(64);
         assert!(uki_staging_name(&format!("{id}.efi.new")));

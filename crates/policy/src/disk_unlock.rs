@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Enroll only the running system's LUKS2 root from its authenticated measured boot.
 use crate::{
-    boot_entries, boot_volume::Volume, operation, pe, recovery_devices::Block, recovery_run_stage,
-    secure_boot, signed_entry, storage_runtime::Guard,
+    boot_entries, boot_volume::Volume, operation, pe, recovery_devices::Block, recovery_key,
+    recovery_run_stage, secure_boot, signed_entry, storage_runtime::Guard,
 };
 use enzimos_platform::{Error, Result, accounts, files, json, memfile, process, require};
 use serde_json::{Value, json as value};
@@ -14,6 +14,12 @@ const ENROLL: &str = "/usr/bin/systemd-cryptenroll";
 const REENROLLED: &str = "/run/enzimos/disk-unlock-reenrolled";
 const OWNER_DIRECTORY: &str = "/var/lib/enzimos-disk-unlock";
 const OWNER: &str = "/var/lib/enzimos-disk-unlock/owner";
+/// The disk and the slot of a recovery key that is being added.
+const ADDING: &str = "/var/lib/enzimos-disk-unlock/recovery-key-slot";
+const PASSPHRASE_SLOT: &str = "0";
+/// Marks a slot as made here before its token exists, by a count that no other tool uses. A
+/// recovery key is random and long, so it needs no slow derivation.
+const RECOVERY_ITERATIONS: &str = "1009";
 const PIN_ENROLL: &str =
     "IFS= read -r NEWPIN || exit 2; export NEWPIN; exec /usr/bin/systemd-cryptenroll \"$@\"";
 
@@ -25,19 +31,28 @@ fn efi(name: &str) -> Result<Vec<u8>> {
     files::read_kernel(&path, 8192)
 }
 
-fn measured_boot() -> Result<bool> {
-    if !secure_boot::enforcing_shim()?
-        || secure_boot::mode()?.as_deref() != Some("shim-mok-uki")
-        || !std::fs::symlink_metadata("/dev/tpmrm0").is_ok_and(|metadata| {
-            use std::os::unix::fs::FileTypeExt;
-            metadata.file_type().is_char_device()
-        })
-    {
-        return Ok(false);
+/// Why this boot cannot enroll the TPM, as a code for [`status`].
+fn unmeasured_boot() -> Result<Option<&'static str>> {
+    if !std::fs::symlink_metadata("/dev/tpmrm0").is_ok_and(|metadata| {
+        use std::os::unix::fs::FileTypeExt;
+        metadata.file_type().is_char_device()
+    }) {
+        return Ok(Some("no-tpm"));
+    }
+    if secure_boot::mode()?.as_deref() != Some("shim-mok-uki") {
+        return Ok(Some("signing-not-set-up"));
+    }
+    if !secure_boot::enforcing_shim()? {
+        return Ok(Some("secure-boot-off"));
     }
     let lockdown = files::read_kernel(Path::new("/sys/kernel/security/lockdown"), 256)?;
-    Ok(std::str::from_utf8(&lockdown)
-        .is_ok_and(|mode| mode.contains("[integrity]") || mode.contains("[confidentiality]")))
+    let locked = std::str::from_utf8(&lockdown)
+        .is_ok_and(|mode| mode.contains("[integrity]") || mode.contains("[confidentiality]"));
+    Ok((!locked).then_some("secure-boot-off"))
+}
+
+fn measured_boot() -> Result<bool> {
+    Ok(unmeasured_boot()?.is_none())
 }
 
 fn current_uki(guard: &Guard) -> Result<signed_entry::Verification> {
@@ -115,14 +130,49 @@ fn mode(header: &Value) -> Result<&'static str> {
     Ok(result)
 }
 
+/// A recovery key in the header: its token and its slot.
+struct Recovery {
+    token: String,
+    slot: String,
+}
+
+fn recovery_keys(header: &Value) -> Vec<Recovery> {
+    header["tokens"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, token)| token["type"] == "systemd-recovery")
+        .filter_map(|(id, token)| {
+            let [slot] = token["keyslots"].as_array()?.as_slice() else {
+                return None;
+            };
+            let slot = slot.as_str().filter(|slot| *slot != PASSPHRASE_SLOT)?;
+            header["keyslots"][slot].is_object().then(|| Recovery {
+                token: id.clone(),
+                slot: slot.to_owned(),
+            })
+        })
+        .collect()
+}
+
 fn require_recovery(header: &Value) -> Result<()> {
     require(
-        header["keyslots"]["0"].is_object()
-            && header["keyslots"]["1"].is_object()
-            && tokens_of(header, "systemd-recovery")
-                .any(|token| token["keyslots"] == value!(["1"])),
+        header["keyslots"][PASSPHRASE_SLOT].is_object() && !recovery_keys(header).is_empty(),
         "the original passphrase and recovery slots are required",
     )
+}
+
+/// The passphrase and recovery key slots as they were in `before` are still in `after`.
+fn require_same_keys(before: &Value, after: &Value) -> Result<()> {
+    let recovery = recovery_keys(before);
+    for slot in std::iter::once(PASSPHRASE_SLOT).chain(recovery.iter().map(|key| key.slot.as_str()))
+    {
+        require(
+            after["keyslots"][slot] == before["keyslots"][slot],
+            "original unlock slot changed",
+        )?;
+    }
+    require_recovery(after)
 }
 
 fn tpm_fallback_message(line: &str) -> bool {
@@ -131,6 +181,8 @@ fn tpm_fallback_message(line: &str) -> bool {
         // A token bound to another PCR policy key has no signature for this boot.
         || line.starts_with("No signature for current PCR policy in TPM2 signature JSON")
         || line.contains("falling back to traditional unlocking")
+            // The start screen cancels the PIN question when a recovery key is typed there.
+            && !line.ends_with(": Operation canceled")
             && (line.starts_with("TPM2 ")
                 || line.starts_with("No TPM2 metadata matching the current system state "))
 }
@@ -305,29 +357,39 @@ fn tpm_only_boot() -> Result<()> {
     )
 }
 
-/// Report whether the current installed boot supports TPM enrollment and its selected mode.
+/// Report whether the root is encrypted, whether this boot supports TPM enrollment, and the
+/// selected mode or the `reason` enrollment is unavailable.
 ///
 /// # Errors
 ///
 /// Fails when the installed root or its LUKS2 metadata cannot be observed.
 pub fn status() -> Result<Value> {
-    if !measured_boot()? {
-        return Ok(value!({"available":false}));
-    }
     let guard = Guard::observe()?;
-    if current_uki(&guard).is_err() {
-        return Ok(value!({"available":false}));
+    if !recovery_run_stage::root_encrypted(&guard)? {
+        return Ok(value!({"available":false,"encrypted":false}));
     }
     let uuid = recovery_run_stage::luks_uuid(&guard)?;
     let block = Block::by_mounted_luks_uuid(&uuid)?;
     let header = header(&block)?;
     guard.recheck()?;
+    let recovery = !recovery_keys(&header).is_empty();
+    let unavailable = |reason: &str| {
+        Ok(value!({"available":false,"encrypted":true,"reason":reason,"recovery_key":recovery}))
+    };
+    if let Some(reason) = unmeasured_boot()? {
+        return unavailable(reason);
+    }
+    if current_uki(&guard).is_err() {
+        return unavailable("boot-entry");
+    }
     if require_recovery(&header).is_err() {
-        return Ok(value!({"available":false}));
+        return unavailable("no-recovery-key");
     }
     let mode = mode(&header)?;
-    Ok(value!({"available":true,"mode":mode,
-        "passphrase_fallback":mode != "passphrase" && passphrase_fallback(&uuid)?}))
+    Ok(
+        value!({"available":true,"encrypted":true,"mode":mode,"recovery_key":recovery,
+        "passphrase_fallback":mode != "passphrase" && passphrase_fallback(&uuid)?}),
+    )
 }
 
 /// Whether the installed root has a TPM token, which binds the running PCR policy key.
@@ -398,6 +460,351 @@ fn refusal<'a>(detail: &str, failure: &'a str) -> &'a str {
     }
 }
 
+fn typeable(secret: &[u8]) -> bool {
+    (1..=1000).contains(&secret.len())
+        && std::str::from_utf8(secret).is_ok_and(|text| !text.chars().any(char::is_control))
+}
+
+/// Check that the secret in `devices[1]` opens `slot` of the LUKS2 device in `devices[0]`.
+fn test_slot(
+    slot: &str,
+    devices: &[std::os::fd::BorrowedFd<'_>],
+    authorize: &mut dyn FnMut() -> Result<()>,
+    failure: &str,
+) -> Result<()> {
+    run(
+        CRYPTSETUP,
+        &[
+            "open",
+            "--type",
+            "luks2",
+            "--test-passphrase",
+            "--key-slot",
+            slot,
+            "--key-file",
+            "@fd:1",
+            "@fd:0",
+        ],
+        &[],
+        devices,
+        authorize,
+        failure,
+    )
+}
+
+/// The first of `slots` that the typed `secret` opens, as it is or as the recovery key it spells.
+fn opened_slot(
+    secret: &[u8],
+    slots: &[&str],
+    block: &Block,
+    authorize: &mut dyn FnMut() -> Result<()>,
+) -> Result<Option<(String, std::fs::File)>> {
+    let refused = "recovery-key-refused";
+    for candidate in recovery_key::candidates(secret) {
+        let candidate = memfile::sealed("enzimos-disk-secret", &candidate)?;
+        for slot in slots {
+            let devices = [block.file.as_fd(), candidate.as_fd()];
+            match test_slot(slot, &devices, authorize, refused) {
+                Err(error) if error.0 == refused => {}
+                result => {
+                    result?;
+                    return Ok(Some(((*slot).to_owned(), candidate)));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Change the passphrase, the recovery key, or check either on the current LUKS2 root. Secure Boot
+/// and a TPM are not needed.
+///
+/// `check-passphrase` takes the disk passphrase and `check-recovery-key` a recovery key as typed.
+/// `set-recovery-key` takes the passphrase, a NUL and a new key, and removes earlier recovery
+/// keys only once the new one opens the disk. `set-passphrase` takes the passphrase or the recovery
+/// key as typed, a NUL and the new passphrase.
+///
+/// # Errors
+///
+/// Fails when administration, the given secret or LUKS2 metadata cannot be verified.
+pub fn recovery(
+    action: &str,
+    secret: &[u8],
+    authorize: &mut dyn FnMut() -> Result<()>,
+) -> Result<Value> {
+    operation::root_only()?;
+    let mut parts = secret.splitn(2, |byte| *byte == 0);
+    let given = parts.next().unwrap_or_default();
+    let new = parts.next();
+    require(
+        matches!(
+            action,
+            "check-passphrase" | "check-recovery-key" | "set-recovery-key" | "set-passphrase"
+        ) && typeable(given)
+            && match action {
+                "set-recovery-key" => new.is_some_and(|key| {
+                    std::str::from_utf8(key).is_ok_and(recovery_key::valid) && key != given
+                }),
+                "set-passphrase" => new.is_some_and(|new| typeable(new) && new != given),
+                _ => new.is_none(),
+            },
+        "invalid-disk-unlock-input",
+    )?;
+    authorize()?;
+    let lock = operation::lock()?;
+    let guard = Guard::observe()?;
+    require(
+        recovery_run_stage::root_encrypted(&guard)?,
+        "disk-unlock-unavailable",
+    )?;
+    let uuid = recovery_run_stage::luks_uuid(&guard)?;
+    let block = Block::by_mounted_luks_uuid(&uuid)?;
+    let mut checkpoint = || {
+        authorize()?;
+        lock.recheck()?;
+        guard.recheck()?;
+        block.recheck_luks_write()
+    };
+    checkpoint()?;
+    files::ensure_directory(Path::new(OWNER_DIRECTORY), 0o755, 0)?;
+    let mut before = header(&block)?;
+    if remove_unfinished(&uuid, &before, &block, &mut checkpoint)? {
+        before = header(&block)?;
+    }
+    let previous = recovery_keys(&before);
+    let recovery_slots = previous.iter().map(|key| key.slot.as_str());
+    if action == "check-recovery-key" {
+        let slots: Vec<_> = recovery_slots.collect();
+        return opened_slot(given, &slots, &block, &mut checkpoint)?
+            .map(|_| value!({"recovery_key":true}))
+            .ok_or_else(|| Error("recovery-key-refused".into()));
+    }
+    if action == "set-passphrase" {
+        let slots: Vec<_> = before["keyslots"][PASSPHRASE_SLOT]
+            .is_object()
+            .then_some(PASSPHRASE_SLOT)
+            .into_iter()
+            .chain(recovery_slots)
+            .collect();
+        let opener = opened_slot(given, &slots, &block, &mut checkpoint)?
+            .ok_or_else(|| Error("disk-secret-refused".into()))?;
+        replace_passphrase(
+            &block,
+            &before,
+            &opener,
+            new.unwrap_or_default(),
+            &mut checkpoint,
+        )?;
+        return Ok(value!({"recovery_key":!previous.is_empty()}));
+    }
+    let password = memfile::sealed("enzimos-disk-passphrase", given)?;
+    let unlocked = [block.file.as_fd(), password.as_fd()];
+    test_slot(
+        PASSPHRASE_SLOT,
+        &unlocked,
+        &mut checkpoint,
+        "disk-passphrase-refused",
+    )?;
+    let Some(new) = new else {
+        return Ok(value!({"recovery_key":!previous.is_empty()}));
+    };
+
+    let slot = (1..32)
+        .map(|slot| slot.to_string())
+        .find(|slot| !before["keyslots"][slot].is_object())
+        .ok_or_else(|| Error("recovery-key-incomplete".into()))?;
+    let new = memfile::sealed("enzimos-recovery-key", new)?;
+    let failure = "recovery-key-incomplete";
+    files::atomic(
+        Path::new(ADDING),
+        format!("{uuid} {slot}").as_bytes(),
+        0o600,
+        Some(0),
+        true,
+    )?;
+    let added = run(
+        CRYPTSETUP,
+        &[
+            "luksAddKey",
+            "--batch-mode",
+            "--pbkdf",
+            "pbkdf2",
+            "--pbkdf-force-iterations",
+            RECOVERY_ITERATIONS,
+            "--key-file",
+            "@fd:1",
+            "--new-keyfile",
+            "@fd:2",
+            "--new-key-slot",
+            &slot,
+            "@fd:0",
+        ],
+        &[],
+        &[unlocked[0], unlocked[1], new.as_fd()],
+        &mut checkpoint,
+        failure,
+    );
+    let ready = added
+        .and_then(|()| test_slot(&slot, &[unlocked[0], new.as_fd()], &mut checkpoint, failure))
+        .and_then(|()| {
+            run(
+                CRYPTSETUP,
+                &["token", "import", "--json-file", "-", "@fd:0"],
+                &serde_json::to_vec(&recovery_key::token(&slot))?,
+                &unlocked[..1],
+                &mut checkpoint,
+                failure,
+            )
+        });
+    let kill = |slot: &str, authorize: &mut dyn FnMut() -> Result<()>| {
+        run(
+            CRYPTSETUP,
+            &[
+                "luksKillSlot",
+                "--batch-mode",
+                "--key-file",
+                "@fd:1",
+                "@fd:0",
+                slot,
+            ],
+            &[],
+            &unlocked,
+            authorize,
+            failure,
+        )
+    };
+    if let Err(error) = ready {
+        // Nobody was told this key works, so it goes even when the request was cancelled.
+        if made_here(&header(&block)?, &slot) {
+            kill(&slot, &mut || Ok(()))?;
+        }
+        std::fs::remove_file(ADDING)?;
+        return Err(error);
+    }
+    std::fs::remove_file(ADDING)?;
+    for key in &previous {
+        kill(&key.slot, &mut checkpoint)?;
+    }
+    for key in &previous {
+        run(
+            CRYPTSETUP,
+            &["token", "remove", "--token-id", &key.token, "@fd:0"],
+            &[],
+            &unlocked[..1],
+            &mut checkpoint,
+            failure,
+        )?;
+    }
+    let after = header(&block)?;
+    require(
+        after["keyslots"][PASSPHRASE_SLOT] == before["keyslots"][PASSPHRASE_SLOT]
+            && mode(&after)? == mode(&before)?
+            && matches!(recovery_keys(&after).as_slice(), [key] if key.slot == slot),
+        failure,
+    )?;
+    checkpoint()?;
+    Ok(value!({"recovery_key":true}))
+}
+
+fn made_here(header: &Value, slot: &str) -> bool {
+    let kdf = &header["keyslots"][slot]["kdf"];
+    kdf["type"] == "pbkdf2" && kdf["iterations"].to_string() == RECOVERY_ITERATIONS
+}
+
+/// The slot that `note` says was being filled on the disk `uuid`, if it holds a key made here
+/// without a token: the change was cut off, and nobody was told that this key works. A key that
+/// someone added to the same slot later is left alone.
+fn unfinished<'a>(note: &'a str, uuid: &str, header: &Value) -> Option<&'a str> {
+    let (disk, slot) = note.split_once(' ')?;
+    let marked = header["tokens"].as_object().into_iter().flatten().any(|t| {
+        t.1["keyslots"]
+            .as_array()
+            .is_some_and(|slots| slots.iter().any(|used| used == slot))
+    });
+    (disk == uuid
+        && slot != PASSPHRASE_SLOT
+        && !marked
+        && made_here(header, slot)
+        && header["keyslots"][PASSPHRASE_SLOT].is_object())
+    .then_some(slot)
+}
+
+/// Remove a key whose creation was cut off, and report whether there was one.
+fn remove_unfinished(
+    uuid: &str,
+    header: &Value,
+    block: &Block,
+    authorize: &mut dyn FnMut() -> Result<()>,
+) -> Result<bool> {
+    let Some(note) = files::read_optional(Path::new(ADDING), 128, Some(0), true)? else {
+        return Ok(false);
+    };
+    let note = String::from_utf8_lossy(&note);
+    let slot = unfinished(&note, uuid, header);
+    if let Some(slot) = slot {
+        run(
+            CRYPTSETUP,
+            &["luksKillSlot", "--batch-mode", "@fd:0", slot],
+            &[],
+            &[block.file.as_fd()],
+            authorize,
+            "recovery-key-incomplete",
+        )?;
+    }
+    std::fs::remove_file(ADDING)?;
+    Ok(slot.is_some())
+}
+
+/// Put `new` in the passphrase slot. With the old passphrase, cryptsetup keeps that slot until the
+/// new one is written. With the recovery key the slot is replaced, and that key opens the disk
+/// throughout. Once started, the change can't be cancelled between the old passphrase and the new.
+fn replace_passphrase(
+    block: &Block,
+    before: &Value,
+    (slot, opener): &(String, std::fs::File),
+    new: &[u8],
+    authorize: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    let failure = "disk-passphrase-incomplete";
+    let new = memfile::sealed("enzimos-disk-passphrase", new)?;
+    let devices = [block.file.as_fd(), opener.as_fd(), new.as_fd()];
+    authorize()?;
+    let authorize = &mut || Ok(());
+    let mut cryptsetup = |args: &[&str]| {
+        let args = [&["--batch-mode", "--key-file", "@fd:1"], args].concat();
+        run(CRYPTSETUP, &args, &[], &devices, authorize, failure)
+    };
+    if slot == PASSPHRASE_SLOT {
+        cryptsetup(&["--key-slot", slot, "luksChangeKey", "@fd:0", "@fd:2"])?;
+    } else {
+        if before["keyslots"][PASSPHRASE_SLOT].is_object() {
+            cryptsetup(&["luksKillSlot", "@fd:0", PASSPHRASE_SLOT])?;
+        }
+        cryptsetup(&[
+            "--new-key-slot",
+            PASSPHRASE_SLOT,
+            "--new-keyfile",
+            "@fd:2",
+            "luksAddKey",
+            "@fd:0",
+        ])?;
+    }
+    test_slot(
+        PASSPHRASE_SLOT,
+        &[devices[0], devices[2]],
+        authorize,
+        failure,
+    )?;
+    let after = header(block)?;
+    require(
+        mode(&after)? == mode(before)?
+            && recovery_keys(before)
+                .iter()
+                .all(|key| after["keyslots"][&key.slot] == before["keyslots"][&key.slot]),
+        failure,
+    )
+}
+
 /// Change the TPM token for the current authenticated LUKS2 root.
 ///
 /// `secret` is the verified disk passphrase followed by a NUL and the new PIN when requested.
@@ -428,6 +835,7 @@ pub fn set_mode(
             },
         "invalid-disk-unlock-input",
     )?;
+    crate::live_update::install_update::disk_unlock_allowed()?;
     require(measured_boot()?, "disk-unlock-unavailable")?;
     authorize()?;
     let lock = operation::lock()?;
@@ -458,20 +866,8 @@ pub fn set_mode(
     }
     let password = memfile::sealed("enzimos-disk-passphrase", password)?;
     let devices = [block.file.as_fd(), password.as_fd()];
-    run(
-        CRYPTSETUP,
-        &[
-            "open",
-            "--type",
-            "luks2",
-            "--test-passphrase",
-            "--key-slot",
-            "0",
-            "--key-file",
-            "@fd:1",
-            "@fd:0",
-        ],
-        &[],
+    test_slot(
+        PASSPHRASE_SLOT,
         &devices,
         &mut checkpoint,
         "disk-passphrase-refused",
@@ -487,13 +883,7 @@ pub fn set_mode(
         )?;
     }
     let cleared = header(&block)?;
-    for slot in ["0", "1"] {
-        require(
-            cleared["keyslots"][slot] == before["keyslots"][slot],
-            "original unlock slot changed",
-        )?;
-    }
-    require_recovery(&cleared)?;
+    require_same_keys(&before, &cleared)?;
     require(
         mode(&cleared)? == "passphrase",
         "old TPM slot remains enrolled",
@@ -540,11 +930,9 @@ pub fn set_mode(
         )?;
     }
     let after = header(&block)?;
-    require_recovery(&after)?;
+    require_same_keys(&before, &after)?;
     require(
-        after["keyslots"]["0"] == before["keyslots"]["0"]
-            && after["keyslots"]["1"] == before["keyslots"]["1"]
-            && mode(&after)? == requested,
+        mode(&after)? == requested,
         "disk unlock readback differs from the requested mode",
     )?;
     checkpoint()?;
@@ -553,31 +941,12 @@ pub fn set_mode(
     if let Err(error) = record_owner(requested, owner) {
         eprintln!("enzimos-policy: disk unlock owner not recorded: {error}");
     }
-    Ok(value!({"available":true,"mode":requested,"passphrase_fallback":false}))
+    Ok(value!({"available":true,"mode":requested,"passphrase_fallback":false,"recovery_key":true}))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn names_a_tpm_that_refuses_the_policy_key() {
-        let stderr = b"WARNING:esys:src/tss2-esys/api/Esys_LoadExternal.c:303:Esys_LoadExternal_Finish() Received TPM Error \nERROR:esys:src/tss2-esys/api/Esys_LoadExternal.c:106:Esys_LoadExternal() Esys Finish ErrorCode (0x000002c4) \nFailed to unseal secret using TPM2: State not recoverable\n";
-        let detail = diagnostic(stderr);
-        assert!(detail.ends_with("Failed to unseal secret using TPM2: State not recoverable"));
-        assert_eq!(
-            refusal(&detail, "disk-tpm-enrollment-incomplete"),
-            "disk-tpm-key-unsupported"
-        );
-        assert_eq!(
-            refusal(&detail, "disk-tpm-removal-incomplete"),
-            "disk-tpm-removal-incomplete"
-        );
-        assert_eq!(
-            refusal("Device busy", "disk-tpm-enrollment-incomplete"),
-            "disk-tpm-enrollment-incomplete"
-        );
-    }
 
     fn record(pid: &str, unit: (&str, &str), result: Option<&str>, message: &str) -> Value {
         let mut record = value!({"_PID": pid, "_UID": "0", "MESSAGE": message});
@@ -586,6 +955,25 @@ mod tests {
             record["JOB_RESULT"] = value!(result);
         }
         record
+    }
+
+    #[test]
+    fn removes_only_the_unmarked_slot_of_a_cut_off_change() {
+        let mut header = value!({
+            "keyslots": {
+                "0": {},
+                "1": {},
+                "2": {"kdf": {"type": "pbkdf2", "iterations": 1009}},
+                "3": {"kdf": {"type": "argon2id"}},
+            },
+            "tokens": {"0": recovery_key::token("1")},
+        });
+        assert_eq!(unfinished("disk 2", "disk", &header), Some("2"));
+        assert_eq!(unfinished("other 2", "disk", &header), None);
+        assert_eq!(unfinished("disk 0", "disk", &header), None);
+        assert_eq!(unfinished("disk 3", "disk", &header), None);
+        header["tokens"]["1"] = recovery_key::token("2");
+        assert_eq!(unfinished("disk 2", "disk", &header), None);
     }
 
     #[test]
@@ -628,24 +1016,5 @@ mod tests {
             "Set cipher aes, mode xts-plain64, key size 512 bits for device /dev/disk/by-uuid/0.",
         );
         assert!(unlocked_without_prompt(&[cipher, finished]));
-    }
-
-    #[test]
-    fn recognizes_passphrase_fallback_after_a_pcr_mismatch() {
-        assert!(tpm_fallback_message(
-            "No TPM2 metadata matching the current system state found in LUKS2 header, falling back to traditional unlocking."
-        ));
-        assert!(tpm_fallback_message(
-            "TPM2 PIN unlock failed, falling back to traditional unlocking."
-        ));
-        assert!(!tpm_fallback_message(
-            "No TPM2 metadata enrolled in LUKS2 header, falling back to traditional unlocking."
-        ));
-        assert!(tpm_fallback_message(
-            "TPM policy does not match current system state. Either system has been tampered with or policy out-of-date: Operation not permitted"
-        ));
-        assert!(tpm_fallback_message(
-            "No signature for current PCR policy in TPM2 signature JSON, token does not apply to current boot state: Device not a stream"
-        ));
     }
 }

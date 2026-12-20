@@ -21,15 +21,24 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
-  <action id="dev.enzim.system.login-appearance">
-    <description>Publish your selected login appearance for the sign-in screen</description>
-    <description xml:lang="es">Publicar la apariencia elegida para la pantalla de inicio de sesión</description>
-    <message>Authenticate to publish or clear your public sign-in appearance and image.</message>
-    <message xml:lang="es">Autentícate para publicar o borrar tu apariencia e imagen públicas de inicio de sesión.</message>
+  <action id="dev.enzim.system.recovery-key">
+    <description>Check or replace the enzimOS disk recovery key</description>
+    <message>Authenticate as an administrator to change the disk recovery key.</message>
     <defaults>
       <allow_any>no</allow_any>
       <allow_inactive>no</allow_inactive>
-      <allow_active>auth_self</allow_active>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+  <action id="dev.enzim.system.login-appearance">
+    <description>Publish your selected login appearance for the sign-in screen</description>
+    <description xml:lang="es">Publicar la apariencia elegida para la pantalla de inicio de sesión</description>
+    <message>The active local session can publish its sign-in appearance and choose whether to share it.</message>
+    <message xml:lang="es">La sesión local activa puede publicar su apariencia de inicio de sesión y elegir si la comparte.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
     </defaults>
   </action>
   <action id="dev.enzim.system.home-history-create">

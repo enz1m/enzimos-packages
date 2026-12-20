@@ -1,0 +1,16 @@
+[package]
+name = "enzimos-disk-prompt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+enzimos-recovery-key = { path = "../recovery-key" }
+rustix = { version = "1", features = ["event", "fs", "mm", "net", "process", "thread", "time"] }
+serde_json.workspace = true
+zeroize = "1"
+
+[lints]
+workspace = true

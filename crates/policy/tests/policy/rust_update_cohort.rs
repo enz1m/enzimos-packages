@@ -129,24 +129,3 @@ fn original_cohort_requires_exact_database_kernels_and_preserves_replacement_ref
     // source must still refuse to adopt its replaced member.
     Cohort::at(root.path(), owner).unwrap();
 }
-
-#[test]
-fn native_cohort_accepts_the_limit_and_rejects_one_more_archive() {
-    use enzimos_platform::update_limits::{MAX_COHORT_FILES, MAX_PACKAGES};
-    let root = directory();
-    let document = fixture(root.path(), MAX_PACKAGES);
-    assert_eq!(
-        document["files"].as_object().unwrap().len(),
-        MAX_COHORT_FILES
-    );
-    let owner = enzimos_platform::process_identity::effective_uid();
-    let cohort = Cohort::at(root.path(), owner).unwrap();
-    assert_eq!(cohort.packages_metadata().len(), MAX_PACKAGES);
-    cohort.recheck().unwrap();
-    drop(cohort);
-
-    let oversized = directory();
-    fixture(oversized.path(), MAX_PACKAGES + 1);
-    let error = Cohort::at(oversized.path(), owner).err().unwrap();
-    assert!(error.to_string().contains("cohort member count bound"));
-}

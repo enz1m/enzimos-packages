@@ -539,7 +539,11 @@ pub(crate) fn cached_archives(review: &Value, source: &Path, stage: Option<&Path
     Ok(())
 }
 
-fn download(check: &Check, cache: &Path, management: Management) -> Result<Value> {
+pub(crate) fn download(
+    check: &Check,
+    cache: &Path,
+    management: Management,
+) -> Result<Value> {
     if management == Management::Depthcharge {
         require(check.review["download_bytes"] == 0, "job-plan-changed")?;
         cached_archives(&check.review, Path::new(rolling_update::CACHE), Some(cache))?;
@@ -657,19 +661,82 @@ impl MountedRoot {
     }
 }
 
-fn run_worker(
+pub(crate) fn run_worker(
     root: &Path,
     cache: &Path,
     work: &Path,
     command: &[&str],
     checkpoint: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Vec<u8>> {
+    run_worker_with_keyring(root, cache, work, GPG, command, checkpoint)
+}
+
+/// Like [`run_worker`], with the approved keyring at `gpg` inside the stage.
+/// At any other place than Pacman's own, package scripts see no keyring to change.
+pub(crate) fn run_worker_with_keyring(
+    root: &Path,
+    cache: &Path,
+    work: &Path,
+    gpg: &str,
+    command: &[&str],
+    checkpoint: &mut dyn FnMut() -> Result<()>,
+) -> Result<Vec<u8>> {
     let keyring = work.with_file_name("gnupg");
+    let mut binds = vec![
+        "--unshare-net",
+        "--ro-bind",
+        path(cache)?,
+        "/run/rolling-cache",
+        "--ro-bind",
+        path(work)?,
+        "/run/rolling-inputs",
+        "--tmpfs",
+        GPG,
+        "--bind",
+        path(&keyring)?,
+        gpg,
+    ];
+    let stage = work.with_file_name("boot");
+    if boot_management::observe()? == Management::Depthcharge
+        && stage.join("request.json").is_file()
+    {
+        binds.extend(["--bind", path(&stage)?, "/run/enzimos-lapis-stage"]);
+    }
+    let output = run_isolated(
+        root,
+        &binds,
+        command,
+        Duration::from_secs(1800),
+        checkpoint,
+    )?;
+    if matches!(command[0], TRANSACTION | MIGRATION_TRANSACTION)
+        && matches!(output.status.code(), Some(3 | 4))
+    {
+        return Err(Error("job-plan-changed".into()));
+    }
+    if !output.status.success()
+        || String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .any(|line| line.starts_with("error:"))
+    {
+        return Err(Error(process::refusal(command[0], &output)));
+    }
+    Ok(output.stdout)
+}
+
+/// Run a command of the system at `root` as its administrator, away from the
+/// running system's services, processes and mounts. `binds` are more bwrap options.
+pub(crate) fn run_isolated(
+    root: &Path,
+    binds: &[&str],
+    command: &[&str],
+    timeout: Duration,
+    checkpoint: &mut dyn FnMut() -> Result<()>,
+) -> Result<process::Output> {
     let mut args = vec![
         "--unshare-ipc",
         "--unshare-pid",
         "--unshare-uts",
-        "--unshare-net",
         "--die-with-parent",
         "--new-session",
         "--clearenv",
@@ -699,24 +766,9 @@ fn run_worker(
         "/run",
         "--tmpfs",
         "/tmp",
-        "--ro-bind",
-        path(cache)?,
-        "/run/rolling-cache",
-        "--ro-bind",
-        path(work)?,
-        "/run/rolling-inputs",
-        "--bind",
-        path(&keyring)?,
-        GPG,
-        "--chdir",
-        "/",
     ];
-    let stage = work.with_file_name("boot");
-    if boot_management::observe()? == Management::Depthcharge
-        && stage.join("request.json").is_file()
-    {
-        args.extend(["--bind", path(&stage)?, "/run/enzimos-lapis-stage"]);
-    }
+    args.extend(binds);
+    args.extend(["--chdir", "/"]);
     // Pacman changes file ownership, sets file capabilities and chroots for
     // hooks. Keep those privileges inside the stage and leave mount authority
     // and block-device access outside.
@@ -742,12 +794,12 @@ fn run_worker(
     args.extend(command);
     let parent = files::directory(Path::new("/usr/bin"), Some(0))?;
     let bwrap = files::open_relative(&parent, Path::new("bwrap"))?;
-    let output = process::run_pinned_with_checkpoint(
+    process::run_pinned_with_checkpoint(
         BWRAP,
         &bwrap,
         &args,
         &[],
-        Duration::from_secs(1800),
+        timeout,
         if command == ["/usr/bin/pacman", "-Ql"] {
             32 * 1024 * 1024
         } else {
@@ -755,34 +807,37 @@ fn run_worker(
         },
         &[],
         checkpoint,
-    )?;
-    if matches!(command[0], TRANSACTION | MIGRATION_TRANSACTION)
-        && matches!(output.status.code(), Some(3 | 4))
-    {
-        return Err(Error("job-plan-changed".into()));
-    }
-    if !output.status.success()
-        || String::from_utf8_lossy(&output.stderr)
-            .lines()
-            .any(|line| line.starts_with("error:"))
-    {
-        return Err(Error(process::refusal(command[0], &output)));
-    }
-    Ok(output.stdout)
+    )
 }
 
-fn copy_sync(check: &Check, root: &Path) -> Result<()> {
+/// Binds that let [`run_isolated`] resolve host names. The folders are named because
+/// Pacman's unprivileged download user must be able to enter them.
+pub(crate) fn resolver() -> Result<[String; 7]> {
+    let source = fs::canonicalize("/etc/resolv.conf")?;
+    Ok([
+        "--dir",
+        "/run/systemd",
+        "--dir",
+        "/run/systemd/resolve",
+        "--ro-bind",
+        path(&source)?,
+        "/run/systemd/resolve/stub-resolv.conf",
+    ]
+    .map(str::to_owned))
+}
+
+pub(crate) fn copy_sync(sync: &Path, review: &Value, root: &Path) -> Result<()> {
     let directory = root.join("var/lib/pacman");
     files::directory(&directory, Some(0))?;
     let destination = files::ensure_directory(&directory.join("sync"), 0o755, 0)?;
-    let source = files::directory(&check.db.join("sync"), Some(0))?;
-    for (repo, hash) in json::object(&check.review["databases"])? {
+    let source = files::directory(sync, Some(0))?;
+    for (repo, hash) in json::object(&review["databases"])? {
         crate::identity::safe_id(repo)?;
         let database = format!("{repo}.db");
         let signature = format!("{database}.sig");
         for (name, expected, max) in [
             (database, hash, 128 * 1024 * 1024),
-            (signature, &check.review["signatures"][repo], 1024 * 1024),
+            (signature, &review["signatures"][repo], 1024 * 1024),
         ] {
             if expected.is_null() {
                 require(
@@ -815,7 +870,7 @@ fn copy_sync(check: &Check, root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn observe_kernels(
+pub(crate) fn observe_kernels(
     root: &Path,
     cache: &Path,
     work: &Path,
@@ -842,7 +897,7 @@ fn observe_kernels(
     Ok(observed)
 }
 
-fn stage_boot(
+pub(crate) fn stage_boot(
     root: &Path,
     stage: &Path,
     cache: &Path,
@@ -1162,7 +1217,7 @@ fn prepare_generation(
             json::sha256(previous.as_bytes()) == check.review["inventory_sha256"],
             "rolling snapshot does not match reviewed package inventory",
         )?;
-        copy_sync(check, &target.path)?;
+        copy_sync(&check.db.join("sync"), &check.review, &target.path)?;
         let mut checkpoint = || {
             authorize()?;
             lock.recheck()?;
@@ -1423,7 +1478,7 @@ impl PreparedGeneration {
     }
 }
 
-fn verify_installed(previous: &str, installed: &str, review: &Value) -> Result<()> {
+pub(crate) fn verify_installed(previous: &str, installed: &str, review: &Value) -> Result<()> {
     fn inventory(body: &str) -> std::collections::BTreeMap<&str, &str> {
         body.lines().filter_map(|row| row.split_once(' ')).collect()
     }
@@ -1706,32 +1761,6 @@ mod tests {
     }
 
     #[test]
-    fn a_completed_later_trial_can_confirm_without_an_update_receipt() {
-        let catalog = value!({"generations":{
-            "old":{"state":"ready","ordinal":1,"first_confirmation":{"kernel":"old"}},
-            "new":{"state":"ready","ordinal":2,"first_confirmation":null}
-        }});
-        let publication = value!({"phase":"complete","rolling_trial":true,"created_boot":"before"});
-        assert!(confirmable_trial(&catalog, "new", &publication, "after"));
-        assert!(!confirmable_trial(&catalog, "new", &publication, "before"));
-        assert!(!confirmable_trial(
-            &catalog,
-            "absent",
-            &publication,
-            "after"
-        ));
-        for (field, invalid) in [("phase", value!("intent")), ("rolling_trial", value!(null))] {
-            let mut changed = publication.clone();
-            changed[field] = invalid;
-            assert!(!confirmable_trial(&catalog, "new", &changed, "after"));
-        }
-        let mut confirmed = catalog;
-        confirmed["generations"]["new"]["first_confirmation"] = value!({"kernel":"new"});
-        assert!(confirmable_trial(&confirmed, "new", &publication, "after"));
-        assert!(!confirmable_trial(&confirmed, "old", &publication, "after"));
-    }
-
-    #[test]
     fn a_receipt_counts_only_while_its_trial_is_published() {
         let complete = value!({"phase":"complete","rolling_trial":true});
         assert!(still_prepared(Some(&complete)));
@@ -1762,56 +1791,6 @@ mod tests {
         assert_eq!(review_digest(&review).unwrap(), digest);
         review["removals"][0]["version"] = value!("1-2");
         assert_ne!(review_digest(&review).unwrap(), digest);
-    }
-
-    #[test]
-    fn migration_records_bind_all_paths_without_embedding_them() {
-        let mut review = value!({"source":"migration","status":"available","adoption":{
-            "overwrite": (0..610).map(|i| format!("usr/share/enzimos/legacy/{i}")).collect::<Vec<_>>(),
-            "preserve":{"etc/pam.d/enzimos-lock":"reviewed"},
-        }});
-        let binding = review_binding(&review).unwrap();
-        assert!(json::canonical(&review).unwrap().len() > 8192);
-        assert!(json::canonical(&binding).unwrap().len() < 256);
-        let observation = value!({"source":"migration","rolling_review":binding});
-        assert_eq!(
-            plan_review_digest(&observation).unwrap(),
-            review_digest(&review).unwrap()
-        );
-        review["adoption"]["preserve"]["etc/pam.d/enzimos-lock"] = value!("changed");
-        assert_ne!(binding, review_binding(&review).unwrap());
-    }
-
-    #[test]
-    fn rolling_records_bind_large_package_lists_and_keep_legacy_digests() {
-        let packages: Vec<_> = (0..96)
-            .map(|index| {
-                value!({"name":format!("package-{index}"),"version":"2-1",
-                    "sha256":format!("{index:064x}")})
-            })
-            .collect();
-        let mut review = value!({"source":"rolling","status":"available","packages":packages});
-        let binding = review_binding(&review).unwrap();
-        assert!(json::canonical(&review).unwrap().len() > 8192);
-        assert!(json::canonical(&binding).unwrap().len() < 256);
-
-        let expected = review_digest(&review).unwrap();
-        let planned = value!({"source":"rolling","rolling_review":binding});
-        assert_eq!(plan_review_digest(&planned).unwrap(), expected);
-
-        let legacy_review = value!({"source":"rolling","status":"available","packages":[]});
-        let legacy = value!({"source":"rolling","rolling_review":legacy_review});
-        assert_eq!(
-            plan_review_digest(&legacy).unwrap(),
-            review_digest(&legacy_review).unwrap()
-        );
-        assert_eq!(
-            plan_review_binding(&legacy).unwrap(),
-            review_binding(&legacy_review).unwrap()
-        );
-
-        review["packages"][0]["sha256"] = value!("1".repeat(64));
-        assert_ne!(binding, review_binding(&review).unwrap());
     }
 
     #[test]

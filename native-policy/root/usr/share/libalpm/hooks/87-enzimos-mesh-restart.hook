@@ -7,4 +7,4 @@ Target = netbird
 [Action]
 Description = Restarting private network daemons...
 When = PostTransaction
-Exec = /usr/bin/systemctl try-restart tailscaled.service netbird.service
+Exec = /usr/bin/sh -c '/usr/bin/systemctl try-restart tailscaled.service netbird.service || { s=$?; echo "enzimOS: private network restart failed with status $s; continuing" >&2; logger -t enzimos-package-step -p user.warning "private network restart failed with status $s" 2>/dev/null; }; exit 0'

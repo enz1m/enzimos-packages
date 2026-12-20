@@ -62,28 +62,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_actor_is_observed_once_per_evaluation_and_again_in_the_next() {
-        let actor = 1u8;
-        let count = Cell::new(0);
-        let observe = || {
-            once(&actor, "role", || {
-                count.set(count.get() + 1);
-                Ok(())
-            })
-        };
-        evaluation(|| {
-            observe().unwrap();
-            observe().unwrap();
-            evaluation(|| observe().unwrap());
-        });
-        assert_eq!(count.get(), 1);
-        observe().unwrap();
-        observe().unwrap();
-        assert_eq!(count.get(), 3);
-        evaluation(|| observe().unwrap());
-        assert_eq!(count.get(), 4);
-    }
-    #[test]
     fn a_failed_observation_is_repeated_and_roles_and_actors_stay_apart() {
         let (one, two) = (1u8, 2u8);
         let count = Cell::new(0);

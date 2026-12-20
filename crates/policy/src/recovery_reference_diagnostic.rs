@@ -615,7 +615,13 @@ pub(crate) fn join(input: &Value) -> Result<Value> {
         }
         let (uefi, bios) = crate::recovery_image::entry_names(id)?;
         expected_entries.insert(("uefi".into(), uefi), key.clone());
-        expected_entries.insert(("bios".into(), bios), key);
+        // Menus written by earlier releases still list the image.
+        if input["bios"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["title"] == bios.as_str()))
+        {
+            expected_entries.insert(("bios".into(), bios), key);
+        }
     }
     for (id, row) in &journals {
         crate::recovery_publication::validate(row, id)?;

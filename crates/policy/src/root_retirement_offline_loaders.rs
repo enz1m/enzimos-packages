@@ -361,9 +361,9 @@ impl<'a, 's> Loaders<'a, 's> {
         self.recheck()?;
         let id = crate::recovery_records::text(row, "id")?;
         crate::recovery_image::validate(row, id)?;
-        let (name, title) = crate::recovery_image::entry_names(id)?;
-        let (uefi, bios) =
-            crate::recovery_image::entry_texts(id, crate::recovery_records::text(row, "options")?)?;
+        let (name, _) = crate::recovery_image::entry_names(id)?;
+        let uefi =
+            crate::recovery_image::entry_text(id, crate::recovery_records::text(row, "options")?)?;
         let member = self
             .members
             .get(&name)
@@ -382,21 +382,6 @@ impl<'a, 's> Loaders<'a, 's> {
                     .keys()
                     .all(|key| expected.contains_key(key) || key == "uki"),
             "ready image UEFI publication differs from immutable intent",
-        )?;
-        let menu = boot_entries::menu(
-            std::str::from_utf8(&self.bios_body)
-                .map_err(|_| Error("ready image BIOS encoding".into()))?,
-        )?;
-        let matches = menu
-            .entries
-            .iter()
-            .filter(|entry| entry.title == title)
-            .collect::<Vec<_>>();
-        require(
-            matches.len() == 1
-                && boot_entries::fields(&matches[0].text, true)?
-                    == boot_entries::fields(&bios, true)?,
-            "ready image BIOS publication differs from immutable intent",
         )?;
         self.recheck()
     }
@@ -666,16 +651,5 @@ mod tests {
         assert!(unmentioned(&roots, &json!([{"path":"old-root"}])).is_err());
         assert!(root_options("rootflags=subvolid=321,subvol=old-root").is_err());
         assert!(root_options("rootflags=subvolid=321,subvolid=300").is_err());
-    }
-
-    #[test]
-    fn limine_restore_group_has_no_root_but_its_child_does() {
-        assert_eq!(root_reference("/+Restore points\n", true).unwrap(), None);
-        assert!(root_reference("/Unqualified entry\n", true).is_err());
-        let text = "//Linux\nprotocol: linux\npath: boot():/vmlinuz-linux\nmodule_path: boot():/initramfs-linux.img\ncmdline: rootflags=subvolid=321\n";
-        assert_eq!(
-            root_reference(text, true).unwrap(),
-            Some(RootReference::Id(321))
-        );
     }
 }

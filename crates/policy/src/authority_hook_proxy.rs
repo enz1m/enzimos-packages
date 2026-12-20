@@ -67,9 +67,13 @@ pub fn request() -> Result<Value> {
     if [FD_ENV, PID_ENV, ID_ENV]
         .iter()
         .all(|name| std::env::var_os(name).is_none())
-        && crate::live_update::enabled()?
     {
-        return crate::live_update::defer_authority_hook();
+        if crate::live_update::enabled()? {
+            return crate::live_update::defer_authority_hook();
+        }
+        // Pacman can run before live updates are set up on a new system.
+        crate::deferred_runtime::contended("authority")?;
+        return Ok(value!({"status":"authority-refresh-deferred-to-next-boot"}));
     }
     let decimal = |name: &str, maximum: u32| -> Result<u32> {
         let text = std::env::var(name)

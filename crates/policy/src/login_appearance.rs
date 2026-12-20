@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Explicit public login appearance; no user paths or private home traversal.
+use crate::login_sharing::{Arrival, Store};
 use enzimos_platform::{Error, Result, files, json, require};
 use serde_json::{Value, json as value};
 use std::{
@@ -10,45 +11,26 @@ use std::{
     },
     path::Path,
 };
-/// Protected public presentation store, separate from private OS state and homes.
-pub(crate) const DIRECTORY: &str = "/var/lib/enzimos-login-appearance";
-const PUBLIC_LIMIT: usize = 4 * 1024 * 1024;
+/// Largest document the greeter reads.
+pub(crate) const PUBLIC_LIMIT: usize = 12 * 1024 * 1024;
 
 /// Validate only public presentation settings. Session, lock and power policy
 /// cannot be changed or disclosed by this operation.
 ///
 /// # Errors
-/// Refuses unknown fields, private paths, unsupported values or missing consent.
+/// Refuses unknown fields, private paths or unsupported values.
 pub fn request(body: &Value) -> Result<()> {
-    let publish = body["action"] == "publish";
-    json::fields(
-        body,
-        if publish {
-            "schema action allow_interaction public_consent appearance"
-        } else {
-            "schema action allow_interaction"
-        },
-    )?;
-    require(
-        body["schema"].as_u64() == Some(1) && (publish || body["action"] == "clear"),
-        "login-appearance-invalid",
-    )?;
-    require(
-        body["allow_interaction"].is_boolean(),
-        "login-appearance-invalid",
-    )?;
-    if !publish {
-        return Ok(());
-    }
-    require(
-        body["public_consent"] == true,
-        "login-appearance-public-consent-required",
-    )?;
+    json::fields(body, "schema appearance")?;
+    require(body["schema"] == 1, "login-appearance-invalid")?;
     let appearance = &body["appearance"];
-    json::fields(
-        appearance,
-        "show_time show_date clock_24h reduced_motion material layout size font weight hide_wallpaper_clock hide_wallpaper_date background",
-    )?;
+    const FIELDS: &str = "show_time show_date clock_24h reduced_motion material layout size font weight hide_wallpaper_clock hide_wallpaper_date background";
+    // Desktops that predate the light mode key do not send it.
+    if appearance.get("light").is_some() {
+        json::fields(appearance, &format!("{FIELDS} light"))?;
+        require(appearance["light"].is_boolean(), "login-appearance-invalid")?;
+    } else {
+        json::fields(appearance, FIELDS)?;
+    }
     for key in [
         "show_time",
         "show_date",
@@ -93,6 +75,16 @@ pub fn request(body: &Value) -> Result<()> {
             }),
             "login-appearance-invalid",
         )?;
+    } else if background["kind"] == "color" {
+        json::fields(background, "kind color")?;
+        require(
+            background["color"].as_str().is_some_and(|s| {
+                s.len() == 7
+                    && s.as_bytes()[0] == b'#'
+                    && s.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
+            }),
+            "login-appearance-invalid",
+        )?;
     } else {
         json::fields(background, "kind")?;
         require(
@@ -131,24 +123,27 @@ fn input(file: &File, uid: u32) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Publish or revoke only the authenticated caller's appearance in one atomic
-/// public document, including a canonical bounded PNG when explicitly selected.
+/// Publish only the authenticated caller's appearance, while the account shares it, in one
+/// atomic public document including a canonical bounded PNG when explicitly selected.
 ///
 /// # Errors
-/// Refuses invalid requests, unsealed inputs, untrusted scenes or changed authority.
+/// Refuses private accounts, superseded or invalid requests, unsealed inputs, untrusted scenes
+/// or changed authority.
 pub fn publish(
     uid: u32,
     body: &Value,
     file: &File,
+    arrival: Arrival,
     authorize: &dyn Fn() -> Result<()>,
 ) -> Result<Value> {
     crate::operation::root_only()?;
     require((1000..i32::MAX as u32).contains(&uid), "not-authorized")?;
-    let account = enzimos_platform::accounts::lookup_uid(uid)?;
     request(body)?;
+    let store = Store::system();
+    let (shared, account) = store.status(uid)?;
+    require(shared, "login-appearance-private")?;
     let bytes = input(file, uid)?;
-    let clearing = body["action"] == "clear";
-    let image = !clearing && body["appearance"]["background"]["kind"] == "image";
+    let image = body["appearance"]["background"]["kind"] == "image";
     require(image || bytes.is_empty(), "login-image-input-refused")?;
     let png = if image {
         Some(openssl::base64::encode_block(
@@ -157,7 +152,7 @@ pub fn publish(
     } else {
         None
     };
-    if !clearing && body["appearance"]["background"]["kind"] == "scene" {
+    if body["appearance"]["background"]["kind"] == "scene" {
         let id = body["appearance"]["background"]["id"]
             .as_str()
             .ok_or_else(|| Error("login-appearance-invalid".into()))?;
@@ -170,27 +165,12 @@ pub fn publish(
             "login-scene-untrusted",
         )?;
     }
-    files::ensure_directory(Path::new(DIRECTORY), 0o755, 0)?;
-    let _lock = files::Lock::try_acquire(&Path::new(DIRECTORY).join(format!(".{uid}.lock")), 0)?
-        .ok_or_else(|| Error("service-busy".into()))?;
-    let result = value!({"schema":1,"uid":uid,"account":account.name,"published":!clearing,
-        "appearance":if clearing {Value::Null} else {body["appearance"].clone()},"image_png_base64":png});
+    let document = json::canonical(&value!({"schema":1,"uid":uid,"account":account,
+        "appearance":body["appearance"],"image_png_base64":png}))?;
+    let staged = store.stage(uid, arrival, &document)?;
     authorize()?;
-    require(
-        enzimos_platform::accounts::lookup_uid(uid)? == account,
-        "caller-session-changed",
-    )?;
-    // A clear is an atomic tombstone. The previous public image disappears with
-    // the old inode; neither concurrent readers nor errors see a mixed pair.
-    files::atomic_bounded(
-        &Path::new(DIRECTORY).join(format!("{uid}.json")),
-        &json::canonical(&result)?,
-        0o644,
-        Some(0),
-        true,
-        PUBLIC_LIMIT,
-    )?;
-    Ok(value!({"schema":1,"published":!clearing,"public":true}))
+    store.publish(&staged)?;
+    Ok(value!({"schema":1,"published":true}))
 }
 
 #[cfg(test)]
@@ -202,19 +182,25 @@ mod tests {
         unsafe_code,
         reason = "An owned anonymous memfd fixture, never host policy or accounts."
     )]
-    fn publication_requires_consent_allowlisted_settings_and_immutable_owner_input() {
-        let good = value!({"schema":1,"action":"publish","allow_interaction":true,"public_consent":true,"appearance":{
+    fn publication_requires_allowlisted_settings_and_immutable_owner_input() {
+        let good = value!({"schema":1,"appearance":{
             "show_time":true,"show_date":true,"clock_24h":true,"reduced_motion":false,
             "material":"glass","layout":"centered","size":"medium","font":"Fredoka","weight":600,
             "hide_wallpaper_clock":true,"hide_wallpaper_date":true,"background":{"kind":"default"}}});
         request(&good).unwrap();
-        request(&value!({"schema":1,"action":"clear","allow_interaction":true})).unwrap();
+        let mut color_good = good.clone();
+        color_good["appearance"]["background"] = value!({"kind":"color","color":"#1e293b"});
+        color_good["appearance"]["light"] = value!(true);
+        request(&color_good).unwrap();
         for (pointer, value) in [
-            ("/public_consent", value!(false)),
             ("/appearance/uid", value!(1001)),
             (
                 "/appearance/background",
                 value!({"kind":"image","path":"/home/other/private.png"}),
+            ),
+            (
+                "/appearance/background",
+                value!({"kind":"color","color":"not-a-color"}),
             ),
             ("/appearance/font", value!("/home/user/private.ttf")),
             ("/appearance/show_time", value!(1)),

@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: MIT
 //! Generation of the boot menu material from installed loader entries.
+use crate::live_update::install_update;
 use enzimos_platform::{Error, Result, files, require};
 use std::collections::BTreeMap;
 use std::path::Path;
+
+/// Menu title of the installed version while its update can still be left.
+pub(crate) const MEDIA_VERSION: &str = "enzimOS (from installer)";
 
 /// Fields of a loader configuration file, by key.
 pub fn parse(text: &str) -> BTreeMap<String, Vec<String>> {
@@ -67,7 +71,10 @@ pub fn material(boot: &Path, restore_pending: bool) -> Result<BTreeMap<String, V
         .transpose()?
         .unwrap_or_default();
     let variable = if boot == Path::new("/boot") {
-        crate::loader_default::variable()?
+        // Another system's choice, such as `@saved` or its own entry, names nothing to show here.
+        crate::loader_default::raw_variable("LoaderEntryDefault")?.filter(|id| {
+            crate::loader_default::names_entry(id) && boot.join("loader/entries").join(id).is_file()
+        })
     } else {
         None
     };
@@ -92,7 +99,23 @@ pub fn material(boot: &Path, restore_pending: bool) -> Result<BTreeMap<String, V
     require(entry_name(&default), "Unsupported loader default")?;
     let entries = boot.join("loader/entries");
     read(&entries.join(&default))?;
-    menus(&default, |candidate| {
+    let unsettled = default.starts_with(install_update::ENTRY_PREFIX);
+    let previous = entries.join(format!("{}linux.conf", install_update::PREVIOUS_PREFIX));
+    let media = if previous.is_file() {
+        Some(read(&previous)?)
+    } else if unsettled {
+        Some(read(&entries.join("linux.conf"))?)
+    } else {
+        None
+    };
+    // Older artwork has no picture for the installed version.
+    let icon = if directory.join("icons/os_enzimos-installer.png").is_file() {
+        "os_enzimos-installer"
+    } else {
+        "os_enzimos"
+    };
+    let media = media.as_deref().map(|entry| (entry, icon));
+    menus(&default, media, unsettled, |candidate| {
         let path = entries.join(candidate);
         if !path.is_file() {
             return Ok(false);
@@ -101,16 +124,50 @@ pub fn material(boot: &Path, restore_pending: bool) -> Result<BTreeMap<String, V
         Ok(true)
     })
 }
+/// A menu entry that starts the installed version directly. The selector only
+/// knows the default version.
+fn media_version(entry: &str, icon: &str) -> Result<Vec<String>> {
+    let fields = crate::boot_entries::fields(entry, false)?;
+    let field = |key: &str| {
+        fields
+            .get(key)
+            .filter(|value| !value.contains('"'))
+            .ok_or_else(|| Error(format!("installed boot entry has no usable {key}")))
+    };
+    let mut result = vec![
+        format!("menuentry \"{MEDIA_VERSION}\" {{"),
+        format!(" icon /EFI/enzimos/icons/{icon}.png"),
+        " graphics on".into(),
+    ];
+    if fields.contains_key("uki") {
+        result.push(format!(" loader {}", field("uki")?));
+    } else {
+        result.push(format!(" loader {}", field("linux")?));
+        result.push(format!(" initrd {}", field("initrd")?));
+        result.push(format!(" options \"{}\"", field("options")?));
+    }
+    result.push("}".into());
+    Ok(result)
+}
 /// Render the three rEFInd menus for a selected loader entry. `alternate` reports
-/// whether the other kernel flavor's entry exists and is readable.
+/// whether the other kernel flavor's entry exists and is readable. `media` is
+/// the installed version's entry and icon while its update can be left. The menu waits
+/// until the update is settled.
 fn menus(
     default: &str,
+    media: Option<(&str, &str)>,
+    unsettled: bool,
     alternate: impl FnOnce(&str) -> Result<bool>,
 ) -> Result<BTreeMap<String, Vec<u8>>> {
     let mut main = lines(&[
         // rEFInd paints its banner during setup even with an immediate timeout.
-        "timeout 1",
-        "screensaver -1",
+        if unsettled { "timeout 5" } else { "timeout 1" },
+        // -1 starts with a blank screen, which would hide the choice.
+        if unsettled {
+            "screensaver 0"
+        } else {
+            "screensaver -1"
+        },
         "use_graphics_for linux,windows,grub,elilo,osx",
         "enable_mouse",
         "scanfor manual,internal,external,optical",
@@ -124,8 +181,16 @@ fn menus(
         "icons_dir icons",
         "big_icon_size 128",
         "small_icon_size 48",
-        "default_selection \"Start enzimOS\"",
-        "menuentry \"Start enzimOS\" {",
+        if unsettled {
+            "default_selection \"enzimOS\""
+        } else {
+            "default_selection \"Start enzimOS\""
+        },
+        if unsettled {
+            "menuentry \"enzimOS\" {"
+        } else {
+            "menuentry \"Start enzimOS\" {"
+        },
         " icon /EFI/enzimos/icons/os_enzimos.png",
         " loader /EFI/systemd/systemd-bootx64.efi",
         " graphics on",
@@ -134,6 +199,9 @@ fn menus(
         "dont_scan_files +,enzimos-esp:/vmlinuz-linux,enzimos-esp:/vmlinuz-linux-lts",
     ]);
     main.extend(tools(&[]));
+    if let Some((entry, icon)) = media {
+        main.extend(media_version(entry, icon)?);
+    }
     let (flavor, label, candidate) = if let Some(prefix) = default.strip_suffix("linux-lts.conf") {
         ("linux", "Standard kernel", format!("{prefix}linux.conf"))
     } else if let Some(prefix) = default.strip_suffix("linux.conf") {
@@ -229,6 +297,17 @@ fn menus(
 ///
 /// Fails when the material is incomplete or a file cannot be written.
 pub fn render(boot: &Path, restore_pending: bool) -> Result<()> {
+    // The menu service writes the same files whenever a loader entry changes.
+    for _ in 0..4 {
+        if write(boot, restore_pending).is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    write(boot, restore_pending)
+}
+
+fn write(boot: &Path, restore_pending: bool) -> Result<()> {
     let mut contents = material(boot, restore_pending)?;
     let directory = files::directory(&boot.join("EFI/enzimos"), Some(0))?;
     let mode = files::public_file_mode(&directory)?;
@@ -268,7 +347,7 @@ mod tests {
 
     #[test]
     fn refind_excludes_duplicate_loaders_only_from_the_enzimos_esp() {
-        let material = menus("linux.conf", |_| Ok(true)).unwrap();
+        let material = menus("linux.conf", None, false, |_| Ok(true)).unwrap();
         let menu = std::str::from_utf8(&material["refind.conf"]).unwrap();
         assert!(menu.contains("timeout 1\nscreensaver -1\n"));
         assert!(menu.contains("scanfor manual,internal,external,optical"));

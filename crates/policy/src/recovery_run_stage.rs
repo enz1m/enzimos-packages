@@ -14,7 +14,19 @@ use enzimos_platform::{Error, Result, files, require};
 use serde_json::{Value, json as value};
 use std::{path::Path, time::Duration};
 pub(crate) const INIT: &str = "/usr/lib/enzimos-native/enzimos-recovery-run-init";
+/// Whether the live root is on an encrypted container.
+pub(crate) fn root_encrypted(guard: &Guard) -> Result<bool> {
+    Ok(!luks_ancestors(guard)?.is_empty())
+}
 pub(crate) fn luks_uuid(guard: &Guard) -> Result<String> {
+    let mut found = luks_ancestors(guard)?;
+    require(
+        found.len() == 1,
+        "unique LUKS container of live root required",
+    )?;
+    Ok(found.remove(0))
+}
+fn luks_ancestors(guard: &Guard) -> Result<Vec<String>> {
     guard.recheck()?;
     let source = operation::query(
         "/usr/bin/findmnt",
@@ -52,12 +64,8 @@ pub(crate) fn luks_uuid(guard: &Guard) -> Result<String> {
             found.push(identity::uuid(fields[1])?.to_owned());
         }
     }
-    require(
-        found.len() == 1,
-        "unique LUKS container of live root required",
-    )?;
     guard.recheck()?;
-    Ok(found.remove(0))
+    Ok(found)
 }
 fn text(volume: &Volume, path: &str) -> Result<String> {
     let file = volume.artifact(Path::new(path), boot_entries::MAX_TEXT as u64)?;

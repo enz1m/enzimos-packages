@@ -160,7 +160,7 @@ fn listed_paths(listing: &str) -> Vec<String> {
 
 /// Nested subvolumes deepest first, or `None` when any is not the root's own
 /// Snapper snapshot tree and deletion must not proceed.
-fn nested_subvolumes(top: &Path, id: &str) -> Result<Option<Vec<Value>>> {
+pub(super) fn nested_subvolumes(top: &Path, id: &str) -> Result<Option<Vec<Value>>> {
     let mut pending = vec![id.to_owned()];
     let mut found = Vec::new();
     while let Some(path) = pending.pop() {
@@ -188,6 +188,32 @@ fn nested_subvolumes(top: &Path, id: &str) -> Result<Option<Vec<Value>>> {
     }
     found.sort_by_key(|row| std::cmp::Reverse(row["path"].as_str().map_or(0, str::len)));
     Ok(Some(found))
+}
+
+/// Delete the root `id` with its own nested subvolumes, each by its observed identity.
+pub(super) fn destroy_root(
+    top: &Path,
+    id: &str,
+    root: &Value,
+    nested: &[Value],
+    lock: &files::Lock,
+) -> Result<()> {
+    unmounted(top, id)?;
+    let parent = files::directory(top, Some(0))?;
+    for nested in nested {
+        let path = json::string(&nested["path"])?;
+        require(snapper_member(id, path), "unexpected nested subvolume")?;
+        if top.join(path).exists() {
+            let child = files::directory(&top.join(path), Some(0))?;
+            lock.recheck()?;
+            crate::subvolume::destroy_nested_original(parent.as_fd(), child.as_fd(), nested)?;
+        }
+    }
+    if let Some(original) = retention::optional_directory(&parent, id)? {
+        lock.recheck()?;
+        crate::subvolume::destroy_writable_original(parent.as_fd(), original.as_fd(), root)?;
+    }
+    Ok(())
 }
 
 pub(super) fn retire_root(state: &State, receipt: &mut Value, lock: &files::Lock) -> Result<()> {
@@ -234,32 +260,8 @@ pub(super) fn retire_root(state: &State, receipt: &mut Value, lock: &files::Lock
             "retiring restored root is running",
         )?;
         let mut top = storage_runtime::TopMount::open(&guard)?;
-        let result = (|| {
-            unmounted(top.path(), &id)?;
-            let parent = files::directory(top.path(), Some(0))?;
-            for nested in receipt["nested"].as_array().into_iter().flatten() {
-                let path = json::string(&nested["path"])?;
-                require(snapper_member(&id, path), "unexpected nested subvolume")?;
-                if top.path().join(path).exists() {
-                    let child = files::directory(&top.path().join(path), Some(0))?;
-                    lock.recheck()?;
-                    crate::subvolume::destroy_nested_original(
-                        parent.as_fd(),
-                        child.as_fd(),
-                        nested,
-                    )?;
-                }
-            }
-            if let Some(root) = retention::optional_directory(&parent, &id)? {
-                lock.recheck()?;
-                crate::subvolume::destroy_writable_original(
-                    parent.as_fd(),
-                    root.as_fd(),
-                    &receipt["root"],
-                )?;
-            }
-            Ok::<_, Error>(())
-        })();
+        let nested = receipt["nested"].as_array().map_or(&[][..], Vec::as_slice);
+        let result = destroy_root(top.path(), &id, &receipt["root"], nested, lock);
         top.close()?;
         result?;
         receipt["phase"] = value!("root-removed");

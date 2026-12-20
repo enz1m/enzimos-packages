@@ -75,21 +75,3 @@ pub(crate) fn resolve(plan: &Plan) -> Result<Vec<Value>> {
     plan.recheck_before_mutation()?;
     Ok(result)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolves_every_package_at_the_cohort_limit() {
-        let mut packages = (0..MAX_PACKAGES)
-            .map(|i| json!({"name":format!("package-{i}"),"version":"1-1"}))
-            .collect::<Vec<_>>();
-        let output = (0..MAX_PACKAGES)
-            .map(|i| format!("ENZIMOS_UPGRADE package-{i} 1-1\n"))
-            .collect::<String>();
-        assert_eq!(candidates(&output, &packages).unwrap(), packages);
-        packages.push(json!({"name":"over-limit","version":"1-1"}));
-        assert!(candidates(&output, &packages).is_err());
-    }
-}

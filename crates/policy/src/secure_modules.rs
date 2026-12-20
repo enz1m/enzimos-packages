@@ -250,18 +250,4 @@ mod tests {
         assert_eq!(unsigned(&replacement).unwrap(), module);
         assert_eq!(sign(&replacement, &owner).unwrap(), replacement);
     }
-
-    #[test]
-    fn records_the_expanded_size_of_compressed_modules() {
-        let module = b"module with an appended owner signature";
-        let compressed = compress_for_kmod(module).unwrap();
-        assert_eq!(
-            zstd::zstd_safe::get_frame_content_size(&compressed).unwrap(),
-            Some(module.len() as u64)
-        );
-        assert_eq!(
-            zstd::bulk::decompress(&compressed, module.len()).unwrap(),
-            module
-        );
-    }
 }

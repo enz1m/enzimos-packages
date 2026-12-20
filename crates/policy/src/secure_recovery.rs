@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT
-//! Owner-signed recovery entries for systemd-boot.
+//! Recovery entries: owner-signed for systemd-boot, and the BIOS menu's copy.
 //!
 //! Shim refusal can change PCR 7. Publish only owner-signed recovery UKIs,
 //! which require the disk passphrase or recovery key.
-use crate::{boot_entries, boot_volume::Volume, operation, secure_boot, signed_entry};
+use crate::{
+    boot_entries, boot_options, boot_volume::Volume, limine_default, operation, secure_boot,
+    signed_entry,
+};
 use enzimos_platform::{Error, Result, files, require};
 use serde_json::{Value, json as value};
 use std::{collections::BTreeMap, path::Path, time::Duration};
@@ -12,6 +15,7 @@ use std::{collections::BTreeMap, path::Path, time::Duration};
 pub const ENVIRONMENT_ENTRY: &str = "enzimos-recovery-env.conf";
 /// Command-line recovery of the installed system.
 pub const CONSOLE_ENTRY: &str = "enzimos-recovery-console.conf";
+pub(crate) const ENVIRONMENT_TITLE: &str = "enzimOS Recovery";
 pub(crate) const ENVIRONMENT_BACKUP: &str = "enzimos-recovery-env-previous.conf";
 const ENVIRONMENT: &str = "enzimos/recovery-env";
 pub(crate) const ENVIRONMENT_DIRECTORIES: [&str; 3] = [
@@ -51,7 +55,7 @@ fn environment_source(directory: &str, digests: Option<(&str, &str)>) -> Result<
         options.push_str(&format!(" {BASE_MARKER}{base} {USR_MARKER}{usr}"));
     }
     Ok(format!(
-        "title enzimOS Recovery\nlinux /{directory}/vmlinuz\ninitrd /{directory}/initrd.img\noptions {options}\n"
+        "title {ENVIRONMENT_TITLE}\nlinux /{directory}/vmlinuz\ninitrd /{directory}/initrd.img\noptions {options}\n"
     ))
 }
 const ENVIRONMENT_OPTIONS: &str = "rd.systemd.wants=enzimos-recovery-env-root.service rd.systemd.gpt_auto=no systemd.firstboot=no quiet splash plymouth.ignore-serial-consoles loglevel=3 rd.systemd.show_status=error systemd.show_status=error vt.global_cursor_default=0";
@@ -257,6 +261,92 @@ fn replace_environment(
     Ok(changed)
 }
 
+/// The BIOS menu `body` with the recovery environment of the loader entry `entry`.
+/// Limine does not report its boot partition, so the options name it.
+fn environment_menu(body: &str, entry: &str, partition: &str) -> Result<String> {
+    let directory = environment_directory(entry)?;
+    let fields = boot_entries::fields(entry, false)?;
+    let text = format!(
+        "/{ENVIRONMENT_TITLE}\n    protocol: linux\n    path: boot():/{directory}/vmlinuz\n    module_path: boot():/{directory}/initrd.img\n    cmdline: {} enzimos.recovery_env=PARTUUID={partition}\n",
+        fields["options"]
+    );
+    let menu = boot_entries::menu(body)?;
+    let mut next = menu.header;
+    let mut found = false;
+    for entry in menu.entries {
+        if entry.title == ENVIRONMENT_TITLE {
+            found = true;
+            next.push_str(&text);
+        } else {
+            next.push_str(&entry.text);
+        }
+    }
+    if !found {
+        if !next.ends_with('\n') {
+            next.push('\n');
+        }
+        next.push_str(&text);
+    }
+    boot_entries::menu(&next)?;
+    Ok(next)
+}
+
+/// Whether the menu's default entry starts the running system. An unfinished update or
+/// restore selects another root and compares the menu with its own copy.
+fn starts_running_system(menu: &boot_entries::Menu, running: &str) -> bool {
+    boot_entries::fields(&menu.entries[menu.selected - 1].text, true)
+        .ok()
+        .and_then(|fields| fields.get("cmdline").cloned())
+        .and_then(|options| boot_options::subvolume_from_options(&options).ok())
+        .is_some_and(|root| {
+            boot_options::subvolume_from_options(running).is_ok_and(|other| other == root)
+        })
+}
+
+/// Bring the BIOS menu in line with the published recovery entry.
+fn publish_environment_menu(volume: &Volume, lock: &files::Lock, entry: &str) -> Result<bool> {
+    // The first recovery image is retried against the menu it started with.
+    if Path::new(operation::CONTROL)
+        .join("recovery-image-pending")
+        .try_exists()?
+    {
+        return Ok(false);
+    }
+    let read = || {
+        volume
+            .read_optional_config(Path::new(limine_default::MENU), boot_entries::MAX_TEXT)?
+            .map(|body| {
+                String::from_utf8(body).map_err(|_| Error("Limine configuration encoding".into()))
+            })
+            .transpose()
+    };
+    let bios = !Path::new("/sys/firmware/efi").is_dir();
+    if bios {
+        limine_default::recover(volume, lock)?;
+    }
+    let Some(body) = read()? else {
+        return Ok(false);
+    };
+    let menu = boot_entries::menu(&body)?;
+    if !bios
+        && !menu
+            .entries
+            .iter()
+            .any(|entry| entry.title == ENVIRONMENT_TITLE)
+    {
+        return Ok(false);
+    }
+    let running = files::read_kernel(Path::new("/proc/cmdline"), 65536)?;
+    let running =
+        std::str::from_utf8(&running).map_err(|_| Error("kernel options encoding".into()))?;
+    if !starts_running_system(&menu, running) {
+        return Ok(false);
+    }
+    let next = environment_menu(&body, entry, &volume.partition()?)?;
+    limine_default::replace(volume, &body, &next, lock)?;
+    Ok(body != next)
+}
+
 fn retire(volume: &Volume, entries: &mut BTreeMap<String, String>, name: &str) -> Result<bool> {
     if entries.remove(name).is_none() {
         return Ok(false);
@@ -331,6 +421,9 @@ pub fn publish_entries(slot: Option<&str>) -> Result<Value> {
         };
         if replace_environment(&volume, &lock, &mut entries, text, owner_signed)? {
             changed.push(value!({"entry":ENVIRONMENT_ENTRY,"action":"published"}));
+        }
+        if publish_environment_menu(&volume, &lock, &entries[ENVIRONMENT_ENTRY])? {
+            changed.push(value!({"entry":limine_default::MENU,"action":"published"}));
         }
     } else {
         require(
@@ -438,6 +531,33 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn bios_menu_lists_one_recovery_environment_and_keeps_its_default() {
+        let menu = "timeout: 3\ndefault_entry: 1\n/enzimOS linux\n    protocol: linux\n    path: boot():/vmlinuz-linux\n    cmdline: root=UUID=1 rootflags=subvol=enzimos-root\n";
+        let partition = "11111111-2222-4333-8444-555555555555";
+        let publish = |menu: &str, slot| {
+            let entry = environment_source(ENVIRONMENT_DIRECTORIES[slot], None).unwrap();
+            environment_menu(menu, &entry, partition).unwrap()
+        };
+        let first = publish(menu, 1);
+        assert!(first.starts_with(menu));
+        let second = boot_entries::menu(&publish(&first, 2)).unwrap();
+        assert_eq!((second.selected, second.entries.len()), (1, 2));
+        let fields = boot_entries::fields(&second.entries[1].text, true).unwrap();
+        assert_eq!(fields["path"], "boot():/enzimos/recovery-env-b/vmlinuz");
+        let options = &fields["cmdline"];
+        assert!(options.contains(".slot=b "));
+        assert!(options.ends_with(&format!(" enzimos.recovery_env=PARTUUID={partition}")));
+        assert!(starts_running_system(
+            &second,
+            "rootflags=subvol=enzimos-root quiet"
+        ));
+        assert!(!starts_running_system(
+            &second,
+            "rootflags=subvol=restored-1 quiet"
+        ));
     }
 
     #[test]

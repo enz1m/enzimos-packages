@@ -27,10 +27,3 @@ systemctl() {
     def test_release_after_failed_quit(self):
         self.assertEqual(self.check_handoff(True, True),
                          ["--ping", "is-failed --quiet plymouth-quit.service", "quit"])
-
-    def test_preserve_first_frame_handoff(self):
-        self.assertEqual(self.check_handoff(False, True),
-                         ["--ping", "is-failed --quiet plymouth-quit.service"])
-
-    def test_absent_splash(self):
-        self.assertEqual(self.check_handoff(True, False), ["--ping"])

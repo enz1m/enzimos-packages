@@ -183,6 +183,7 @@ pub mod recovery_image;
 pub mod recovery_image_build;
 pub mod recovery_image_publish;
 pub mod recovery_journal;
+pub use enzimos_recovery_key as recovery_key;
 pub mod recovery_lineage;
 mod recovery_mounts;
 pub mod recovery_plan;
@@ -434,6 +435,7 @@ pub mod desktop_gaming_check;
 pub mod desktop_setup;
 pub mod login_appearance;
 mod login_image;
+pub mod login_sharing;
 pub mod user_switch_policy;
 
 pub mod boot_inventory_legacy;

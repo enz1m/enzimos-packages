@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Passphrases stay in zeroed RAM and travel only over the bounded child's stdin.
-use crate::{operation, recovery_bootstrap, recovery_devices::Block};
+use crate::{operation, recovery_bootstrap, recovery_devices::Block, recovery_key};
 use enzimos_platform::{Error, Result, process, require};
 use std::{
     fs::File,
@@ -103,17 +103,20 @@ pub(crate) fn open(source: &Block, filesystem: &str) -> Result<(Block, Zeroizing
         matches!(std::fs::symlink_metadata("/dev/mapper/enzimos-recover"),Err(e) if e.kind() == std::io::ErrorKind::NotFound),
         "existing recovery mapper cannot be adopted",
     )?;
-    let secret = console_password()?;
-    let result = process::recovery_cryptsetup(
-        &["open", "--key-file", "-", "@fd:0", MAPPER],
-        &secret,
-        Duration::from_secs(120),
-        &[source.file.as_fd()],
-    )?;
-    require(
-        result.status.success(),
-        "recovery passphrase unlock refused",
-    )?;
+    let mut opened = None;
+    for candidate in recovery_key::candidates(&console_password()?) {
+        let result = process::recovery_cryptsetup(
+            &["open", "--key-file", "-", "@fd:0", MAPPER],
+            &candidate,
+            Duration::from_secs(120),
+            &[source.file.as_fd()],
+        )?;
+        if result.status.success() {
+            opened = Some(candidate);
+            break;
+        }
+    }
+    let secret = opened.ok_or_else(|| Error("recovery passphrase unlock refused".into()))?;
     source.recheck()?;
     let path = std::fs::canonicalize("/dev/mapper/enzimos-recover")?;
     require(

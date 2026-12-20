@@ -211,6 +211,15 @@ pub(crate) fn archive_retried_input(id: &str, manifest: &Value) -> Result<()> {
 /// Fails when `options` contains a recovery marker, a package transaction is running, or
 /// publication fails.
 pub fn publish_locked(options: &str, lock: &files::Lock) -> Result<Value> {
+    publish(options, lock, &mut || Ok(()))
+}
+
+/// Calls `begin` after every check, right before the first durable write.
+pub(crate) fn publish(
+    options: &str,
+    lock: &files::Lock,
+    begin: &mut dyn FnMut() -> Result<()>,
+) -> Result<Value> {
     require(
         crate::boot_management::observe()? != crate::boot_management::Management::Depthcharge,
         "EFI recovery image publication is unavailable with depthcharge boot management",
@@ -290,6 +299,7 @@ pub fn publish_locked(options: &str, lock: &files::Lock) -> Result<Value> {
     idle.recheck()?;
     input.recheck()?;
     volume.recheck()?;
+    begin()?;
     publications.save(&id, publication.clone(), None, lock)?;
     idle.publication_checkpoint(&id, None, Some(&publication))?;
     registry.save(&id, record.clone(), None, lock)?;
@@ -340,8 +350,7 @@ pub fn publish_locked(options: &str, lock: &files::Lock) -> Result<Value> {
             && text(&volume, "limine/limine.conf")? == bios,
         "boot metadata changed during image creation",
     )?;
-    let (uefi, addition) = images::entry_texts(&id, &options)?;
-    let uefi = signed_entry::wrap_locked(&uefi, lock)?;
+    let uefi = signed_entry::wrap_locked(&images::entry_text(&id, &options)?, lock)?;
     idle.recheck()?;
     publications.unchanged()?;
     volume.writable()?;
@@ -355,24 +364,11 @@ pub fn publish_locked(options: &str, lock: &files::Lock) -> Result<Value> {
     idle.recheck()?;
     publications.unchanged()?;
     volume.writable()?;
+    images::verify_published(&record)?;
     require(
         text(&volume, "limine/limine.conf")? == bios
             && text(&volume, "loader/loader.conf")? == defaults,
-        "image loader baseline changed",
-    )?;
-    let next = format!("{}\n{addition}", bios.trim_end());
-    boot_entries::menu(&next)?;
-    files::atomic(
-        &volume.path(Path::new("limine/limine.conf"))?,
-        next.as_bytes(),
-        public_mode,
-        Some(0),
-        true,
-    )?;
-    images::verify_published(&record)?;
-    require(
-        text(&volume, "loader/loader.conf")? == defaults,
-        "image publication changed default",
+        "boot menu or default changed during image publication",
     )?;
     idle.recheck()?;
     publications.unchanged()?;

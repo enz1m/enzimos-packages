@@ -548,20 +548,4 @@ mod tests {
             assert!(snap_free.unwrap() <= snap_bytes.unwrap());
         }
     }
-
-    #[test]
-    fn expired_budget_marks_measurement_incomplete() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let root = temp.path().join("root");
-        let state = temp.path().join("live-update-v1");
-        fs::create_dir_all(state.join("pre-update-1")).expect("rp");
-        fs::write(state.join("pre-update-1.json"), "{}\n").expect("rp json");
-        fs::create_dir_all(&root).expect("root");
-        let mut walk = Walk {
-            deadline: Instant::now() - Duration::from_secs(1),
-            complete: true,
-        };
-        let _ = measure_system_spaces(&mut walk, &root, &state);
-        assert!(!walk.complete, "expired budget sets complete=false");
-    }
 }

@@ -151,6 +151,7 @@ pub fn call(
         | "Query"
         | "LightBar"
         | "InspectBackgroundBroker"
+        | "LoginSharing"
         | "BackupSetupControl"
         | "BackupRecoveryExport"
         | "BackupRecoveryConfirm"
@@ -382,8 +383,13 @@ pub fn public_failure(e: &Error) -> &'static str {
         "update-efi-space-insufficient",
         "update-restart-required",
         "disk-unlock-unavailable",
+        "disk-unlock-other-version",
         "invalid-disk-unlock-input",
         "disk-passphrase-refused",
+        "disk-secret-refused",
+        "disk-passphrase-incomplete",
+        "recovery-key-refused",
+        "recovery-key-incomplete",
         "disk-tpm-removal-incomplete",
         "disk-tpm-enrollment-incomplete",
         "disk-tpm-key-unsupported",
@@ -393,7 +399,9 @@ pub fn public_failure(e: &Error) -> &'static str {
         "light-bar-invalid",
         "light-bar-unavailable",
         "light-bar-write-failed",
-        "login-appearance-public-consent-required",
+        "login-appearance-private",
+        "login-appearance-superseded",
+        "account-unavailable",
         "login-image-invalid",
         "login-image-input-refused",
         "login-scene-untrusted",
