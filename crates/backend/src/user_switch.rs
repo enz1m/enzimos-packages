@@ -419,6 +419,22 @@ impl Provider {
                     policy::local(&fresh, self.greeter, "greeter", None, None)?;
                 }
                 if self.active(row).await? {
+                    if target_id.is_some()
+                        && POOL.contains(&caller.vt)
+                        && let Ok(proxy) = self
+                            .proxy(
+                                true,
+                                "/org/freedesktop/systemd1",
+                                "org.freedesktop.systemd1.Manager",
+                            )
+                            .await
+                    {
+                        let _ = bounded(proxy.call::<_, _, OwnedObjectPath>(
+                            "StopUnit",
+                            &(format!("enzimos-greetd@{}.service", caller.vt), "replace"),
+                        ))
+                        .await;
+                    }
                     return Ok(());
                 }
             }

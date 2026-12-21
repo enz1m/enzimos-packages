@@ -4,7 +4,7 @@ use std::{
     process::Stdio,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -20,7 +20,11 @@ struct State {
     active: Arc<AtomicBool>,
     activated: Arc<AtomicUsize>,
     started: Arc<AtomicUsize>,
+    stopped: Arc<AtomicUsize>,
     hold: Arc<AtomicBool>,
+    caller_is_greeter: Arc<AtomicBool>,
+    greeter_vt: Arc<AtomicU32>,
+    greeter_primary_service: Arc<AtomicBool>,
 }
 struct Login(State);
 #[zbus::interface(name = "org.freedesktop.login1.Manager")]
@@ -28,7 +32,11 @@ impl Login {
     #[zbus(name = "GetSessionByPID")]
     fn by_pid(&self, pid: u32) -> OwnedObjectPath {
         assert_eq!(pid, std::process::id());
-        CALLER.try_into().unwrap()
+        if self.0.caller_is_greeter.load(Ordering::SeqCst) {
+            GREETER.try_into().unwrap()
+        } else {
+            CALLER.try_into().unwrap()
+        }
     }
     #[zbus(name = "GetSession")]
     fn by_id(&self, id: &str) -> zbus::fdo::Result<OwnedObjectPath> {
@@ -72,8 +80,15 @@ impl FakeSession {
     }
     #[zbus(property)]
     fn user(&self) -> (u32, OwnedObjectPath) {
+        let uid = if self.0.caller_is_greeter.load(Ordering::SeqCst) {
+            if self.1 { self.0.uid } else { 1001 }
+        } else if self.1 {
+            900
+        } else {
+            self.0.uid
+        };
         (
-            if self.1 { 900 } else { self.0.uid },
+            uid,
             "/org/freedesktop/login1/user/test".try_into().unwrap(),
         )
     }
@@ -94,11 +109,19 @@ impl FakeSession {
     }
     #[zbus(property)]
     fn service(&self) -> &str {
-        "greetd"
+        if self.1 && self.0.greeter_primary_service.load(Ordering::SeqCst) {
+            "enzimos-greeter"
+        } else {
+            "greetd"
+        }
     }
     #[zbus(property, name = "VTNr")]
     fn vt(&self) -> u32 {
-        if self.1 { 4 } else { 3 }
+        if self.1 {
+            self.0.greeter_vt.load(Ordering::SeqCst)
+        } else {
+            3
+        }
     }
     #[zbus(property)]
     fn active(&self) -> bool {
@@ -114,12 +137,11 @@ impl FakeSession {
     }
     #[zbus(name = "Activate")]
     async fn activate(&self) {
-        assert!(self.1);
         self.0.activated.fetch_add(1, Ordering::SeqCst);
         while self.0.hold.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        self.0.active.store(true, Ordering::SeqCst);
+        self.0.active.store(self.1, Ordering::SeqCst);
     }
 }
 struct Seat(State);
@@ -155,6 +177,13 @@ impl Systemd {
         self.0.visible.store(true, Ordering::SeqCst);
         self.0.active.store(true, Ordering::SeqCst);
         "/org/freedesktop/systemd1/job/1".try_into().unwrap()
+    }
+    #[zbus(name = "StopUnit")]
+    fn stop(&self, unit: &str, mode: &str) -> OwnedObjectPath {
+        assert_eq!(unit, "enzimos-greetd@4.service");
+        assert_eq!(mode, "replace");
+        self.0.stopped.fetch_add(1, Ordering::SeqCst);
+        "/org/freedesktop/systemd1/job/2".try_into().unwrap()
     }
 }
 struct Unit;
@@ -210,7 +239,11 @@ async fn actual_private_bus_switch_start_refusal_and_provider_revocation() {
         active: Arc::new(AtomicBool::new(false)),
         activated: Arc::new(AtomicUsize::new(0)),
         started: Arc::new(AtomicUsize::new(0)),
+        stopped: Arc::new(AtomicUsize::new(0)),
         hold: Arc::new(AtomicBool::new(false)),
+        caller_is_greeter: Arc::new(AtomicBool::new(false)),
+        greeter_vt: Arc::new(AtomicU32::new(4)),
+        greeter_primary_service: Arc::new(AtomicBool::new(false)),
     };
     let login = Builder::address(address.as_str())
         .unwrap()
@@ -249,7 +282,7 @@ async fn actual_private_bus_switch_start_refusal_and_provider_revocation() {
         .await
         .unwrap();
     let sender = client.unique_name().unwrap().to_string();
-    let provider = Provider::observe(server, 900).await.unwrap();
+    let provider = Provider::observe(server.clone(), 900).await.unwrap();
     state.locked.store(false, Ordering::SeqCst);
     assert!(provider.switch(&sender, None).await.is_err());
     assert_eq!(state.activated.load(Ordering::SeqCst), 0);
@@ -341,6 +374,38 @@ async fn actual_private_bus_switch_start_refusal_and_provider_revocation() {
     assert_eq!(state.activated.load(Ordering::SeqCst), count);
     task.abort();
     let _ = task.await;
+
+    // Pool greeter returning to an existing locked session stops its temporary greetd unit.
+    state.caller_is_greeter.store(true, Ordering::SeqCst);
+    state.active.store(true, Ordering::SeqCst);
+    state.locked.store(true, Ordering::SeqCst);
+    state.greeter_vt.store(4, Ordering::SeqCst);
+    state.greeter_primary_service.store(false, Ordering::SeqCst);
+    let greeter_provider = Provider::observe(server.clone(), state.uid).await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        greeter_provider.switch(&sender, Some("c1")),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(state.stopped.load(Ordering::SeqCst), 1);
+
+    // Primary VT1 greeter with service=enzimos-greeter can activate an existing session without stopping a pool unit.
+    state.active.store(true, Ordering::SeqCst);
+    state.greeter_vt.store(1, Ordering::SeqCst);
+    state.greeter_primary_service.store(true, Ordering::SeqCst);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        greeter_provider.switch(&sender, Some("c1")),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(state.stopped.load(Ordering::SeqCst), 1);
+    state.caller_is_greeter.store(false, Ordering::SeqCst);
+    state.greeter_vt.store(4, Ordering::SeqCst);
+    state.greeter_primary_service.store(false, Ordering::SeqCst);
     login.release_name(LOGIN).await.unwrap();
     assert!(provider.switch(&sender, None).await.is_err());
     assert_eq!(state.started.load(Ordering::SeqCst), 1);

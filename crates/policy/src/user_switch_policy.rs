@@ -52,7 +52,9 @@ pub fn local(
         "Not authorized",
     )?;
     require(
-        !s.id.is_empty() && s.vt > 0 && (kind != "greeter" || s.service == "greetd"),
+        !s.id.is_empty()
+            && s.vt > 0
+            && (kind != "greeter" || matches!(s.service.as_str(), "greetd" | "enzimos-greeter")),
         "Not authorized",
     )?;
     require(active.is_none_or(|v| s.active == v), "Not authorized")?;
@@ -81,7 +83,10 @@ pub fn choose(
 ) -> Result<Choice> {
     require(sessions.len() <= 128, "Unavailable")?;
     for (i, row) in sessions.iter().enumerate() {
-        if row.uid == greeter && row.kind == "greeter" && POOL.contains(&row.vt) {
+        if row.uid == greeter
+            && row.kind == "greeter"
+            && (row.vt == 1 || POOL.contains(&row.vt))
+        {
             local(row, greeter, "greeter", None, None)?;
             if !sessions.iter().any(|s| s.vt == row.vt && s.kind == "user") {
                 return Ok(Choice::Activate(i));
@@ -142,5 +147,42 @@ mod tests {
         s.locked = true;
         s.seat = "seat1".into();
         assert!(local(&s, 1000, "user", None, None).is_err());
+    }
+    #[test]
+    fn accept_primary_greeter_service_and_reuse_idle_vt1_greeter() {
+        let mut greeter = row();
+        greeter.id = "g1".into();
+        greeter.path = "/session/g1".into();
+        greeter.uid = 900;
+        greeter.kind = "greeter".into();
+        greeter.service = "enzimos-greeter".into();
+        greeter.vt = 1;
+        greeter.locked = false;
+
+        let mut target = row();
+        target.id = "u1".into();
+        target.path = "/session/u1".into();
+        target.vt = 3;
+        target.active = false;
+        target.locked = true;
+
+        assert!(existing(&greeter, &target, 900).is_ok());
+
+        let mut bad_service = greeter.clone();
+        bad_service.service = "other".into();
+        assert!(existing(&bad_service, &target, 900).is_err());
+
+        let states = std::collections::BTreeMap::from([(3, "inactive".into())]);
+        assert_eq!(
+            choose(&[greeter.clone(), target.clone()], &states, 900).unwrap(),
+            Choice::Activate(0)
+        );
+
+        let mut user_on_vt1 = target;
+        user_on_vt1.vt = 1;
+        assert_eq!(
+            choose(&[greeter, user_on_vt1], &states, 900).unwrap(),
+            Choice::Start(3)
+        );
     }
 }
