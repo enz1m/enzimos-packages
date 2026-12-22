@@ -25,19 +25,28 @@ fn efi(name: &str) -> Result<Vec<u8>> {
     files::read_kernel(&path, 8192)
 }
 
-fn measured_boot() -> Result<bool> {
-    if !secure_boot::enforcing_shim()?
-        || secure_boot::mode()?.as_deref() != Some("shim-mok-uki")
-        || !std::fs::symlink_metadata("/dev/tpmrm0").is_ok_and(|metadata| {
-            use std::os::unix::fs::FileTypeExt;
-            metadata.file_type().is_char_device()
-        })
-    {
-        return Ok(false);
+/// Why this boot cannot enroll the TPM, as a code for [`status`].
+fn unmeasured_boot() -> Result<Option<&'static str>> {
+    if !std::fs::symlink_metadata("/dev/tpmrm0").is_ok_and(|metadata| {
+        use std::os::unix::fs::FileTypeExt;
+        metadata.file_type().is_char_device()
+    }) {
+        return Ok(Some("no-tpm"));
+    }
+    if secure_boot::mode()?.as_deref() != Some("shim-mok-uki") {
+        return Ok(Some("signing-not-set-up"));
+    }
+    if !secure_boot::enforcing_shim()? {
+        return Ok(Some("secure-boot-off"));
     }
     let lockdown = files::read_kernel(Path::new("/sys/kernel/security/lockdown"), 256)?;
-    Ok(std::str::from_utf8(&lockdown)
-        .is_ok_and(|mode| mode.contains("[integrity]") || mode.contains("[confidentiality]")))
+    let locked = std::str::from_utf8(&lockdown)
+        .is_ok_and(|mode| mode.contains("[integrity]") || mode.contains("[confidentiality]"));
+    Ok((!locked).then_some("secure-boot-off"))
+}
+
+fn measured_boot() -> Result<bool> {
+    Ok(unmeasured_boot()?.is_none())
 }
 
 fn current_uki(guard: &Guard) -> Result<signed_entry::Verification> {
@@ -305,28 +314,34 @@ fn tpm_only_boot() -> Result<()> {
     )
 }
 
-/// Report whether the current installed boot supports TPM enrollment and its selected mode.
+/// Report whether the root is encrypted, whether this boot supports TPM enrollment, and the
+/// selected mode or the `reason` enrollment is unavailable.
 ///
 /// # Errors
 ///
 /// Fails when the installed root or its LUKS2 metadata cannot be observed.
 pub fn status() -> Result<Value> {
-    if !measured_boot()? {
-        return Ok(value!({"available":false}));
-    }
     let guard = Guard::observe()?;
+    if !recovery_run_stage::root_encrypted(&guard)? {
+        return Ok(value!({"available":false,"encrypted":false}));
+    }
+    let unavailable =
+        |reason: &str| Ok(value!({"available":false,"encrypted":true,"reason":reason}));
+    if let Some(reason) = unmeasured_boot()? {
+        return unavailable(reason);
+    }
     if current_uki(&guard).is_err() {
-        return Ok(value!({"available":false}));
+        return unavailable("boot-entry");
     }
     let uuid = recovery_run_stage::luks_uuid(&guard)?;
     let block = Block::by_mounted_luks_uuid(&uuid)?;
     let header = header(&block)?;
     guard.recheck()?;
     if require_recovery(&header).is_err() {
-        return Ok(value!({"available":false}));
+        return unavailable("no-recovery-key");
     }
     let mode = mode(&header)?;
-    Ok(value!({"available":true,"mode":mode,
+    Ok(value!({"available":true,"encrypted":true,"mode":mode,
         "passphrase_fallback":mode != "passphrase" && passphrase_fallback(&uuid)?}))
 }
 
