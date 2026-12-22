@@ -43,13 +43,18 @@ fn execute() -> enzimos_platform::Result<i32> {
         time::Duration,
     };
     let arguments = std::env::args_os().collect::<Vec<_>>();
-    let root_command = enzimos_system_backend::root_command::parse(&arguments)?;
+    let login_clean = arguments.len() == 2 && arguments[1] == "--login-appearance-clean";
+    let root_command = if login_clean {
+        None
+    } else {
+        enzimos_system_backend::root_command::parse(&arguments)?
+    };
     let backup = if root_command.is_some() {
         None
     } else {
         backup_mode(&arguments)?
     };
-    let metadata_migration = if backup.is_some() || root_command.is_some() {
+    let metadata_migration = if login_clean || backup.is_some() || root_command.is_some() {
         false
     } else {
         migration_mode(&arguments)?
@@ -87,6 +92,10 @@ fn execute() -> enzimos_platform::Result<i32> {
             && unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } == 0,
         "backend-service-confinement-unavailable",
     )?;
+    if login_clean {
+        enzimos_policy::login_sharing::clean()?;
+        return Ok(0);
+    }
     if let Some(command) = root_command {
         use std::io::Write;
         let result = enzimos_system_backend::root_command::execute(command)?;

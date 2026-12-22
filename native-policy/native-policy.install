@@ -24,7 +24,20 @@ _enzimos_unload_disabled_profiles() {
     _enzimos_step apparmor_parser --remove "/etc/apparmor.d/$name"
   done
 }
+# A missing record makes every account private, so create it only when the feature first arrives.
+_enzimos_start_login_sharing() {
+  local store=/var/lib/enzimos-login-appearance
+  _enzimos_step install -d -m 0755 "$store"
+  _enzimos_step install -d -m 0700 "$store/private"
+  [[ -e $store/private/accounts.json ]] ||
+    _enzimos_step install -m 0600 /dev/stdin "$store/private/accounts.json" <<< '{"accounts":{},"schema":1}'
+}
+pre_upgrade() {
+  [[ -e /usr/lib/systemd/system/enzimos-login-appearance.service ]] || _enzimos_start_login_sharing
+  return 0
+}
 post_install() {
+  _enzimos_start_login_sharing
   if [[ -d /var/lib/enzimos-control/live-update-v1 ]]; then
     post_upgrade "$1" "$1"
     return 0
@@ -61,6 +74,7 @@ post_upgrade() {
     _enzimos_step systemctl try-reload-or-restart apparmor.service
     _enzimos_unload_disabled_profiles
     _enzimos_step systemctl try-restart earlyoom.service
+    _enzimos_step systemctl --no-block start enzimos-login-appearance.path
     if systemctl is-enabled --quiet enzimos-memory-events.service; then
       _enzimos_step systemctl --no-block start enzimos-memory-events.service
     fi

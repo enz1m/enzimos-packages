@@ -238,7 +238,7 @@ impl<P: Provider> Api<P> {
             "admission":"one mutation worker; queries and status/cancel remain available; no internal queue",
             "ui_qualified":false,"runtime_qualified":false,
             "backup_setup":backup_setup_capability(self.setup.is_some() && self.provider.backup_supported()),
-            "login_appearance":{"method":"LoginAppearance(sh)->s","available":self.provider.login_appearance_supported(),"public_opt_in":true,"runtime_qualified":false,"ui_qualified":false},
+            "login_appearance":{"method":"LoginAppearance(sh)->s","sharing":"LoginSharing(s)->s","available":self.provider.login_appearance_supported(),"runtime_qualified":true,"ui_qualified":true},
             "backup_recovery":{"schema":1,"export":"BackupRecoveryExport(s)->sh","confirm":"BackupRecoveryConfirm(s)->s","runtime_qualified":false,"ui_qualified":false,"physical_copy_verified":false,"automatic_backup_enabled":false},
             "backup_remote_share":{"schema":1,"setup":"BackupRemoteShareSetup(sah)->s","control":"BackupRemoteShare(s)->s",
                 "actions":["test","remove"],"authorization":"dev.enzim.system.backup-setup","sealed_input_only":true,
@@ -492,6 +492,7 @@ impl<P: Provider> Api<P> {
             "BackupRemoteShare" | "BackupRemoteShareSetup" => self.remote_share(call).await,
             "DiskUnlock" => self.disk_unlock(call).await,
             "LoginAppearance" => self.appearance(call).await,
+            "LoginSharing" => self.sharing(call).await,
             "LightBar" => self.light_bar(call).await,
             _ => Err(Error("operation-unavailable".into())),
         }

@@ -3,7 +3,14 @@
 use enzimos_platform::{Error, Result, require};
 use flate2::{Compression, bufread::ZlibDecoder, write::ZlibEncoder};
 use std::io::{Read, Write};
-pub(crate) const LIMIT: usize = 3 * 1024 * 1024;
+pub(crate) const LIMIT: usize = 8 * 1024 * 1024;
+// The published document holds the image as base64 beside its bounded settings.
+const _: () = assert!(
+    LIMIT.div_ceil(3) * 4 + 65536 <= crate::login_appearance::PUBLIC_LIMIT,
+    "a published image exceeds what the greeter reads"
+);
+const MAX_WIDTH: usize = 2560;
+const MAX_HEIGHT: usize = 1440;
 fn crc(bytes: &[u8]) -> u32 {
     let mut sum = !0u32;
     for byte in bytes {
@@ -89,8 +96,8 @@ pub(crate) fn canonical(bytes: &[u8]) -> Result<Vec<u8>> {
     let height = u32::from_be_bytes(header[4..8].try_into().map_err(|_| bad())?) as usize;
     require(
         ended
-            && (1..=960).contains(&width)
-            && (1..=540).contains(&height)
+            && (1..=MAX_WIDTH).contains(&width)
+            && (1..=MAX_HEIGHT).contains(&height)
             && header[8] == 8
             && matches!(header[9], 2 | 6)
             && header[10..] == [0, 0, 0],
@@ -111,13 +118,21 @@ pub(crate) fn canonical(bytes: &[u8]) -> Result<Vec<u8>> {
             && pixels.chunks_exact(stride).all(|row| row[0] <= 4),
         "login-image-invalid",
     )?;
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
-    encoder.write_all(&pixels)?;
-    let encoded = encoder.finish()?;
-    let mut result = b"\x89PNG\r\n\x1a\n".to_vec();
-    chunk(&mut result, *b"IHDR", header);
-    chunk(&mut result, *b"IDAT", &encoded);
-    chunk(&mut result, *b"IEND", &[]);
+    let encode_png = |level: Compression| -> Result<Vec<u8>> {
+        let mut encoder = ZlibEncoder::new(Vec::new(), level);
+        encoder.write_all(&pixels)?;
+        let encoded = encoder.finish()?;
+        let mut result = b"\x89PNG\r\n\x1a\n".to_vec();
+        chunk(&mut result, *b"IHDR", header);
+        chunk(&mut result, *b"IDAT", &encoded);
+        chunk(&mut result, *b"IEND", &[]);
+        Ok(result)
+    };
+    let mut result = encode_png(Compression::fast())?;
+    if result.len() > LIMIT {
+        result = encode_png(Compression::default())?;
+    }
+    require(result.len() <= LIMIT, "login-image-invalid")?;
     Ok(result)
 }
 
@@ -141,9 +156,14 @@ mod tests {
         let mut corrupt = png.clone();
         corrupt[20] ^= 1;
         assert!(canonical(&corrupt).is_err());
-        for (width, data) in [(961u32, compressed.as_slice()), (1, &[1, 2, 3][..])] {
+        for (width, height, data) in [
+            (MAX_WIDTH as u32 + 1, 1u32, compressed.as_slice()),
+            (1, MAX_HEIGHT as u32 + 1, compressed.as_slice()),
+            (1, 1, &[1, 2, 3][..]),
+        ] {
             let mut bad_header = header;
             bad_header[..4].copy_from_slice(&width.to_be_bytes());
+            bad_header[4..8].copy_from_slice(&height.to_be_bytes());
             let mut bad = b"\x89PNG\r\n\x1a\n".to_vec();
             chunk(&mut bad, *b"IHDR", &bad_header);
             chunk(&mut bad, *b"IDAT", data);

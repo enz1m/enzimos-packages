@@ -6,6 +6,8 @@ pkgdesc='D-Bus activation and authorization policy for the enzimOS System1 backe
 arch=('any')
 license=('MIT')
 depends=('enzimos-native-policy=@NATIVE_POLICY_VERSION@' 'enzimos-native-runtime=@RUST_RUNTIME_VERSION@' 'polkit' 'dbus-broker-units')
+# The desktop needs a service that owns each account's login wallpaper choice.
+provides=('enzimos-login-sharing=1')
 source=('policy.tar' 'LICENSE')
 sha256sums=('@POLICY_SHA256@' '@LICENSE_SHA256@')
 install=native-policy.install

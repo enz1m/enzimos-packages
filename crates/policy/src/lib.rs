@@ -433,6 +433,7 @@ pub mod desktop_gaming_check;
 pub mod desktop_setup;
 pub mod login_appearance;
 mod login_image;
+pub mod login_sharing;
 pub mod user_switch_policy;
 
 pub mod boot_inventory_legacy;

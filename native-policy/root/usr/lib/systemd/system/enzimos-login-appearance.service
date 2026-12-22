@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Remove login wallpapers without a current permission
+After=local-fs.target
+Before=greetd.service
+# Adding an account rewrites the list several times.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/enzimos-backend/enzimos-system-backend --login-appearance-clean
+TimeoutStartSec=10
+UMask=0077

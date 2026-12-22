@@ -151,6 +151,7 @@ pub fn call(
         | "Query"
         | "LightBar"
         | "InspectBackgroundBroker"
+        | "LoginSharing"
         | "BackupSetupControl"
         | "BackupRecoveryExport"
         | "BackupRecoveryConfirm"
@@ -393,7 +394,9 @@ pub fn public_failure(e: &Error) -> &'static str {
         "light-bar-invalid",
         "light-bar-unavailable",
         "light-bar-write-failed",
-        "login-appearance-public-consent-required",
+        "login-appearance-private",
+        "login-appearance-superseded",
+        "account-unavailable",
         "login-image-invalid",
         "login-image-input-refused",
         "login-scene-untrusted",
