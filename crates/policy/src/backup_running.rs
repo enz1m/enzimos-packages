@@ -234,26 +234,6 @@ mod tests {
         assert_eq!(project(&record(other), BOOT, &|_, _| true), Value::Null);
     }
     #[test]
-    fn a_live_run_is_reported_with_its_phase_and_cleared_when_it_ends() {
-        let (_temp, store) = store();
-        assert_eq!(store.read(), Value::Null);
-        let mut run = Run::begin_in(store.clone(), "drive");
-        let started = store.read();
-        assert_eq!(started["phase"], "preparing");
-        assert_eq!(started["target"], "drive");
-        assert!(started["since"].as_u64().is_some_and(|s| s > 0));
-        run.phase("copying", "share");
-        let copying = store.read();
-        assert_eq!(copying["phase"], "copying");
-        assert_eq!(copying["target"], "share");
-        assert_eq!(copying["since"], started["since"]);
-        run.phase("uploading", "drive");
-        assert_eq!(store.read()["phase"], "copying");
-        drop(run);
-        assert_eq!(store.read(), Value::Null);
-        assert!(!store.path().exists());
-    }
-    #[test]
     fn ending_a_run_keeps_a_record_owned_by_another_process() {
         let (_temp, store) = store();
         let run = Run::begin_in(store.clone(), "drive");

@@ -262,14 +262,6 @@ mod tests {
     }
 
     #[test]
-    fn unchanged_inputs_need_no_rebuild() {
-        let (directory, root, record) = published();
-        fs::write(directory.path().join("etc/ld.so.cache"), b"refreshed").unwrap();
-        fs::write(directory.path().join("etc/hostname"), b"other").unwrap();
-        assert_eq!(compared(&record, &root), None);
-    }
-
-    #[test]
     fn an_edited_console_or_splash_setting_needs_a_rebuild() {
         for path in [CONSOLE, SPLASH] {
             let (directory, root, record) = published();

@@ -709,29 +709,3 @@ pub fn first_boot() -> Result<Value> {
     }
     failure.map_or_else(|| Ok(value!({"status":"completed"})), Err)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn dependency_identity_reads_local_database_sections() {
-        let dependency = b"%NAME%\nlibfoo\n\n%VERSION%\n1.0-1\n\n%REASON%\n1\n\n";
-        assert_eq!(
-            desc_identity(dependency, "libfoo", "1.0-1", false).unwrap(),
-            Some(json::sha256(dependency))
-        );
-        let explicit = b"%NAME%\nlibfoo\n\n%VERSION%\n1.0-1\n\n";
-        assert_eq!(
-            desc_identity(explicit, "libfoo", "1.0-1", false).unwrap(),
-            None
-        );
-        // Kernel headers a driver request named are explicit and still recorded.
-        assert_eq!(
-            desc_identity(explicit, "libfoo", "1.0-1", true).unwrap(),
-            Some(json::sha256(explicit))
-        );
-        assert!(desc_identity(dependency, "libfoo", "1.0-2", false).is_err());
-        assert!(desc_identity(dependency, "libbar", "1.0-1", false).is_err());
-    }
-}

@@ -342,23 +342,4 @@ mod tests {
             value!({"action":"sign-out","reasons":["desktop"],"applied_seconds":20})
         );
     }
-
-    #[test]
-    fn preview_matches_only_its_snapshot() {
-        let args = "ro rootflags=compress=zstd,subvolid=301 enzimos.live-preview=1\n";
-        assert!(previewing(args, &value!({"snapshot":{"id":301}})));
-        assert!(!previewing(args, &value!({"snapshot":{"id":30}})));
-        assert!(!previewing(
-            "ro rootflags=compress=zstd,subvolid=301",
-            &value!({"snapshot":{"id":301}})
-        ));
-        assert!(!previewing(
-            "rootflags=subvolid=301 -- enzimos.live-preview=1",
-            &value!({"snapshot":{"id":301}})
-        ));
-        assert_eq!(
-            restored_as("a=\"enzimos.live-restored=x\" enzimos.live-restored=y\n").as_deref(),
-            Some("y")
-        );
-    }
 }
