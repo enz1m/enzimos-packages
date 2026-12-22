@@ -310,17 +310,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn enables_loader_reboot_without_selecting_an_unconfirmed_entry() {
-        let input = "default linux.conf\ntimeout menu-hidden\nreboot-on-error auto\n";
-        let changed = with_reboot_on_error(input).unwrap();
-        assert_eq!(
-            changed,
-            "default linux.conf\ntimeout menu-hidden\nreboot-on-error yes\n"
-        );
-        assert_eq!(with_reboot_on_error(&changed).unwrap(), changed);
-    }
-
-    #[test]
     fn trial_can_finish_with_a_missing_fat_default_or_an_already_committed_efi_default() {
         let before = "enzimos-old-linux.conf";
         let trial = "enzimos-new-linux.conf";

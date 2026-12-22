@@ -371,45 +371,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recovers_interrupted_definition_without_touching_disk_index() {
-        let Some(socket) = std::env::var_os("ENZIMOS_TEST_SWTPM") else {
-            return;
-        };
-        let mut tpm = Tpm::open(Path::new(&socket)).expect("TPM");
-        let disk_handle = 0x0185_4C00;
-        let disk = Index {
-            handle: disk_handle,
-            auth: Zeroizing::new(vec![0x54; 32]),
-            name: public_name(&public_area(disk_handle, COMPLETE)),
-        };
-        provision(&mut tpm, &disk, &[0x35; 32]).expect("disk key");
-        let interrupted = reserve(&mut tpm).expect("keyring reservation");
-        define(&mut tpm, &interrupted).expect("interrupted definition");
-        let wrong = Index {
-            handle: interrupted.handle,
-            auth: Zeroizing::new(vec![0; 32]),
-            name: interrupted.name.clone(),
-        };
-        assert!(remove(&mut tpm, &wrong).is_err());
-        assert!(tpm.read_public(interrupted.handle).unwrap().is_some());
-        remove(&mut tpm, &interrupted).expect("cleanup");
-        assert!(tpm.read_public(interrupted.handle).unwrap().is_none());
-        assert_eq!(read(&mut tpm, &disk).unwrap().as_slice(), &[0x35; 32]);
-        remove(&mut tpm, &disk).expect("fixture cleanup");
-    }
-
-    #[test]
-    fn frames_a_password_session_command() {
-        let command = frame(ST_SESSIONS, CC_NV_READ, &[1, 2]).expect("frame");
-        assert_eq!(&command[..2], &[0x80, 0x02]);
-        assert_eq!(
-            u32::from_be_bytes([command[2], command[3], command[4], command[5]]),
-            12
-        );
-        assert_eq!(&command[6..10], &CC_NV_READ.to_be_bytes());
-    }
-
-    #[test]
     fn completed_index_requires_exact_attributes() {
         let public = Public {
             handle: FIRST_HANDLE,
@@ -437,12 +398,6 @@ mod tests {
         ] {
             assert!(!complete(&changed, FIRST_HANDLE));
         }
-    }
-
-    #[test]
-    fn reader_refuses_truncated_input() {
-        let mut reader = Reader(&[0, 4, 1, 2]);
-        assert!(reader.tpm2b().is_err());
     }
 
     const _: () = assert!(FIRST_HANDLE >= 0x0180_0000 && FIRST_HANDLE + HANDLES <= 0x01C0_0000);

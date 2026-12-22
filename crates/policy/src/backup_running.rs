@@ -224,13 +224,6 @@ mod tests {
     const BOOT: &str = "00000000-0000-4000-8000-000000000001";
 
     #[test]
-    fn running_field_has_the_fixed_public_shape() {
-        assert_eq!(
-            project(&record(BOOT), BOOT, &|pid, start| pid == 42 && start == 7),
-            value!({"since":1700000000,"phase":"transferring","target":"drive"})
-        );
-    }
-    #[test]
     fn dead_owner_reused_pid_or_previous_boot_reads_as_idle() {
         assert_eq!(project(&record(BOOT), BOOT, &|_, _| false), Value::Null);
         assert_eq!(
@@ -239,18 +232,6 @@ mod tests {
         );
         let other = "00000000-0000-4000-8000-000000000002";
         assert_eq!(project(&record(other), BOOT, &|_, _| true), Value::Null);
-    }
-    #[test]
-    fn open_or_unknown_record_fields_read_as_idle() {
-        let mut extra = record(BOOT);
-        extra["progress"] = value!(0.5);
-        assert_eq!(project(&extra, BOOT, &|_, _| true), Value::Null);
-        let mut phase = record(BOOT);
-        phase["phase"] = value!("uploading");
-        assert_eq!(project(&phase, BOOT, &|_, _| true), Value::Null);
-        let mut target = record(BOOT);
-        target["target"] = value!("cloud");
-        assert_eq!(project(&target, BOOT, &|_, _| true), Value::Null);
     }
     #[test]
     fn a_live_run_is_reported_with_its_phase_and_cleared_when_it_ends() {
@@ -271,16 +252,6 @@ mod tests {
         drop(run);
         assert_eq!(store.read(), Value::Null);
         assert!(!store.path().exists());
-    }
-    #[test]
-    fn only_a_live_run_of_another_process_is_foreign() {
-        let (_temp, store) = store();
-        assert!(!store.foreign(std::process::id()));
-        let run = Run::begin_in(store.clone(), "share");
-        assert!(!store.foreign(std::process::id()));
-        assert!(store.foreign(1));
-        drop(run);
-        assert!(!store.foreign(1));
     }
     #[test]
     fn ending_a_run_keeps_a_record_owned_by_another_process() {

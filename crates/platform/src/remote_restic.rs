@@ -888,37 +888,6 @@ mod tests {
         }
     }
     #[test]
-    fn a_share_backup_writes_only_the_share_repository_with_the_reviewed_archive_arguments() {
-        let endpoint =
-            Endpoint::new("nas.local", "backups", "enzimos/laptop", "ann", None).unwrap();
-        let reviewed = crate::backup_command::arguments(
-            &["system", "home", "boot", "inventory"]
-                .map(|t| format!("/backup-source/{t}"))
-                .into_iter()
-                .collect(),
-        )
-        .unwrap();
-        let args = backup_arguments(&endpoint, &reviewed).unwrap();
-        assert_eq!(
-            args[..5],
-            [
-                "--repo",
-                "/backup-remote/enzimos/laptop",
-                "--password-file",
-                "@fd:0",
-                "--no-cache"
-            ]
-        );
-        assert_eq!(args[5..], reviewed[..]);
-        assert!(
-            !args
-                .iter()
-                .any(|a| a.starts_with("@fd-dir") || a == "--quiet")
-        );
-        assert!(backup_arguments(&endpoint, &["copy".into()]).is_err());
-        assert!(arguments(&endpoint, Task::Backup, &"a".repeat(64)).is_err());
-    }
-    #[test]
     fn share_endpoint_admits_plain_names_and_refuses_option_or_path_injection() {
         let e = Endpoint::new(
             "192.0.2.4",

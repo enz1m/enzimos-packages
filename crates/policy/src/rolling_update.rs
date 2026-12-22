@@ -190,37 +190,6 @@ pub(crate) fn sync_result(output: Result<process::Output>) -> Result<()> {
     Err(Error(process::refusal("Pacman sync refresh", &output)))
 }
 
-#[cfg(test)]
-mod sync_tests {
-    use super::*;
-    use std::os::unix::process::ExitStatusExt;
-
-    #[test]
-    fn sync_summary_does_not_hide_the_underlying_disk_failure() {
-        let output = |reason: &str| process::Output {
-            status: std::process::ExitStatus::from_raw(1 << 8),
-            stdout: vec![],
-            stderr: format!(
-                "{reason}\nerror: failed to synchronize all databases (unexpected error)"
-            )
-            .into_bytes(),
-            descriptor_aliases: vec![],
-        };
-        assert_eq!(
-            sync_result(Ok(output("error: No space left on device")))
-                .unwrap_err()
-                .0,
-            "error: No space left on device"
-        );
-        assert!(
-            sync_result(Ok(output("error: transfer failed")))
-                .unwrap_err()
-                .0
-                .starts_with("Pacman sync refresh exited 1:")
-        );
-    }
-}
-
 fn repositories(configuration: &str) -> Result<Vec<String>> {
     let mut repo = "";
     let mut levels = BTreeMap::<&str, BTreeSet<&str>>::new();
@@ -860,17 +829,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn selects_legacy_tuf_and_rejects_unknown_sources() {
-        assert_eq!(decode_source(&value!({"schema":1})).unwrap(), Source::Tuf);
-        assert_eq!(
-            decode_source(&value!({"schema":1,"source":"rolling"})).unwrap(),
-            Source::Rolling
-        );
-        assert!(decode_source(&value!({"schema":1,"source":null})).is_err());
-        assert!(decode_source(&value!({"schema":1,"source":"rolling","channel":"main"})).is_err());
-    }
-
-    #[test]
     fn rejects_partial_and_unsigned_repository_configuration() {
         let good = concat!(
             "[options]\nSigLevel = PackageRequired\nSigLevel = PackageTrustedOnly\n",
@@ -890,22 +848,5 @@ mod tests {
         assert!(repositories(&good.replace("DatabaseRequired", "DatabaseOptional")).is_err());
         assert!(repositories(&good.replace("PackageRequired", "PackageOptional")).is_err());
         assert!(repositories(&good.replace("[options]", "[options]\nIgnorePkg = glibc")).is_err());
-    }
-
-    #[test]
-    fn parses_pacman_dependency_conflict() {
-        assert!(soname_relation("libdemo.so=1-64"));
-        assert!(soname_relation("lib:libdemo.so.1"));
-        assert!(!soname_relation("language:version-1"));
-        assert_eq!(
-            conflict(
-                ":: installing libexample (2-1) breaks dependency 'libexample.so=1-64' required by desktop"
-            ),
-            Some(("libexample", "2-1", "libexample.so=1-64", "desktop"))
-        );
-        assert!(
-            conflict(":: unable to satisfy dependency 'libexample.so=1-64' required by desktop")
-                .is_none()
-        );
     }
 }

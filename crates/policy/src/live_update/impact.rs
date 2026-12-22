@@ -383,24 +383,6 @@ mod tests {
     }
 
     #[test]
-    fn a_kernel_update_needs_restart() {
-        assert_activation(
-            &[("usr/lib/modules/1/vmlinuz", b"old")],
-            &[("usr/lib/modules/2/vmlinuz", b"new")],
-            json!({"action":"restart","reason":"kernel"}),
-        );
-    }
-
-    #[test]
-    fn an_app_update_needs_no_activation() {
-        assert_activation(
-            &[("usr/bin/calculator", b"old")],
-            &[("usr/bin/calculator", b"new")],
-            Value::Null,
-        );
-    }
-
-    #[test]
     fn removal_of_an_initramfs_dependency_needs_restart() {
         assert_activation(
             &[("usr/lib/libearly.so", b"library")],

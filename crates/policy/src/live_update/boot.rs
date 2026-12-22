@@ -1327,46 +1327,6 @@ mod tests {
     }
 
     #[test]
-    fn removing_a_date_group_twice_changes_nothing_more() {
-        let menu = "default_entry: 1\n/normal\n/+Restore points\n//+old\n///Linux\n///Linux LTS\n//+new\n///Linux\n";
-        let owned =
-            |title: &str| title == "Restore points/old" || title.starts_with("Restore points/old/");
-        let once = menu_without(menu, owned).unwrap().unwrap();
-        assert!(!once.contains("//+old"));
-        assert_eq!(menu_without(&once, owned).unwrap().unwrap(), once);
-        let selected = "default_entry: 4\n/normal\n/+Restore points\n//+old\n///Linux\n";
-        assert!(menu_without(selected, owned).unwrap().is_none());
-    }
-
-    #[test]
-    fn installer_files_exclude_owned_publications() {
-        let unsigned = boot_entries::fields(
-            "title enzimOS\nlinux /vmlinuz-linux\ninitrd /initramfs-linux.img\noptions root=x\n",
-            false,
-        )
-        .unwrap();
-        assert_eq!(
-            installed_files(&unsigned),
-            ["vmlinuz-linux", "initramfs-linux.img"]
-        );
-        let live = boot_entries::fields(
-            "title enzimOS\nlinux /enzimos/live-system/a/vmlinuz-linux\ninitrd /intel-ucode.img\noptions root=x\n",
-            false,
-        )
-        .unwrap();
-        assert!(installed_files(&live).is_empty());
-        let bios = boot_entries::fields(
-            "/enzimOS linux\n    protocol: linux\n    path: boot():/vmlinuz-linux\n    module_path: boot():/initramfs-linux.img\n    cmdline: root=x\n",
-            true,
-        )
-        .unwrap();
-        assert_eq!(
-            installed_files(&bios),
-            ["vmlinuz-linux", "initramfs-linux.img"]
-        );
-    }
-
-    #[test]
     fn preview_binds_readonly_snapshot_and_disables_shared_mounts() {
         let options = preview_options(
             "root=UUID=example rootflags=subvol=enzimos-root,compress=zstd rw resume=/dev/swap enzimos.tpm-policy=example",

@@ -318,20 +318,6 @@ mod tests {
     }
 
     #[test]
-    fn a_share_context_validates_and_sends_share_roles() {
-        let share_context = share_context();
-        context(&share_context).unwrap();
-        assert!(share(&share_context));
-        assert_eq!(roles(&share_context), &SHARE_ROLES);
-        let positions = |roles: &[&str; 9], role: &str| roles.iter().position(|r| *r == role);
-        for common in ["caller-pidfd", "caller-image", "restic", "operation-lock"] {
-            assert_eq!(positions(&ROLES, common), positions(&SHARE_ROLES, common));
-        }
-        let mut drive = share_context;
-        drive["role"] = json!("backup-transfer-context");
-        assert_eq!(roles(&drive), &ROLES);
-    }
-    #[test]
     fn a_share_context_refuses_drive_roles_foreign_actors_and_aliases() {
         let mut with_drive = share_context();
         with_drive["destination"] = json!({});

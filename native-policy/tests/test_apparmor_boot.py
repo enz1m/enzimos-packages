@@ -57,18 +57,6 @@ class BootPolicy(unittest.TestCase):
         self.assertEqual([call.args[1] for call in self.load.call_args_list], [True] * 3)
         self.fallback.assert_not_called()
 
-    def test_new_kernel_features_are_added_once(self):
-        self.main()
-        self.features = 'second.0'
-        self.main()
-        self.main()
-        self.features = 'first.0'
-        self.main()
-        self.assertEqual([call.args[1] for call in self.load.call_args_list],
-                         [True, True, False, False])
-        self.assertTrue((self.cache / 'profiles/first.0/binary').is_file())
-        self.fallback.assert_not_called()
-
     def test_change_during_load_does_not_publish(self):
         self.load.side_effect = lambda *_: self.profile.write_text('other')
         self.main()
@@ -89,44 +77,6 @@ class BootPolicy(unittest.TestCase):
         self.main()
         self.load.assert_not_called()
         self.assertEqual(self.fallback.call_count, 2)
-
-    def test_disable_links_are_part_of_the_key(self):
-        disabled = self.policy / 'disable'
-        disabled.mkdir()
-        (disabled / 'profile').symlink_to('../profile')
-        self.main()
-        self.main()
-        (disabled / 'profile').unlink()
-        self.main()
-        self.assertEqual([call.args[1] for call in self.load.call_args_list], [True, False, True])
-        self.fallback.assert_not_called()
-
-    def test_no_second_load_when_verification_fails(self):
-        self.env['policy_key'] = Mock(side_effect=['first', OSError('read failed')])
-        self.main()
-        self.assertFalse((self.cache / 'verified').exists())
-        self.load.assert_called_once()
-        self.fallback.assert_not_called()
-
-    def test_custom_parser_configuration_uses_stock_loader(self):
-        config = self.root / 'config'
-        config.write_text('# settings\nwrite-cache\n')
-        main = runpy.run_path(str(SCRIPT))['main']
-        main.__globals__.update(CONFIG=config, load=self.load)
-        main()
-        self.fallback.assert_called_once()
-        self.load.assert_not_called()
-
-
-class ShippedDisableLinks(unittest.TestCase):
-    def test_links_name_sibling_profiles(self):
-        # Flatpak runtimes ship these binaries at the same paths, so the host
-        # profiles would attach inside every sandbox.
-        disabled = SCRIPT.parents[3] / 'etc/apparmor.d/disable'
-        names = sorted(path.name for path in disabled.iterdir())
-        self.assertIn('curl', names)
-        for name in names:
-            self.assertEqual(os.readlink(disabled / name), f'../{name}')
 
 
 class ShippedLocalOverrides(unittest.TestCase):

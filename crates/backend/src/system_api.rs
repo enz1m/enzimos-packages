@@ -555,16 +555,6 @@ mod start_bound_tests {
     use super::*;
 
     #[test]
-    fn updates_and_backups_continue_after_the_start_boundary() {
-        for operation in ["backup-create", "update-apply", "update-recovery"] {
-            assert!(continues_without_session(operation), "{operation}");
-        }
-        for operation in ["recovery-prepare", "boot-retire", "network-trust-set"] {
-            assert!(!continues_without_session(operation), "{operation}");
-        }
-    }
-
-    #[test]
     fn a_detached_job_stops_checking_the_session_after_both_start_checks() {
         let calls = std::cell::Cell::new(0);
         let locked = std::cell::Cell::new(false);

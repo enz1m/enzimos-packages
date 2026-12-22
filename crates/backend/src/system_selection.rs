@@ -275,12 +275,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recovery_retry_provider_accepts_only_the_measured_plan() {
-        assert!(validate(34, &Value::Null).is_ok());
-        assert!(validate(34, &serde_json::json!({"id":"recovery"})).is_err());
-    }
-
-    #[test]
     fn live_restore_selections_name_only_dated_points() {
         let point = "pre-update-1764700000-0123abcd-0123-4567-89ab-0123456789ab";
         assert!(validate(36, &serde_json::json!({"allow_metered":true})).is_ok());

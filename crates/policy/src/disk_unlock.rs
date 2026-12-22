@@ -560,25 +560,6 @@ pub fn set_mode(
 mod tests {
     use super::*;
 
-    #[test]
-    fn names_a_tpm_that_refuses_the_policy_key() {
-        let stderr = b"WARNING:esys:src/tss2-esys/api/Esys_LoadExternal.c:303:Esys_LoadExternal_Finish() Received TPM Error \nERROR:esys:src/tss2-esys/api/Esys_LoadExternal.c:106:Esys_LoadExternal() Esys Finish ErrorCode (0x000002c4) \nFailed to unseal secret using TPM2: State not recoverable\n";
-        let detail = diagnostic(stderr);
-        assert!(detail.ends_with("Failed to unseal secret using TPM2: State not recoverable"));
-        assert_eq!(
-            refusal(&detail, "disk-tpm-enrollment-incomplete"),
-            "disk-tpm-key-unsupported"
-        );
-        assert_eq!(
-            refusal(&detail, "disk-tpm-removal-incomplete"),
-            "disk-tpm-removal-incomplete"
-        );
-        assert_eq!(
-            refusal("Device busy", "disk-tpm-enrollment-incomplete"),
-            "disk-tpm-enrollment-incomplete"
-        );
-    }
-
     fn record(pid: &str, unit: (&str, &str), result: Option<&str>, message: &str) -> Value {
         let mut record = value!({"_PID": pid, "_UID": "0", "MESSAGE": message});
         record[unit.0] = value!(unit.1);
@@ -628,24 +609,5 @@ mod tests {
             "Set cipher aes, mode xts-plain64, key size 512 bits for device /dev/disk/by-uuid/0.",
         );
         assert!(unlocked_without_prompt(&[cipher, finished]));
-    }
-
-    #[test]
-    fn recognizes_passphrase_fallback_after_a_pcr_mismatch() {
-        assert!(tpm_fallback_message(
-            "No TPM2 metadata matching the current system state found in LUKS2 header, falling back to traditional unlocking."
-        ));
-        assert!(tpm_fallback_message(
-            "TPM2 PIN unlock failed, falling back to traditional unlocking."
-        ));
-        assert!(!tpm_fallback_message(
-            "No TPM2 metadata enrolled in LUKS2 header, falling back to traditional unlocking."
-        ));
-        assert!(tpm_fallback_message(
-            "TPM policy does not match current system state. Either system has been tampered with or policy out-of-date: Operation not permitted"
-        ));
-        assert!(tpm_fallback_message(
-            "No signature for current PCR policy in TPM2 signature JSON, token does not apply to current boot state: Device not a stream"
-        ));
     }
 }

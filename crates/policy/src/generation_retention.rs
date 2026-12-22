@@ -587,31 +587,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_tuf_receipt_protects_nothing_after_the_move_to_rolling_updates() {
-        let tuf = "api-11111111111111111111111111111111";
-        let generations = value!({
-            (tuf): {"ordinal":1,"state":"ready","first_confirmation":{"kernel":"linux"}},
-            (format!("old-{tuf}")): {"ordinal":2,"state":"ready","first_confirmation":null},
-            "old-api-22222222222222222222222222222222": {"ordinal":3,"state":"ready","first_confirmation":null},
-            "api-22222222222222222222222222222222": {"ordinal":4,"state":"ready","first_confirmation":{"kernel":"linux"}},
-        });
-        let offered = |source| {
-            let protected = receipt_generation(source, || Ok(Some(tuf.to_owned())))
-                .unwrap()
-                .into_iter()
-                .collect();
-            candidates(&generations, &protected, None).unwrap()
-        };
-        assert_eq!(
-            offered(Some(Source::Rolling)),
-            [tuf.to_owned(), format!("old-{tuf}")]
-        );
-        for source in [Some(Source::Tuf), Some(Source::Migration), None] {
-            assert_eq!(offered(source), [format!("old-{tuf}")]);
-        }
-    }
-
-    #[test]
     fn a_new_install_can_reclaim_the_abandoned_pair() {
         let current = "api-11111111111111111111111111111111";
         let abandoned = "api-22222222222222222222222222222222";

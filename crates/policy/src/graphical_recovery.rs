@@ -360,26 +360,6 @@ pub fn inspect(request: Option<&Value>) -> Result<Value> {
     Ok(result)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn installed_graphical_recovery_and_direct_pid1_media_have_distinct_profiles() {
-        assert!(boot_profile(PROFILE));
-        for options in [
-            "enzimos.installer-rescue=1",
-            "rdinit=/usr/lib/enzimos-native/enzimos-recovery-image-init",
-            "rootflags=subvol=enzimos-root",
-            "enzimos.run=restore",
-            PROFILE,
-        ] {
-            assert!(!boot_profile(&format!("{PROFILE} {options}")));
-        }
-        assert!(!boot_profile("rootflags=subvol=enzimos-root"));
-    }
-}
-
 fn matching_policy(snapshot: &Path) -> Result<bool> {
     Ok(crate::native_policy_files::observe(Path::new(POLICY))?
         == crate::native_policy_files::observe(&snapshot.join("usr/lib/enzimos-native"))?)

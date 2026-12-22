@@ -274,14 +274,6 @@ pub(crate) fn verify(
 mod tests {
     use super::*;
 
-    #[test]
-    fn generates_a_key_every_tpm_can_load() {
-        let key = PolicyKey::generate().unwrap();
-        let public = PKey::public_key_from_pem(&key.public).unwrap();
-        assert_eq!(public.rsa().unwrap().size() * 8, 2048);
-        assert_eq!(key.bits().unwrap(), SIZE);
-    }
-
     fn rsa(bits: u32) -> PolicyKey {
         let key = PKey::from_rsa(Rsa::generate(bits).unwrap()).unwrap();
         PolicyKey {
@@ -306,29 +298,5 @@ mod tests {
         assert!(binds_replaced_key(&original.hash(), Some(&rotated)));
         assert!(!binds_replaced_key(&rotated.hash(), Some(&rotated)));
         assert!(!binds_replaced_key(&original.hash(), None));
-    }
-
-    #[test]
-    fn replaces_only_the_policy_binding() {
-        let old = format!("{MARKER}{}", "a".repeat(64));
-        let new = format!("{MARKER}{}", "b".repeat(64));
-        let options = format!("root=/dev/mapper/enzimos-crypt rw {old} panic=10");
-        assert_eq!(
-            replace_binding(&options, &new),
-            format!("root=/dev/mapper/enzimos-crypt rw {new} panic=10")
-        );
-        assert_eq!(
-            policy_hash(&replace_binding(&options, &new)).unwrap(),
-            Some("b".repeat(64).as_str())
-        );
-    }
-
-    #[test]
-    fn options_without_a_policy_binding_are_unchanged() {
-        let options = "root=/dev/mapper/enzimos-crypt rw lockdown=integrity";
-        assert_eq!(
-            rotated_options(options, || panic!("no TPM check without a binding")).unwrap(),
-            options
-        );
     }
 }

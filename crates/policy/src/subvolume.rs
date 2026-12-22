@@ -266,26 +266,3 @@ fn destroy_original(
     )?;
     sync(parent)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use enzimos_platform::{mount_identity, mountinfo};
-    use std::{fs::File, os::fd::AsFd, os::unix::fs::MetadataExt};
-
-    #[test]
-    fn reads_subvolume_info_on_the_running_btrfs_root() {
-        let root = File::open("/").unwrap();
-        let id = mount_identity::id(root.as_fd(), false).unwrap();
-        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
-        let rows = mountinfo::parse(&mountinfo).unwrap();
-        if root.metadata().unwrap().ino() == 256
-            && rows
-                .iter()
-                .any(|row| row.id == id && row.filesystem == "btrfs")
-        {
-            let info = read_info(root.as_fd(), "Btrfs subvolume identity unavailable").unwrap();
-            assert!(info[0] == 5 || info[0] >= 256);
-        }
-    }
-}

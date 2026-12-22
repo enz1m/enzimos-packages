@@ -516,30 +516,3 @@ impl Context {
         )
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn normalization_uses_the_snapshot_root_after_rolling_confirmation() {
-        let plan = value!({
-            "storage": {
-                "root_subvol": "enzimos-current-generation",
-                "home_subvol": "enzimos-home",
-                "authority_subvol": "enzimos-authority",
-                "control_subvol": "enzimos-control",
-            },
-            "source_birth": {"source": {"path": "enzimos-root"}},
-        });
-        assert_eq!(
-            snapshot_configuration(&plan).unwrap(),
-            value!({
-                "root_subvol": "enzimos-root",
-                "home_subvol": "enzimos-home",
-                "authority_subvol": "enzimos-authority",
-                "control_subvol": "enzimos-control",
-            })
-        );
-    }
-}

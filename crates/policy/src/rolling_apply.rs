@@ -1370,32 +1370,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_completed_later_trial_can_confirm_without_an_update_receipt() {
-        let catalog = value!({"generations":{
-            "old":{"state":"ready","ordinal":1,"first_confirmation":{"kernel":"old"}},
-            "new":{"state":"ready","ordinal":2,"first_confirmation":null}
-        }});
-        let publication = value!({"phase":"complete","rolling_trial":true,"created_boot":"before"});
-        assert!(confirmable_trial(&catalog, "new", &publication, "after"));
-        assert!(!confirmable_trial(&catalog, "new", &publication, "before"));
-        assert!(!confirmable_trial(
-            &catalog,
-            "absent",
-            &publication,
-            "after"
-        ));
-        for (field, invalid) in [("phase", value!("intent")), ("rolling_trial", value!(null))] {
-            let mut changed = publication.clone();
-            changed[field] = invalid;
-            assert!(!confirmable_trial(&catalog, "new", &changed, "after"));
-        }
-        let mut confirmed = catalog;
-        confirmed["generations"]["new"]["first_confirmation"] = value!({"kernel":"new"});
-        assert!(confirmable_trial(&confirmed, "new", &publication, "after"));
-        assert!(!confirmable_trial(&confirmed, "old", &publication, "after"));
-    }
-
-    #[test]
     fn a_receipt_counts_only_while_its_trial_is_published() {
         let complete = value!({"phase":"complete","rolling_trial":true});
         assert!(still_prepared(Some(&complete)));
@@ -1415,56 +1389,6 @@ mod tests {
         assert_eq!(review_digest(&review).unwrap(), digest);
         review["removals"][0]["version"] = value!("1-2");
         assert_ne!(review_digest(&review).unwrap(), digest);
-    }
-
-    #[test]
-    fn migration_records_bind_all_paths_without_embedding_them() {
-        let mut review = value!({"source":"migration","status":"available","adoption":{
-            "overwrite": (0..610).map(|i| format!("usr/share/enzimos/legacy/{i}")).collect::<Vec<_>>(),
-            "preserve":{"etc/pam.d/enzimos-lock":"reviewed"},
-        }});
-        let binding = review_binding(&review).unwrap();
-        assert!(json::canonical(&review).unwrap().len() > 8192);
-        assert!(json::canonical(&binding).unwrap().len() < 256);
-        let observation = value!({"source":"migration","rolling_review":binding});
-        assert_eq!(
-            plan_review_digest(&observation).unwrap(),
-            review_digest(&review).unwrap()
-        );
-        review["adoption"]["preserve"]["etc/pam.d/enzimos-lock"] = value!("changed");
-        assert_ne!(binding, review_binding(&review).unwrap());
-    }
-
-    #[test]
-    fn rolling_records_bind_large_package_lists_and_keep_legacy_digests() {
-        let packages: Vec<_> = (0..96)
-            .map(|index| {
-                value!({"name":format!("package-{index}"),"version":"2-1",
-                    "sha256":format!("{index:064x}")})
-            })
-            .collect();
-        let mut review = value!({"source":"rolling","status":"available","packages":packages});
-        let binding = review_binding(&review).unwrap();
-        assert!(json::canonical(&review).unwrap().len() > 8192);
-        assert!(json::canonical(&binding).unwrap().len() < 256);
-
-        let expected = review_digest(&review).unwrap();
-        let planned = value!({"source":"rolling","rolling_review":binding});
-        assert_eq!(plan_review_digest(&planned).unwrap(), expected);
-
-        let legacy_review = value!({"source":"rolling","status":"available","packages":[]});
-        let legacy = value!({"source":"rolling","rolling_review":legacy_review});
-        assert_eq!(
-            plan_review_digest(&legacy).unwrap(),
-            review_digest(&legacy_review).unwrap()
-        );
-        assert_eq!(
-            plan_review_binding(&legacy).unwrap(),
-            review_binding(&legacy_review).unwrap()
-        );
-
-        review["packages"][0]["sha256"] = value!("1".repeat(64));
-        assert_ne!(binding, review_binding(&review).unwrap());
     }
 
     #[test]

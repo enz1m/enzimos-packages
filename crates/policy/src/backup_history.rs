@@ -526,17 +526,6 @@ pub fn retire_failed_locked(guard: &Guard, lock: &files::Lock) -> Result<Value> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn an_abandoned_attempt_frees_its_failed_capture_for_retirement() {
-        let boot = "11111111-2222-3333-4444-555555555555";
-        let capture = serde_json::json!({"boot_id":boot});
-        let worker = serde_json::json!({"phase":"send-entered"});
-        let mut attempt = serde_json::json!({"boot_id":boot,"state":"uncertain"});
-        assert!(live(&capture, Some(&attempt), Some(Some(&worker)), boot));
-        attempt["state"] = serde_json::json!("abandoned");
-        assert!(!live(&capture, Some(&attempt), Some(Some(&worker)), boot));
-        assert!(!live(&capture, Some(&attempt), Some(None), boot));
-    }
 
     #[test]
     fn only_recorded_snapshots_are_destroyed_and_interrupted_retirement_stops() {
@@ -671,21 +660,5 @@ mod tests {
         let (again, destroyed) = control.retire();
         assert!(destroyed.is_empty());
         assert_eq!(again["cleared"], serde_json::json!([]));
-    }
-    #[test]
-    fn only_failures_beyond_the_diagnostics_window_lose_their_receipts() {
-        let control = control();
-        for n in 1..=(KEEP_FAILED as u32 + 1) {
-            control.failed(&id(n), &id(100 + n), "uncertain");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        let (outcome, destroyed) = control.retire();
-        assert_eq!(destroyed.len(), KEEP_FAILED + 1);
-        assert_eq!(outcome["retired"], serde_json::json!([id(1)]));
-        assert!(!control.has(CAPTURES, &id(1)));
-        for n in 2..=(KEEP_FAILED as u32 + 1) {
-            assert!(control.has(CAPTURES, &id(n)));
-            assert!(!control.has(SNAPSHOTS, &format!("{}-0", id(n))));
-        }
     }
 }

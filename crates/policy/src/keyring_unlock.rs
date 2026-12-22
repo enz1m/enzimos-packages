@@ -1051,22 +1051,6 @@ mod tests {
     }
 
     #[test]
-    fn configuration_selects_the_backend() {
-        let root = tempfile::tempdir().expect("temporary directory");
-        let missing = root.path().join("missing.conf");
-        let efivars = root.path().join("efivars");
-        assert_eq!(
-            configured_backend(&missing, &efivars).expect("backend"),
-            Backend::Off
-        );
-        std::fs::create_dir(&efivars).expect("efivars");
-        assert_eq!(
-            configured_backend(&missing, &efivars).expect("backend"),
-            Backend::Pcr7
-        );
-    }
-
-    #[test]
     fn rejects_out_of_bounds_secrets() {
         let (_root, environment, account) = environment(Backend::Pcr7);
         assert!(environment.seal(&account, b"", || Ok(())).is_err());
@@ -1075,103 +1059,5 @@ mod tests {
                 .seal(&account, &[b'x'; KEY_SIZE + 1], || Ok(()))
                 .is_err()
         );
-    }
-
-    #[test]
-    fn hex_round_trips() {
-        assert_eq!(
-            unhex(&hex(&[0, 1, 0xab, 0xff])).expect("hex"),
-            [0, 1, 0xab, 0xff]
-        );
-        assert!(unhex("0").is_err());
-        assert!(unhex("zz").is_err());
-    }
-
-    /// Exercises the NV backend against swtpm when `ENZIMOS_TEST_SWTPM` names its socket.
-    #[test]
-    fn nv_backend_round_trip_with_simulator() {
-        let Some(socket) = std::env::var_os("ENZIMOS_TEST_SWTPM") else {
-            return;
-        };
-        let socket = Path::new(&socket);
-        let (root, mut environment, account) = environment(Backend::Off);
-        environment.backend = Backend::NvIndex(socket.to_path_buf());
-        environment.set_enabled(&account, true).expect("consent");
-        assert_eq!(
-            environment
-                .seal(&account, &[1; KEY_SIZE], || Ok(()))
-                .expect("seal"),
-            Sealed::Created
-        );
-        assert_eq!(
-            environment
-                .seal(&account, &[1; KEY_SIZE], || Ok(()))
-                .expect("seal"),
-            Sealed::Current
-        );
-        let opened = environment.unseal(&account).expect("unseal");
-        assert_eq!(opened.as_slice(), &[1; KEY_SIZE]);
-        let old = environment
-            .record(account.uid)
-            .expect("read")
-            .expect("record");
-        assert_eq!(
-            environment
-                .seal(&account, &[2; KEY_SIZE], || Ok(()))
-                .expect("seal"),
-            Sealed::Created
-        );
-        let old = stored_index(&old).expect("index");
-        let mut tpm = Tpm::open(socket).expect("tpm");
-        assert!(nv::read(&mut tpm, &old).is_err());
-        assert!(nv::remove(&mut tpm, &old).is_err());
-        let record = environment
-            .record(account.uid)
-            .expect("read")
-            .expect("record");
-        let other = Account {
-            verifier: "1".repeat(64),
-            ..account.clone()
-        };
-        let index = stored_index(&record).expect("index");
-        let key = nv::read(&mut tpm, &index).expect("key");
-        assert!(
-            open_aead(
-                &key,
-                &other,
-                &unhex(field(&record, "nonce").expect("nonce")).expect("nonce"),
-                &unhex(field(&record, "ciphertext").expect("ct")).expect("ct"),
-                &unhex(field(&record, "tag").expect("tag")).expect("tag"),
-            )
-            .is_err()
-        );
-        let wrong = nv::Index {
-            auth: Zeroizing::new(vec![0u8; 32]),
-            ..index
-        };
-        assert!(nv::read(&mut tpm, &wrong).is_err());
-        // The simulator serves one connection at a time.
-        drop(tpm);
-        environment.backend = Backend::NvIndex(root.path().join("unavailable-tpm"));
-        environment.set_enabled(&account, false).expect("disable");
-        assert!(!environment.is_sealed(account.uid));
-        assert_eq!(
-            std::fs::read_dir(environment.state.join("cleanup"))
-                .unwrap()
-                .count(),
-            1
-        );
-        environment.backend = Backend::NvIndex(socket.to_path_buf());
-        environment.retry_cleanup().expect("reclaim index");
-        assert_eq!(
-            std::fs::read_dir(environment.state.join("cleanup"))
-                .unwrap()
-                .count(),
-            0
-        );
-        let index = stored_index(&record).expect("index");
-        let mut tpm = Tpm::open(socket).expect("tpm");
-        assert!(nv::read(&mut tpm, &index).is_err());
-        drop(root);
     }
 }

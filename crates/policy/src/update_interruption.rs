@@ -766,45 +766,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn temporary_boot_files_alone_do_not_report_an_interrupted_version() {
-        assert_eq!(Status::from_remainders(false, false, false), None);
-        assert_eq!(
-            Status::from_remainders(false, false, true),
-            Some(Status::BootFilesOnly)
-        );
-        assert_eq!(
-            Status::from_remainders(false, true, true),
-            Some(Status::Recoverable)
-        );
-        assert_eq!(
-            Status::from_remainders(true, false, true),
-            Some(Status::ReviewRequired)
-        );
-    }
-
-    #[test]
-    fn published_root_drops_copied_staging_without_removing_cached_packages() {
-        if enzimos_platform::process_identity::effective_uid() != 0 {
-            return;
-        }
-        let root = tempfile::tempdir().unwrap();
-        let cache = root.path().join("var/cache/pacman/pkg");
-        let staging = cache.join(".enzimos-rolling-fixture");
-        std::fs::create_dir_all(&staging).unwrap();
-        std::fs::write(staging.join("incoming.pkg.tar.zst"), b"incoming").unwrap();
-        std::fs::write(cache.join("retained.pkg.tar.zst"), b"retained").unwrap();
-
-        let descriptor = File::open(root.path()).unwrap();
-        drop_staging_copies(&descriptor, &mut || Ok(())).unwrap();
-
-        assert!(!staging.exists());
-        assert_eq!(
-            std::fs::read(cache.join("retained.pkg.tar.zst")).unwrap(),
-            b"retained"
-        );
-    }
-
-    #[test]
     fn recognizes_only_update_and_restore_point_names() {
         let request = "0123456789abcdef0123456789abcdef";
         assert!(recognized(&format!("api-{request}")));

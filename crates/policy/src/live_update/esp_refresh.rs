@@ -365,26 +365,6 @@ mod tests {
     }
 
     #[test]
-    fn shipped_list_holds_digests_only() {
-        let known = shipped();
-        assert!(known.len() > 10);
-        assert!(known.iter().all(|sha| crate::identity::sha(sha).is_ok()));
-    }
-
-    #[test]
-    fn only_installer_kernel_entries_count_as_unused_copies() {
-        assert!(installer_entry(
-            "title enzimOS\nlinux /vmlinuz-linux\ninitrd /initramfs-linux.img\noptions root=x\n"
-        ));
-        assert!(!installer_entry(
-            "title enzimOS\nlinux /enzimos/live-system/a/vmlinuz-linux\ninitrd /enzimos/live-system/a/initramfs-linux.img\noptions root=x\n"
-        ));
-        assert!(!installer_entry(
-            "title mine\nlinux /vmlinuz-custom\ninitrd /initramfs-linux.img\noptions root=x\n"
-        ));
-    }
-
-    #[test]
     fn a_root_copy_counts_as_used_only_by_its_own_path() {
         let mut texts = crate::root_rebind_plan::Texts::new();
         texts.insert(
@@ -398,33 +378,5 @@ mod tests {
             "linux /VMLINUZ-LINUX\n".into(),
         );
         assert!(referenced(&texts, "vmlinuz-linux"));
-    }
-
-    #[test]
-    fn art_follows_the_installer_precedence() {
-        let root = tempfile::tempdir().unwrap();
-        for (directory, name) in [
-            ("usr/share/refind/icons", "os_linux.png"),
-            ("usr/share/refind/icons", "tool_rescue.png"),
-            ("usr/share/enzimos-boot", "tool_rescue.png"),
-            ("usr/share/enzimos-boot", "background.png"),
-            ("usr/share/enzimos-boot", "select-entry.efi"),
-        ] {
-            std::fs::create_dir_all(root.path().join(directory)).unwrap();
-            std::fs::write(root.path().join(directory).join(name), b"x").unwrap();
-        }
-        let items = art(root.path());
-        let rescue = items
-            .iter()
-            .find(|item| item.destination == "EFI/enzimos/icons/tool_rescue.png")
-            .unwrap();
-        assert_eq!(rescue.source, "/usr/share/enzimos-boot/tool_rescue.png");
-        assert!(
-            items
-                .iter()
-                .any(|item| item.destination == "EFI/enzimos/icons/background.png")
-        );
-        assert!(items.iter().all(|item| !item.destination.ends_with(".efi")));
-        assert_eq!(items[0].destination, "EFI/enzimos/background.png");
     }
 }

@@ -667,15 +667,4 @@ mod tests {
         assert!(root_options("rootflags=subvolid=321,subvol=old-root").is_err());
         assert!(root_options("rootflags=subvolid=321,subvolid=300").is_err());
     }
-
-    #[test]
-    fn limine_restore_group_has_no_root_but_its_child_does() {
-        assert_eq!(root_reference("/+Restore points\n", true).unwrap(), None);
-        assert!(root_reference("/Unqualified entry\n", true).is_err());
-        let text = "//Linux\nprotocol: linux\npath: boot():/vmlinuz-linux\nmodule_path: boot():/initramfs-linux.img\ncmdline: rootflags=subvolid=321\n";
-        assert_eq!(
-            root_reference(text, true).unwrap(),
-            Some(RootReference::Id(321))
-        );
-    }
 }

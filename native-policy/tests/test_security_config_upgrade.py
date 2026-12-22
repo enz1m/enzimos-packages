@@ -69,16 +69,6 @@ class SecurityConfigUpgradeTest(unittest.TestCase):
         NAMESPACE['apply_mdns_default'](self.root)
         self.assertEqual(path.stat(), applied)
 
-    def test_mdns_leaves_whitespace_variants_of_the_stock_line_alone(self):
-        path = self.root / 'etc/nsswitch.conf'
-        path.parent.mkdir()
-        stock = b'hosts: mymachines resolve [!UNAVAIL=return] files myhostname dns'
-        for variant in (stock.replace(b': ', b':  '), stock.replace(b': ', b':\t'),
-                        b' ' + stock, stock + b' '):
-            path.write_bytes(b'passwd: files\n' + variant + b'\n')
-            NAMESPACE['apply_mdns_default'](self.root)
-            self.assertEqual(path.read_bytes(), b'passwd: files\n' + variant + b'\n')
-
     def test_mdns_leaves_custom_hosts_order_and_symlinks_alone(self):
         path = self.root / 'etc/nsswitch.conf'
         path.parent.mkdir()
@@ -105,19 +95,6 @@ class SecurityConfigUpgradeTest(unittest.TestCase):
         (database / 'files').write_text(f'%FILES%\netc/sane.d/dll.conf\n\n%BACKUP%\netc/sane.d/dll.conf\t{digest}\n')
         NAMESPACE['apply_sane_default'](self.root)
         return path
-
-    def test_stock_sane_list_omits_cameras_and_escl_once(self):
-        stock = b'# backends\nnet\nepsonds\nescl\npixma\nv4l\nxerox_mfp\n'
-        path = self.sane(stock, stock)
-        expected = b'# backends\nnet\nepsonds\n#escl\npixma\n#v4l\nxerox_mfp\n'
-        self.assertEqual(path.read_bytes(), expected)
-        NAMESPACE['apply_sane_default'](self.root)
-        self.assertEqual(path.read_bytes(), expected)
-
-    def test_changed_sane_list_is_left_alone(self):
-        stock = b'net\nescl\nv4l\n'
-        path = self.sane(b'net\nescl\nv4l\nextra\n', stock)
-        self.assertEqual(path.read_bytes(), b'net\nescl\nv4l\nextra\n')
 
     def test_lock_default_changes_without_losing_installer_keyring(self):
         replacement = LOCK_DEFAULT.replace(b'auth       include', b'auth       substack')

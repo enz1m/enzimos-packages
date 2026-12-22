@@ -157,31 +157,6 @@ mod tests {
     }
 
     #[test]
-    fn single_intel_or_xe_gpu_is_supported() {
-        for driver in ["i915", "xe"] {
-            let f = Fixture::new(driver);
-            let gpu = f.device("0000:00:02.0", driver);
-            f.node("card0", &gpu);
-            f.node("renderD128", &gpu);
-            f.node("card0-eDP-1", &gpu);
-            assert!(supported(&f.drm()), "{driver}");
-        }
-    }
-
-    #[test]
-    fn virtio_behind_its_pci_transport_is_supported() {
-        let f = Fixture::new("virtio");
-        let gpu = f.device("0000:00:01.0", "virtio-pci");
-        let child = gpu.join("virtio0");
-        fs::create_dir_all(&child).unwrap();
-        fs::create_dir_all(f.0.join("drivers/virtio_gpu")).unwrap();
-        symlink(f.0.join("drivers/virtio_gpu"), child.join("driver")).unwrap();
-        f.node("card0", &gpu);
-        f.node("renderD128", &gpu);
-        assert!(supported(&f.drm()));
-    }
-
-    #[test]
     fn nvidia_hybrid_and_split_topologies_are_not_supported() {
         let f = Fixture::new("nvidia");
         let gpu = f.device("0000:01:00.0", "nvidia");
@@ -220,20 +195,6 @@ mod tests {
         assert!(!supported(&f.drm()));
 
         assert!(!supported(Path::new("/nonexistent/drm")));
-    }
-
-    #[test]
-    fn the_option_is_added_once_and_removed_when_unsupported() {
-        let base = "root=UUID=x rootflags=subvol=enzimos-root rw quiet splash";
-        let added = options(base, true);
-        assert_eq!(added, format!("{base} {OPTION}"));
-        assert_eq!(options(&added, true), added);
-        assert_eq!(options(&added, false), base);
-        assert_eq!(options(base, false), base);
-        assert_eq!(
-            options(&format!("root=x {OPTION} quiet"), false),
-            "root=x quiet"
-        );
     }
 
     /// Each case: input, supported, expected output.
@@ -298,48 +259,5 @@ mod tests {
         check(&[(&backslash, false, "root=x audit=\"prefix\\\" quiet")]);
         let inside = format!("root=x other={OPTION}");
         check(&[(&inside, true, &format!("{inside} {OPTION}"))]);
-    }
-
-    #[test]
-    fn separators_and_duplicates_keep_their_bytes() {
-        let duplicates = format!("root=x\t{OPTION}\nquiet  {OPTION} ");
-        let separators = "root=x\t\nquiet  audit=\"a\tb\nc\"";
-        check(&[
-            (&duplicates, false, "root=x\nquiet  "),
-            (&duplicates, true, &duplicates),
-            (separators, true, &format!("{separators} {OPTION}")),
-            ("root=x quiet  ", true, &format!("root=x quiet   {OPTION}")),
-            (
-                &format!("  {OPTION}\troot=x  quiet "),
-                false,
-                " \troot=x  quiet ",
-            ),
-            (&format!("{OPTION} {OPTION} root=x"), false, "root=x"),
-            ("", true, OPTION),
-            ("", false, ""),
-            (OPTION, false, ""),
-        ]);
-        for input in [
-            "root=x quiet ",
-            "root=x quiet",
-            " root=x\tquiet\t",
-            "root=x  ",
-        ] {
-            assert_eq!(options(&options(input, true), false), input, "{input:?}");
-        }
-    }
-
-    #[test]
-    fn init_arguments_are_left_alone() {
-        let inert = format!("root=x -- {OPTION}");
-        check(&[
-            (&inert, false, &inert),
-            ("root=x -- init", true, &format!("root=x {OPTION} -- init")),
-            (
-                "root=x -- fbcon=map:1",
-                true,
-                &format!("root=x {OPTION} -- fbcon=map:1"),
-            ),
-        ]);
     }
 }

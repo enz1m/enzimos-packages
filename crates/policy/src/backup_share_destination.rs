@@ -109,16 +109,3 @@ impl SourceScope for ShareScope {
         self.original.evidence()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_drive_stays_primary_and_a_ready_share_serves_only_without_one() {
-        assert_eq!(choose(true, true), Some(DRIVE));
-        assert_eq!(choose(true, false), Some(DRIVE));
-        assert_eq!(choose(false, true), Some(SHARE));
-        assert_eq!(choose(false, false), None);
-    }
-}

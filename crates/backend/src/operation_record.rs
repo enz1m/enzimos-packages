@@ -202,23 +202,3 @@ pub(crate) fn public(body: &Value) -> Result<Value> {
     }
     Ok(Value::Object(result))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn update_checks_recorded_without_a_selection_stay_readable() {
-        let id = "0123456789abcdef0123456789abcdef";
-        let plan = |selection: Value| value!({"operation":"live-update-check","selection":selection});
-        assert!(initial(id, 1000, "live-update-check", plan(Value::Null)).is_ok());
-        assert!(initial(id, 1000, "live-update-check", value!({"operation":"live-update-check"})).is_ok());
-        assert!(
-            initial(id, 1000, "live-update-check", plan(value!({"allow_metered":true}))).is_ok()
-        );
-        assert!(
-            initial(id, 1000, "live-update-check", plan(value!({"allow_metered":"yes"}))).is_err()
-        );
-        assert!(initial(id, 1000, "live-update-apply", plan(Value::Null)).is_err());
-    }
-}

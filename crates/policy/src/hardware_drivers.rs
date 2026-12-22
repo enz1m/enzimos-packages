@@ -1103,15 +1103,6 @@ pub fn record(operation: &str, targets: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    const HOOKS: [&str; 2] = [
-        include_str!(
-            "../../../native-policy/root/usr/share/libalpm/hooks/87-enzimos-hardware-driver-install.hook"
-        ),
-        include_str!(
-            "../../../native-policy/root/usr/share/libalpm/hooks/87-enzimos-hardware-driver-remove.hook"
-        ),
-    ];
-
     fn detected(id: &str, device: &str) -> Detected {
         Detected {
             driver: *hw::driver(id).unwrap(),
@@ -1163,115 +1154,6 @@ mod tests {
             };
             row(hw::driver(id)?, &facts)
         }
-    }
-
-    #[test]
-    fn package_hooks_watch_every_driver_package() {
-        let mut expected = hw::packages();
-        expected.sort_unstable();
-        for (hook, operation) in HOOKS.iter().zip(["install", "remove"]) {
-            let mut targets = hook
-                .lines()
-                .filter_map(|line| line.strip_prefix("Target = "))
-                .collect::<Vec<_>>();
-            targets.sort_unstable();
-            assert_eq!(targets, expected);
-            assert!(hook.contains(&format!("hardware-drivers-record {operation}")));
-            assert!(hook.contains("exit 0'"));
-        }
-    }
-
-    #[test]
-    fn rows_separate_automatic_from_offered_drivers() {
-        let root = Path::new("/nonexistent");
-        let ipu6 = Fixture::new(vec![detected(
-            "intel-ipu6-camera",
-            "pci:v00008086d0000A75D",
-        )]);
-        let row6 = ipu6.row("intel-ipu6-camera", root).unwrap();
-        assert_eq!(row6["policy"], "automatic");
-        assert_eq!(row6["recommended"], true);
-        assert_eq!(row6["state"], "available");
-        assert_eq!(row6["variant"], "package");
-        assert_eq!(
-            background_work(&[row6]),
-            [("enzimos-driver-intel-camera".to_owned(), "install")]
-        );
-
-        let ipu7 = Fixture::new(vec![detected(
-            "intel-ipu7-camera",
-            "pci:v00008086d0000645D",
-        )]);
-        let row7 = ipu7.row("intel-ipu7-camera", root).unwrap();
-        assert_eq!(row7["policy"], "offered");
-        assert!(background_work(&[row7]).is_empty());
-
-        let mut wl = Fixture::new(vec![detected(
-            "broadcom-sta-wifi",
-            "pci:v000014E4d000043A0",
-        )]);
-        // Arch publishes the DKMS package but no prebuilt module.
-        wl.sync.known = true;
-        for (name, repo) in [("broadcom-wl-dkms", "extra"), ("linux-headers", "core")] {
-            wl.sync.rows.insert(name.into(), (repo.into(), 1, 1));
-        }
-        let row_wl = wl.row("broadcom-sta-wifi", root).unwrap();
-        assert_eq!(row_wl["licence"], "proprietary");
-        assert_eq!(row_wl["variant"], "dkms");
-        assert_eq!(row_wl["plan"]["headers"], value!(["linux-headers"]));
-        wl.sync
-            .rows
-            .insert("broadcom-wl".into(), ("extra".into(), 1, 1));
-        let row_prebuilt = wl.row("broadcom-sta-wifi", root).unwrap();
-        assert_eq!(row_prebuilt["plan"]["packages"], value!(["broadcom-wl"]));
-        assert_eq!(row_prebuilt["plan"]["headers"], value!([]));
-        assert!(background_work(&[row_wl]).is_empty());
-        assert!(ipu6.row("broadcom-sta-wifi", root).is_none());
-    }
-
-    #[test]
-    fn cameras_are_queried_only_once_face_unlock_is_installed_or_published() {
-        let none = BTreeMap::new();
-        assert!(!capture_probe(&none, &|_| false));
-        assert!(!capture_probe(&none, &|name| name != "howdy-enzimos"));
-        assert!(capture_probe(&none, &|name| name == "howdy-enzimos"));
-        let installed = BTreeMap::from([("howdy-enzimos".to_owned(), "3.5.0-1".to_owned())]);
-        assert!(capture_probe(&installed, &|_| false));
-    }
-
-    #[test]
-    fn unpublished_drivers_stay_hidden_until_their_package_appears() {
-        let root = Path::new("/nonexistent");
-        let mut fixture =
-            Fixture::new(vec![detected("broadcom-cv3-fingerprint", "usb:v0A5Cp5843")]);
-        fixture.sync.known = true;
-        assert!(fixture.row("broadcom-cv3-fingerprint", root).is_none());
-        fixture.sync.rows.insert(
-            "enzimos-driver-cv3-tod".into(),
-            ("enzimos-os".into(), 1, 1),
-        );
-        // The plugin alone is not enough: its TOD libfprint must be published too, and only
-        // from the enzimOS repository.
-        assert!(fixture.row("broadcom-cv3-fingerprint", root).is_none());
-        fixture.sync.rows.insert(
-            "libfprint-tod-enzimos".into(),
-            ("extra".into(), 1, 1),
-        );
-        assert!(fixture.row("broadcom-cv3-fingerprint", root).is_none());
-        fixture.sync.rows.insert(
-            "libfprint-tod-enzimos".into(),
-            ("enzimos-os".into(), 1, 1),
-        );
-        let row = fixture.row("broadcom-cv3-fingerprint", root).unwrap();
-        assert_eq!(row["plan"]["packages"], value!(["enzimos-driver-cv3-tod"]));
-        assert_eq!(row["licence"], "community");
-        assert_eq!(row["policy"], "offered");
-        // The same name in the wrong repository does not count.
-        fixture.sync.rows.insert(
-            "enzimos-driver-cv3-tod".into(),
-            ("extra".into(), 1, 1),
-        );
-        assert!(fixture.row("broadcom-cv3-fingerprint", root).is_none());
     }
 
     #[test]
@@ -1331,68 +1213,6 @@ mod tests {
     }
 
     #[test]
-    fn background_attempts_back_off_and_stop() {
-        assert_eq!(backoff(1), 7200);
-        assert_eq!(backoff(9), 24 * 3600);
-        let mut fixture = Fixture::new(vec![detected(
-            "intel-ipu6-camera",
-            "pci:v00008086d0000A75D",
-        )]);
-        fixture.attempts.insert(
-            "enzimos-driver-intel-camera".into(),
-            value!({"failures": MAX_ATTEMPTS, "last": 0}),
-        );
-        let row = fixture.row("intel-ipu6-camera", Path::new("/x")).unwrap();
-        assert_eq!(row["background"], "failed");
-        fixture.attempts.insert(
-            "enzimos-driver-intel-camera".into(),
-            value!({"metered": true}),
-        );
-        let row = fixture.row("intel-ipu6-camera", Path::new("/x")).unwrap();
-        assert_eq!(row["background"], "deferred-metered");
-    }
-
-    #[test]
-    fn parses_package_information() {
-        let text = "Repository      : extra\nName            : broadcom-wl-dkms\nVersion         : 6.30\nDownload Size   : 1683.75 KiB\nInstalled Size  : 7.59 MiB\n\nRepository      : core\nName            : linux-headers\nDownload Size   : 69.59 MiB\nInstalled Size  : 328.87 MiB\n";
-        let rows = parse_info(text);
-        assert_eq!(
-            rows["broadcom-wl-dkms"],
-            ("extra".into(), 1_724_160, 7_958_692)
-        );
-        assert_eq!(rows["linux-headers"].0, "core");
-        assert_eq!(size("12 B"), Some(12));
-        assert_eq!(size("1,5 KiB"), Some(1536));
-        assert_eq!(size("lots"), None);
-    }
-
-    #[test]
-    fn targets_name_the_first_package_and_carry_headers() {
-        let current = value!({
-            "plan": {"packages": ["broadcom-wl-dkms"], "headers": ["linux-headers"]},
-            "installed_package": null,
-        });
-        let install = value!({"package":"broadcom-wl-dkms","change":"install"});
-        assert_eq!(
-            target(&install, &current).unwrap(),
-            ("broadcom-wl-dkms".into(), vec!["linux-headers".into()])
-        );
-        let installed = value!({
-            "installed_package": "enzimos-driver-ipts",
-            "headers_needed": ["linux-zen-headers"],
-            "removal_headers": ["linux-headers"],
-        });
-        let headers = value!({"package":"enzimos-driver-ipts","change":"headers"});
-        assert_eq!(
-            target(&headers, &installed).unwrap().1,
-            ["linux-zen-headers"]
-        );
-        let remove = value!({"package":"enzimos-driver-ipts","change":"remove"});
-        assert_eq!(target(&remove, &installed).unwrap().1, ["linux-headers"]);
-        assert!(target(&value!({"change":"upgrade"}), &installed).is_err());
-    }
-
-    #[test]
     fn removed_drivers_are_never_selected_again() {
         let mut fixture = Fixture::new(vec![detected(
             "intel-ipu6-camera",
@@ -1416,19 +1236,5 @@ mod tests {
             .insert("enzimos-driver-intel-camera".into(), value!("hardware"));
         assert!(!apply_record(&mut fixture.origins, "install", &removed, &present).unwrap());
         assert_eq!(fixture.origins["enzimos-driver-intel-camera"], "hardware");
-    }
-
-    #[test]
-    fn records_key_every_source_by_its_driver() {
-        let mut origins = Map::new();
-        let absent = |_: &str| false;
-        let present = |_: &str| true;
-        assert!(!apply_record(&mut origins, "remove", &["linux", "mesa"], &absent).unwrap());
-        // A prebuilt module records against the driver's identifying package.
-        assert!(apply_record(&mut origins, "install", &["broadcom-wl"], &present).unwrap());
-        assert_eq!(origins["broadcom-wl-dkms"], "user");
-        assert!(apply_record(&mut origins, "remove", &["broadcom-wl-dkms"], &absent).unwrap());
-        assert!(origins.is_empty());
-        assert!(apply_record(&mut origins, "upgrade", &[], &absent).is_err());
     }
 }

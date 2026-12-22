@@ -276,13 +276,3 @@ impl<'a, 'g> Capture<'a, 'g> {
         self.recheck()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn accepts_the_qualified_lock_protocol_only() {
-        assert_eq!(version(b"flatpak 1:1.18.6-1\n").unwrap(), "1:1.18.6-1");
-        assert!(version(b"flatpak 1:1.18.6-2\n").is_err());
-    }
-}

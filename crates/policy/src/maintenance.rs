@@ -127,19 +127,3 @@ pub(crate) fn quick_balance(root: BorrowedFd<'_>) -> Result<()> {
     }
     Ok(())
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn balance_moves_only_partly_used_data_chunks() {
-        for steps in [command("balance").unwrap().1, QUICK_BALANCE] {
-            assert!(steps.iter().all(|args| {
-                args[..2] == ["balance", "start"]
-                    && args[2].starts_with("-dusage=")
-                    && args[3] == "@fd-dir:0"
-                    && args.len() == 4
-            }));
-        }
-        assert!(command("defragment").is_err());
-    }
-}

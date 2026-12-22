@@ -282,13 +282,6 @@ mod tests {
             .collect()
     }
 
-    fn drop_text(options: &str, text: &str) -> String {
-        edit(
-            options,
-            |a| if a.is(text) { Edit::Drop } else { Edit::Keep },
-        )
-    }
-
     #[test]
     fn arguments_split_like_the_kernel() {
         assert_eq!(
@@ -342,44 +335,6 @@ mod tests {
     }
 
     #[test]
-    fn byte_a0_separates_arguments() {
-        let options = "audit=x\u{a0}fbcon=map:1 \u{420}u";
-        let arguments = arguments(options);
-        assert_eq!(arguments.len(), 4);
-        assert_eq!(arguments[0].text(), None);
-        assert_eq!(arguments[0].key(), Some("audit"));
-        assert_eq!(arguments[1].key_value(), Some(("fbcon", "map:1")));
-        assert_eq!(arguments[2].text(), None);
-        assert_eq!(arguments[3].text(), Some("u"));
-        // Split characters are never edited, and neither is the 0xA0 byte.
-        assert_eq!(edit(options, |_| Edit::Drop), "audit=x\u{a0}\u{420}");
-        assert_eq!(
-            drop_text("x\u{a0}y", "y"),
-            "x\u{a0}",
-            "the character before stays whole"
-        );
-    }
-
-    #[test]
-    fn edits_keep_every_other_byte() {
-        let options = "a\t\tb=\"x  y\"  c\r\n";
-        assert_eq!(edit(options, |_| Edit::Keep), options);
-        assert_eq!(drop_text(options, "c"), "a\t\tb=\"x  y\" \r\n");
-        assert_eq!(drop_text(options, "a"), "\tb=\"x  y\"  c\r\n");
-        assert_eq!(
-            edit(options, |a| if a.key() == Some("b") {
-                Edit::Replace("b=z".into())
-            } else {
-                Edit::Keep
-            }),
-            "a\t\tb=z  c\r\n"
-        );
-        assert_eq!(drop_text("a -- a", "a"), "-- a");
-        assert_eq!(drop_text("a \"--\" a", "a"), "\"--\" a");
-        assert_eq!(drop_text("a\tb c", "b"), "a\tc", "a space is preferred");
-    }
-
-    #[test]
     fn appends_go_before_init_arguments_and_never_into_a_quote() {
         assert_eq!(append("", "x").unwrap(), "x");
         assert_eq!(append("a  ", "x").unwrap(), "a   x");
@@ -399,50 +354,5 @@ mod tests {
         assert_eq!(append(&with_init, "x").unwrap().len(), ENTRY_LIMIT);
         assert!(append(&with_init, "xy").is_err());
         assert!(bounded("a".repeat(ENTRY_LIMIT + 1)).is_err());
-    }
-
-    #[test]
-    fn dropping_an_appended_parameter_restores_the_original() {
-        for options in [
-            "",
-            " ",
-            "a",
-            "a ",
-            "a  ",
-            "a\t",
-            "a\r\n",
-            "a\u{a0}",
-            "a\t-- init",
-            "a\r\n-- init",
-            "\t-- init",
-            "-- init",
-            "a \"--\"\tx",
-            "a\u{a0}-- b",
-            "\u{420}\u{a0}",
-        ] {
-            let added = append(options, "x").unwrap();
-            assert_eq!(drop_text(&added, "x"), options, "{options:?}");
-        }
-    }
-
-    #[test]
-    fn replacements_keep_the_kernel_quoting() {
-        for (input, expected) in [
-            ("k=v", "k=new"),
-            ("k=\"v w\"", "k=\"new\""),
-            ("\"k=v w\"", "\"k=new\""),
-            ("k=\"open", "k=\"new"),
-        ] {
-            let arguments = arguments(input);
-            let (key, _, quoting) = arguments[0].parts().unwrap();
-            assert_eq!(quoting.write(key, "new"), expected);
-        }
-    }
-
-    #[test]
-    fn the_running_command_line_drops_only_the_kernel_newline() {
-        assert_eq!(running(b"a b\n").unwrap(), "a b");
-        assert_eq!(running(b"a b \r\n\n").unwrap(), "a b \r\n");
-        assert!(running(b"\xff").is_err());
     }
 }

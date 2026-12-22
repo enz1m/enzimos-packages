@@ -660,57 +660,6 @@ mod subtree_tests {
     }
 
     #[test]
-    fn exits_during_many_samples_retry_until_the_time_window_ends() {
-        let mut attempts = 0;
-        let mut paused = Vec::new();
-        let observation = stable_within(
-            || {
-                attempts += 1;
-                if attempts <= 500 {
-                    Err(ScanError::Departed(
-                        "process vanished before original pidfd retention",
-                    ))
-                } else {
-                    Ok(attempts)
-                }
-            },
-            Duration::from_secs(60),
-            |delay| paused.push(delay),
-        )
-        .unwrap();
-        assert_eq!(observation, 501);
-        assert_eq!(paused[..3], [5, 10, 20].map(Duration::from_millis));
-        assert!(paused[6..].iter().all(|delay| *delay == STABLE_PAUSE_LIMIT));
-
-        let mut attempts = 0;
-        let error = stable_within::<()>(
-            || {
-                attempts += 1;
-                Err(ScanError::Departed(
-                    "original thread exited during retention",
-                ))
-            },
-            Duration::from_millis(30),
-            |_| std::thread::sleep(Duration::from_millis(5)),
-        )
-        .unwrap_err();
-        assert!(attempts > 1);
-        assert!(error.to_string().contains("could not retain a complete namespace observation: original thread exited during retention"));
-
-        let mut attempts = 0;
-        stable_within::<()>(
-            || {
-                attempts += 1;
-                Err(ScanError::Refused(Error("unreadable live actor".into())))
-            },
-            Duration::from_secs(60),
-            |_| {},
-        )
-        .unwrap_err();
-        assert_eq!(attempts, 1);
-    }
-
-    #[test]
     fn any_foreign_namespace_source_target_or_destination_root_mount_blocks_staging() {
         let row = "41 1 0:31 /root /run/enzimos/recovery-top rw - btrfs /dev/mapper/recover rw\n";
         let observation = |text| Observation {

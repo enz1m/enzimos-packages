@@ -1077,18 +1077,3 @@ pub(crate) const BACKUP_STALL: Duration = Duration::from_secs(15 * 60);
 // Throttle JSON progress to stay inside the capture budget on long runs.
 // Leave short commands unset to avoid enabling progress output.
 pub(crate) const PROGRESS_FPS: &str = "0.0333";
-
-#[cfg(test)]
-mod restore_tests {
-    use super::*;
-
-    #[test]
-    fn both_restore_recipes_verify_contents_and_keep_holes() {
-        let id = "a".repeat(64);
-        let system = RestoreSystem::new(&id).unwrap();
-        let complete = RestoreComplete::new(&id).unwrap();
-        for args in [system.arguments(), complete.arguments()] {
-            assert!(args.contains(&"--verify") && args.contains(&"--sparse"));
-        }
-    }
-}

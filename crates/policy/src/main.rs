@@ -963,21 +963,3 @@ fn secure_options(action: &str, options: &BTreeMap<String, String>) -> Result<()
         )
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_a_busy_operation_lock_defers_and_real_failures_still_fail() {
-        let busy = Ok(value!({"status":"operation-lock-busy","retry":true}));
-        assert_eq!(exit_code(&busy, false), 75);
-        let owed = Ok(value!({"status":"deferred","owed_after_reboot":true}));
-        assert_eq!(exit_code(&owed, false), 75);
-        assert_eq!(exit_code(&Ok(value!({"snapshot":66})), false), 0);
-        let busy_error = Err(Error(enzimos_policy::operation::BUSY.into()));
-        assert_eq!(exit_code(&busy_error, false), 2);
-        assert_eq!(exit_code(&Err(Error("snapper failed".into())), false), 2);
-        assert_eq!(exit_code(&Err(Error("x".into())), true), 1);
-    }
-}

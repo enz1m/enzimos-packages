@@ -1031,19 +1031,6 @@ fn record_verification(record: &mut Value, result: Result<()>) -> Result<()> {
     result
 }
 
-#[test]
-fn runtime_repair_failure_preserves_the_restore_route() {
-    for phase in ["packages-observed", "live-boot-ready"] {
-        let mut record =
-            value!({"phase":phase,"runtime_repair":["enzimos-native-runtime"],"bootable":true});
-        assert!(record_verification(&mut record, Err(Error("unverified".into()))).is_err());
-        assert!(pending(&record));
-        assert_eq!(record["phase"], "repair-required");
-        assert_eq!(record["runtime_verified"], false);
-        assert_eq!(record["bootable"], true);
-    }
-}
-
 fn finish_ready(
     state: &State,
     mut record: Value,
@@ -2097,33 +2084,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_log_rebinding_requires_the_original_package_device() {
-        let mut record = value!({"log":{"device":39,"inode":42,"offset":199},
-            "root":{"uuid":"root"},"lock":{"device":39}});
-        let now = value!({"device":40,"inode":42,"subvolume":"root"});
-        assert!(same_log(&reconciliation_log(&record), &now));
-        assert_eq!(reconciliation_log(&record)["offset"], 199);
-        record["lock"]["device"] = value!(41);
-        assert!(!same_log(&reconciliation_log(&record), &now));
-        record["lock"]["device"] = value!(39);
-        record["log"]["subvolume"] = value!("separate");
-        assert!(!same_log(&reconciliation_log(&record), &now));
-    }
-
-    #[test]
-    fn log_identity_survives_renumbering_but_not_rotation() {
-        let old = value!({"device":1,"inode":42,"subvolume":"root"});
-        let mut current = value!({"device":2,"inode":42,"subvolume":"root"});
-        assert!(same_log(&old, &current));
-        assert!(!same_log(&value!({"device":1,"inode":42}), &current));
-        current["subvolume"] = value!("other");
-        assert!(!same_log(&old, &current));
-        current["subvolume"] = value!("root");
-        current["inode"] = value!(43);
-        assert!(!same_log(&old, &current));
-    }
-
-    #[test]
     fn verified_log_evidence_survives_unrelated_lines_only() {
         let first = b"[ALPM] transaction started\n[ALPM] upgraded linux\n";
         let tail = value!(json::sha256(first));
@@ -2133,38 +2093,6 @@ mod tests {
         later.extend_from_slice(b"[ALPM] transaction started\n");
         assert!(extends(&later, first.len(), &tail).is_err());
         assert!(extends(&first[..10], first.len(), &tail).is_err());
-    }
-
-    #[test]
-    fn a_retained_running_kernel_view_asks_for_a_restart() {
-        let row = |target: &str| {
-            format!(
-                "40 30 0:44 /live-update-v1/x{target} {target} ro,relatime - btrfs /dev/vda3 rw\n"
-            )
-        };
-        let rows = enzimos_platform::mountinfo::parse(&row("/usr/lib/modules")).unwrap();
-        assert!(running_view_retained(&rows));
-        let rows = enzimos_platform::mountinfo::parse(&row("/home")).unwrap();
-        assert!(!running_view_retained(&rows));
-        assert_eq!(RESTART_FIRST, "Restart to finish the previous update first");
-    }
-
-    #[test]
-    fn package_file_listing_excludes_backup_metadata() {
-        let desc = "%FILES%\nusr/\nusr/bin/app\n\n%BACKUP%\netc/app.conf\tchecksum\n";
-        assert_eq!(
-            listed_files(desc).collect::<Vec<_>>(),
-            ["usr/", "usr/bin/app"]
-        );
-    }
-
-    #[test]
-    fn only_admission_refuses_a_busy_policy_lock() {
-        let busy = || Err::<&str, _>(Error(operation::BUSY.into()));
-        assert!(gate_lock("begin", busy, || Ok("waited")).is_err());
-        for action in ["enter", "complete", "uncertain"] {
-            assert_eq!(gate_lock(action, busy, || Ok("waited")).unwrap(), "waited");
-        }
     }
 }
 

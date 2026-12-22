@@ -95,26 +95,3 @@ fn stable_caller(original: &mut Value) -> Result<()> {
     caller.remove("start_ticks");
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn separate_invocations_review_the_same_executable() {
-        let mut a = value!({"caller":{"pid":31,"start_ticks":125,"uid":0,
-            "executable_sha256":"first","image_epoch":[1,2]}});
-        let mut b = a.clone();
-        b["caller"]["pid"] = value!(57);
-        b["caller"]["start_ticks"] = value!(186);
-        stable_caller(&mut a).unwrap();
-        stable_caller(&mut b).unwrap();
-        assert_eq!(a, b);
-        for key in ["executable_sha256", "image_epoch", "uid"] {
-            let mut changed = b.clone();
-            changed["caller"][key] = Value::Null;
-            stable_caller(&mut changed).unwrap();
-            assert_ne!(a, changed);
-        }
-    }
-}

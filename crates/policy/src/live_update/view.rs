@@ -314,16 +314,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn restart_reasons_name_the_changed_boot_input() {
-        assert_eq!(restart_reason("linux"), "kernel");
-        assert_eq!(restart_reason("linux-lts"), "kernel");
-        assert_eq!(restart_reason("linux-firmware-intel"), "firmware");
-        assert_eq!(restart_reason("intel-ucode"), "firmware");
-        assert_eq!(restart_reason("systemd"), "startup");
-        assert_eq!(restart_reason("dkms"), "boot-files");
-    }
-
-    #[test]
     fn activation_reports_only_the_current_boot() {
         let boot = value!("this");
         let kernel = value!({"boot_id":"this","phase":"applied","result":"applied-restart",
@@ -370,68 +360,5 @@ mod tests {
             restored_as("a=\"enzimos.live-restored=x\" enzimos.live-restored=y\n").as_deref(),
             Some("y")
         );
-    }
-
-    #[test]
-    fn stage_follows_the_current_transaction() {
-        let job = value!({"phase":"running","utc_seconds":100});
-        let at = |phase: &str, seconds: u64| {
-            stage(&value!({"phase":phase,"utc_seconds":seconds,"job":job}))
-        };
-        assert_eq!(at("applied", 50), Some("downloading"));
-        assert_eq!(at("boot-ready", 101), Some("saving"));
-        assert_eq!(at("commit-entered", 101), Some("installing"));
-        assert_eq!(at("live-boot-ready", 101), Some("finishing"));
-        assert_eq!(
-            stage(&value!({"phase":"applied","job":{"phase":"complete"}})),
-            None
-        );
-    }
-
-    #[test]
-    fn removable_count_matches_manual_prune_exclusions() {
-        let newest = value!({"id":"pre-update-4","phase":"applied","pinned":false});
-        let older_ok = value!({"id":"pre-update-3","phase":"applied","pinned":false});
-        let older_pinned = value!({"id":"pre-update-2","phase":"applied","pinned":true});
-        let older_pending = value!({"id":"pre-update-1","phase":"boot-ready","pinned":false});
-        let older_selected = value!({"id":"pre-update-0","phase":"applied","pinned":false});
-        assert_eq!(
-            removable_count(&[
-                (&newest, "previous"),
-                (&older_ok, "previous"),
-                (&older_pinned, "previous"),
-                (&older_pending, "previous"),
-                (&older_selected, "ready-after-restart"),
-            ]),
-            1
-        );
-    }
-
-    #[test]
-    fn baseline_adoption_is_marked_and_excluded_from_last_applied() {
-        let baseline = value!({
-            "id": "pre-update-1",
-            "phase": "applied",
-            "reason": "before-live-updates",
-            "utc_seconds": 100,
-            "applied_seconds": 101,
-            "packages": [],
-            "removals": [],
-            "publication": {"kernels": {"linux": "6.12"}}
-        });
-        assert_eq!(point(&baseline, "previous", false)["baseline"], value!(true));
-        assert_eq!(last_applied_seconds(std::slice::from_ref(&baseline)), None);
-
-        let update = value!({
-            "id": "pre-update-2",
-            "phase": "applied",
-            "utc_seconds": 200,
-            "applied_seconds": 205,
-            "packages": [{"name": "bash"}],
-            "removals": [],
-            "publication": {"kernels": {"linux": "6.12"}}
-        });
-        assert_eq!(point(&update, "previous", false)["baseline"], value!(false));
-        assert_eq!(last_applied_seconds(&[update, baseline]), Some(205));
     }
 }

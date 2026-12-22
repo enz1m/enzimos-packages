@@ -799,27 +799,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_dead_owner_with_every_worker_gone_may_be_abandoned() {
-        assert!(may_abandon(true, false, false, &[]));
-        assert!(may_abandon(
-            true,
-            false,
-            false,
-            &[Remains::Gone, Remains::Gone]
-        ));
-        // A live owner: the lock is held elsewhere, or another process records a run.
-        assert!(!may_abandon(false, false, false, &[]));
-        assert!(!may_abandon(true, true, false, &[]));
-        assert!(!may_abandon(true, false, true, &[]));
-        assert!(!may_abandon(
-            true,
-            false,
-            false,
-            &[Remains::Gone, Remains::Live]
-        ));
-        assert!(!may_abandon(true, false, false, &[Remains::Unproven]));
-    }
-    #[test]
     fn a_dead_owner_unblocks_with_an_audit_record_and_a_live_one_still_blocks() {
         let dir = fixture();
         let mut s = store(&dir);

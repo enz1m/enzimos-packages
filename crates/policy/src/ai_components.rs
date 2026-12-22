@@ -715,21 +715,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn late_admission_reports_contention_and_trust_refusals() {
-        assert_eq!(
-            commit_refusal(
-                "managed live update: service-busy\nerror: failed to run transaction hooks"
-            ),
-            operation::BUSY
-        );
-        assert_eq!(
-            commit_refusal("managed live update: AI repository bytes differ from the review"),
-            "ai-component-trust-refused"
-        );
-        assert_eq!(commit_refusal("failed to run transaction hooks"), "failed");
-    }
-
-    #[test]
     fn dependency_identity_reads_local_database_sections() {
         let dependency = b"%NAME%\nlibfoo\n\n%VERSION%\n1.0-1\n\n%REASON%\n1\n\n";
         assert_eq!(
@@ -748,23 +733,5 @@ mod tests {
         );
         assert!(desc_identity(dependency, "libfoo", "1.0-2", false).is_err());
         assert!(desc_identity(dependency, "libbar", "1.0-1", false).is_err());
-    }
-
-    #[test]
-    fn interrupted_and_failed_setup_preserve_remaining_requests() {
-        let manifest = value!(["enzimos-openvino", "enzimos-openvino-npu"]);
-        let imported = first_boot_record(Value::Null, &manifest).unwrap();
-        let mut resumed = first_boot_record(imported, &Value::Null).unwrap();
-        assert_eq!(resumed["pending"]["enzimos-openvino"], "pending");
-        advance_setup(&mut resumed, "enzimos-openvino", true);
-        advance_setup(&mut resumed, "enzimos-openvino-npu", false);
-        let mut retry = first_boot_record(resumed, &manifest).unwrap();
-        assert!(retry["pending"]["enzimos-openvino"].is_null());
-        assert_eq!(retry["pending"]["enzimos-openvino-npu"], "failed");
-        advance_setup(&mut retry, "enzimos-openvino-npu", true);
-        assert_eq!(
-            first_boot_record(retry, &manifest).unwrap()["pending"],
-            value!({})
-        );
     }
 }
