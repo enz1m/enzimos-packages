@@ -176,6 +176,8 @@ fn tpm_fallback_message(line: &str) -> bool {
         // A token bound to another PCR policy key has no signature for this boot.
         || line.starts_with("No signature for current PCR policy in TPM2 signature JSON")
         || line.contains("falling back to traditional unlocking")
+            // The start screen cancels the PIN question when a recovery key is typed there.
+            && !line.ends_with(": Operation canceled")
             && (line.starts_with("TPM2 ")
                 || line.starts_with("No TPM2 metadata matching the current system state "))
 }
