@@ -211,6 +211,15 @@ pub(crate) fn archive_retried_input(id: &str, manifest: &Value) -> Result<()> {
 /// Fails when `options` contains a recovery marker, a package transaction is running, or
 /// publication fails.
 pub fn publish_locked(options: &str, lock: &files::Lock) -> Result<Value> {
+    publish(options, lock, &mut || Ok(()))
+}
+
+/// Calls `begin` after every check, right before the first durable write.
+pub(crate) fn publish(
+    options: &str,
+    lock: &files::Lock,
+    begin: &mut dyn FnMut() -> Result<()>,
+) -> Result<Value> {
     records::command_line(options)?;
     require(
         !options
@@ -286,6 +295,7 @@ pub fn publish_locked(options: &str, lock: &files::Lock) -> Result<Value> {
     idle.recheck()?;
     input.recheck()?;
     volume.recheck()?;
+    begin()?;
     publications.save(&id, publication.clone(), None, lock)?;
     idle.publication_checkpoint(&id, None, Some(&publication))?;
     registry.save(&id, record.clone(), None, lock)?;

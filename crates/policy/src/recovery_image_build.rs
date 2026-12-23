@@ -352,8 +352,66 @@ pub fn retry_preparation(
     Ok(value!({"status":"recovery-preparation-completed"}))
 }
 
-/// Automatic first boot claims one durable attempt before invoking any builder.
-/// Failures retain the attempt; an administrator may separately review/build.
+const TRIES: &str = "recovery-image-tries";
+const MAX_TRIES: usize = 3;
+
+/// Count this start. An unreadable count is treated as the last try.
+fn count_try(parent: &File, owner: u32) -> Result<usize> {
+    let tries = match files::optional_relative(parent, Path::new(TRIES))? {
+        None => 1,
+        Some(file) => files::read_file(&file, 16, Some(owner), true)
+            .ok()
+            .and_then(|body| {
+                std::str::from_utf8(&body)
+                    .ok()?
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+            })
+            .map_or(MAX_TRIES, |tries| tries.saturating_add(1)),
+    };
+    files::atomic_relative(
+        parent,
+        Path::new(TRIES),
+        tries.to_string().as_bytes(),
+        0o600,
+        Some(owner),
+        true,
+        16,
+    )?;
+    Ok(tries)
+}
+
+/// Someone may be using Pacman while the first start still prepares recovery.
+fn wait_for_pacman(timeout: Duration) -> Result<()> {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::fs::symlink_metadata("/var/lib/pacman/db.lck").is_ok() {
+        require(
+            std::time::Instant::now() < deadline,
+            "package transaction prevents image build",
+        )?;
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    Ok(())
+}
+
+/// Files that failed tries left behind.
+fn remove_failed_builds() -> Result<()> {
+    let path = Path::new("/var/lib/enzimos/recovery-build");
+    if path.is_dir() {
+        let parent = files::directory(path, Some(0))?;
+        for name in files::directory_names(&parent, 64)? {
+            if name.to_string_lossy().starts_with("build-") {
+                files::remove_tree(&parent, &name, 100_000)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Build the first recovery image. A start that fails before anything is published is
+/// repeated by the next one, up to [`MAX_TRIES`]. Publishing itself is never repeated
+/// automatically: the retained attempt lets Settings offer that, or say that it failed.
 ///
 /// # Errors
 ///
@@ -361,22 +419,38 @@ pub fn retry_preparation(
 pub fn first_boot_locked(release: &str, options: &str, lock: &files::Lock) -> Result<Value> {
     operation::root_only()?;
     identity::safe_id(release)?;
-    let idle = Snapshot::online()?;
-    let parent = idle.guard.control();
-    idle.recheck()?;
-    lock.recheck()?;
+    let guard = crate::storage_runtime::Guard::observe()?;
+    let parent = guard.control();
+    // An update since the installation may have replaced the kernel it named.
+    let running = crate::namespaces::kernel_release()?;
+    let release = if Path::new("/usr/lib/modules").join(release).is_dir() {
+        release
+    } else {
+        &running
+    };
     let body = json::canonical(&value!({"schema":1,"boot":operation::boot_id()?,
         "kernel":release,"options":options,"automatic_replay":false}))?;
-    let claim = claim_first_boot(parent, &body)?;
-    idle.recheck()?;
-    lock.recheck()?;
-    let result = build_locked(release, options, lock)?;
+    let mut claim = None;
+    if count_try(parent, 0)? >= MAX_TRIES {
+        claim = Some(claim_first_boot(parent, &body)?);
+    }
+    wait_for_pacman(Duration::from_secs(300))?;
+    remove_failed_builds()?;
+    let result = build(release, options, lock, &mut || {
+        if claim.is_none() {
+            claim = Some(claim_first_boot(parent, &body)?);
+        }
+        Ok(())
+    })?;
     // Successful publication deliberately extends the image journal. Keep the
     // original mounted control identity, then observe the completed idle state.
-    idle.guard.recheck()?;
+    guard.recheck()?;
     Snapshot::online()?.guard.recheck()?;
     lock.recheck()?;
-    claim.finish()?;
+    claim
+        .ok_or_else(|| Error("first-boot recovery attempt missing".into()))?
+        .finish()?;
+    files::remove_tree(parent, TRIES.as_ref(), 1)?;
     Ok(result)
 }
 /// Build a recovery image for `release` with `options` while `lock` is held.
@@ -384,8 +458,17 @@ pub fn first_boot_locked(release: &str, options: &str, lock: &files::Lock) -> Re
 /// # Errors
 ///
 /// Fails when a package transaction is running, inputs are stale, or the build fails.
-#[allow(unsafe_code, reason = "Linux syscall ABI (fstatvfs).")]
 pub fn build_locked(release: &str, options: &str, lock: &files::Lock) -> Result<Value> {
+    build(release, options, lock, &mut || Ok(()))
+}
+
+#[allow(unsafe_code, reason = "Linux syscall ABI (fstatvfs).")]
+fn build(
+    release: &str,
+    options: &str,
+    lock: &files::Lock,
+    begin: &mut dyn FnMut() -> Result<()>,
+) -> Result<Value> {
     identity::safe_id(release)?;
     let idle = Snapshot::online()?;
     require(
@@ -537,7 +620,7 @@ pub fn build_locked(release: &str, options: &str, lock: &files::Lock) -> Result<
             "original staged image artifact changed",
         )?;
     }
-    let published = recovery_image_publish::publish_locked(options, lock)?;
+    let published = recovery_image_publish::publish(options, lock, begin)?;
     for (name, file, epoch) in &staged {
         require(
             files::identity(&file.metadata()?) == *epoch
@@ -560,4 +643,21 @@ pub fn build_locked(release: &str, options: &str, lock: &files::Lock) -> Result<
         "base_initrd_sha256":descriptor["base_initrd_sha256"],"initrd_bytes":initrd.len(),
         "general_recovery_environment":false,"byte_reproducible":false,"firmware_trust":false,"selection_changed":false}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_boot_tries_are_limited_even_with_a_damaged_count() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let owner = enzimos_platform::process_identity::effective_uid();
+        let parent = files::directory(dir.path(), Some(owner)).unwrap();
+        for expected in 1..=MAX_TRIES {
+            assert_eq!(count_try(&parent, owner).unwrap(), expected);
+        }
+        std::fs::write(dir.path().join(TRIES), "?").unwrap();
+        assert_eq!(count_try(&parent, owner).unwrap(), MAX_TRIES);
+    }
 }
