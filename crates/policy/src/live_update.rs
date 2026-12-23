@@ -194,10 +194,12 @@ fn receipt_owner_active(record: &Value) -> bool {
         if holds_lock(pid, dev, ino))
 }
 
-/// Remove a package lock of our own whose holder is gone: every holder also has the
-/// operation lock, which the caller has now.
+/// Remove a package lock of our own whose holder is gone, and finish what it left: every
+/// holder also has the operation lock, which the caller has now.
 fn retire_interrupted_lock(lock: &files::Lock) -> Result<()> {
-    if storage_runtime::live_preview() || !lock_present()? {
+    if storage_runtime::live_preview()
+        || !lock_present()? && !crate::authority_publish::interrupted()
+    {
         return Ok(());
     }
     crate::pacman_lock::PacmanLock::retire_reconcile(lock)

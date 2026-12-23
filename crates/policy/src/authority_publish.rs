@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: MIT
 //! Publish one reviewed legacy ring under both policy and package-manager locks.
 use crate::{
-    authority, authority_build, authority_mount, authority_record, control_record, operation,
-    pacman_lock::PacmanLock, subvolume, transition_idle,
+    authority, authority_build, authority_mount, authority_record, control_record,
+    control_registry, operation, pacman_lock::PacmanLock, recovery_journal::Records,
+    storage_runtime, subvolume, transition_idle,
 };
 use enzimos_platform::{Result, files, json, mount_identity, require};
 use serde_json::{Value, json as value};
-use std::{os::fd::AsFd, path::Path};
+use std::{
+    os::fd::AsFd,
+    path::{Path, PathBuf},
+};
 /// Build and publish a refreshed package authority while `lock` is held.
 ///
 /// # Errors
@@ -40,7 +44,7 @@ pub fn refresh_locked(lock: &files::Lock) -> Result<Value> {
     let after = prepared.hashes();
     let mut record = value!({"schema":1,"id":id,"phase":"intent","boot":operation::boot_id()?,"filesystem_uuid":snapshot.guard.configuration["filesystem_uuid"],"authority":mounted.identity(),"before":before,"after":after,"approved":prepared.approved,"local":prepared.local,"summary":prepared.summary});
     authority_record::validate(&record, &id)?;
-    let directory = Path::new(operation::CONTROL).join("authority-refresh");
+    let directory = journals();
     let journals = files::ensure_directory(&directory, 0o700, 0)?;
     require(
         mount_identity::id(journals.as_fd(), true)? == snapshot.guard.control_mount_id(),
@@ -51,7 +55,7 @@ pub fn refresh_locked(lock: &files::Lock) -> Result<Value> {
     files::atomic(&journal, &json::canonical(&record)?, 0o600, Some(0), false)?;
     snapshot.authority_checkpoint(&id, &record)?;
     // Keep original bytes; never reuse an earlier diagnostic directory.
-    let backup = Path::new(authority_mount::PATH).join(format!(".native-previous-{id}"));
+    let backup = previous(&id);
     files::create_directory(&backup, 0o700, 0)?;
     for name in authority::FILES {
         mounted.recheck(&snapshot.guard)?;
@@ -71,7 +75,7 @@ pub fn refresh_locked(lock: &files::Lock) -> Result<Value> {
         mounted.hashes()? == before,
         "authority drift before publication",
     )?;
-    package_lock.retain_for_review()?;
+    package_lock.retain_on_failure()?;
     record["phase"] = value!("publishing");
     files::atomic(&journal, &json::canonical(&record)?, 0o600, Some(0), true)?;
     snapshot.authority_checkpoint(&id, &record)?;
@@ -118,7 +122,7 @@ pub fn refresh_locked(lock: &files::Lock) -> Result<Value> {
         subvolume::sync(snapshot.guard.control().as_fd())?;
         Ok(())
     })();
-    // A failed native attempt stays blocking and is never silently rolled forward.
+    // A failed attempt is never rolled forward. It blocks until `recover_locked` undid it.
     record["phase"] = value!(if attempted.is_ok() {
         "complete"
     } else {
@@ -131,4 +135,153 @@ pub fn refresh_locked(lock: &files::Lock) -> Result<Value> {
     let mut summary = prepared.summary;
     summary["status"] = value!("authority-refreshed");
     Ok(summary)
+}
+
+fn previous(id: &str) -> PathBuf {
+    Path::new(authority_mount::PATH).join(format!(".native-previous-{id}"))
+}
+
+/// The files in `backup`, checked against the recorded hashes `before`.
+fn saved(backup: &Path, before: &Value, owner: u32) -> Result<Vec<(&'static str, Vec<u8>)>> {
+    let mut saved = Vec::new();
+    for name in authority::FILES {
+        let body = files::read(&backup.join(name), 8 * 1024 * 1024, Some(owner), true)?;
+        require(
+            before[name] == json::sha256(&body),
+            "saved package authority differs from its record",
+        )?;
+        saved.push((name, body));
+    }
+    Ok(saved)
+}
+
+fn restore(authority: &Path, saved: &[(&str, Vec<u8>)], owner: u32) -> Result<()> {
+    for (name, body) in saved {
+        files::atomic_bounded(
+            &authority.join(name),
+            body,
+            if *name == "gpg.conf" { 0o644 } else { 0o600 },
+            Some(owner),
+            true,
+            8 * 1024 * 1024,
+        )?;
+    }
+    Ok(())
+}
+
+fn records(guard: &storage_runtime::Guard) -> Result<Records> {
+    control_registry::read(
+        guard,
+        "authority-refresh",
+        authority_record::MAXIMUM,
+        authority_record::validate,
+    )
+}
+
+fn journals() -> PathBuf {
+    Path::new(operation::CONTROL).join("authority-refresh")
+}
+
+/// Names of record files that were being written at a power cut.
+fn half_written() -> Vec<std::ffi::OsString> {
+    let names = std::fs::read_dir(journals())
+        .into_iter()
+        .flatten()
+        .flatten();
+    names
+        .map(|entry| entry.file_name())
+        .filter(|name| name.to_string_lossy().starts_with(".enzimos-write-"))
+        .collect()
+}
+
+/// Whether a refresh was cut short. Records that cannot be read are left to the
+/// checks before a package change, which refuse them.
+pub(crate) fn interrupted() -> bool {
+    journals().is_dir()
+        && (!half_written().is_empty()
+            || storage_runtime::Guard::observe()
+                .and_then(|guard| records(&guard))
+                .is_ok_and(|rows| rows.values().any(|r| r["phase"] != "complete")))
+}
+
+/// Undo an interrupted publication and owe a new refresh. The caller holds the
+/// operation lock, so no refresh is running. It can be repeated.
+pub(crate) fn recover_locked(lock: &files::Lock, package_lock: &mut PacmanLock) -> Result<()> {
+    lock.recheck()?;
+    let guard = storage_runtime::Guard::observe()?;
+    for name in half_written() {
+        files::remove_tree(&files::directory(&journals(), Some(0))?, &name, 1)?;
+    }
+    let records = records(&guard)?;
+    let boot = operation::boot_id()?;
+    let mut again = false;
+    for (id, record) in records.iter().filter(|(_, r)| r["phase"] != "complete") {
+        // Nothing was replaced before the publishing phase.
+        if record["phase"] != "intent" {
+            let mounted = authority_mount::Authority::observe(&guard)?;
+            require(
+                mounted.identity()["subvolume"]["uuid"] == record["authority"]["subvolume"]["uuid"],
+                "interrupted refresh belongs to another package authority",
+            )?;
+            let saved = saved(&previous(id), &record["before"], 0)?;
+            package_lock.retain_on_failure()?;
+            restore(Path::new(authority_mount::PATH), &saved, 0)?;
+            require(
+                mounted.hashes()? == record["before"],
+                "restored package authority differs",
+            )?;
+            subvolume::sync(files::directory(Path::new(authority_mount::PATH), Some(0))?.as_fd())?;
+        }
+        again |= record["boot"] != boot;
+        crate::deferred_runtime::contended("authority")?;
+        let journals = files::directory(&journals(), Some(0))?;
+        files::remove_tree(&journals, format!("{id}.json").as_ref(), 1)?;
+        subvolume::sync(guard.control().as_fd())?;
+        eprintln!("restored the trusted package keys after an interrupted refresh");
+    }
+    if again {
+        // The owed marker repeats it on the next start if this fails.
+        let _ = operation::query(
+            "/usr/bin/systemctl",
+            &["start", "--no-block", "enzimos-authority-refresh.service"],
+            std::time::Duration::from_secs(30),
+            65536,
+            &[0],
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_interrupted_publication_gets_all_saved_files_back() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let owner = enzimos_platform::process_identity::effective_uid();
+        let backup = dir.path().join("previous");
+        files::create_directory(&backup, 0o700, owner).unwrap();
+        let mut before = value!({});
+        for name in authority::FILES {
+            let body = format!("old {name}");
+            files::atomic(
+                &backup.join(name),
+                body.as_bytes(),
+                0o600,
+                Some(owner),
+                false,
+            )
+            .unwrap();
+            before[name] = value!(json::sha256(body.as_bytes()));
+            std::fs::write(dir.path().join(name), "new").unwrap();
+        }
+        restore(dir.path(), &saved(&backup, &before, owner).unwrap(), owner).unwrap();
+        for name in authority::FILES {
+            let body = std::fs::read(dir.path().join(name)).unwrap();
+            assert_eq!(before[name], json::sha256(&body));
+        }
+        std::fs::write(backup.join("trustdb.gpg"), "damaged").unwrap();
+        assert!(saved(&backup, &before, owner).is_err());
+    }
 }
