@@ -194,9 +194,18 @@ fn receipt_owner_active(record: &Value) -> bool {
         if holds_lock(pid, dev, ino))
 }
 
+/// Remove a package lock of our own whose holder is gone: every holder also has the
+/// operation lock, which the caller has now.
+fn retire_interrupted_lock(lock: &files::Lock) -> Result<()> {
+    if storage_runtime::live_preview() || !lock_present()? {
+        return Ok(());
+    }
+    crate::pacman_lock::PacmanLock::retire_reconcile(lock)
+}
+
 pub(crate) fn external_writer_idle(lock: &files::Lock) -> Result<()> {
     if !enabled()? {
-        return Ok(());
+        return retire_interrupted_lock(lock);
     }
     if let Some(state) = State::optional()? {
         if !restore::trial_running(&state)? {
@@ -219,6 +228,7 @@ pub(crate) fn external_writer_idle(lock: &files::Lock) -> Result<()> {
             }
         }
     }
+    retire_interrupted_lock(lock)?;
     require(
         !lock_present()?,
         "managed Pacman transaction is active or its lock requires review",

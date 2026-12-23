@@ -7,14 +7,14 @@ use crate::{
 use enzimos_platform::{Result, files, json, mount_identity, require};
 use serde_json::{Value, json as value};
 use std::{os::fd::AsFd, path::Path};
-/// Build and publish a refreshed package authority while `_lock` is held.
+/// Build and publish a refreshed package authority while `lock` is held.
 ///
 /// # Errors
 ///
 /// Fails when the authority changes during publication or a build step fails.
-pub fn refresh_locked(_lock: &files::Lock) -> Result<Value> {
+pub fn refresh_locked(lock: &files::Lock) -> Result<Value> {
     operation::root_only()?;
-    let mut package_lock = PacmanLock::acquire()?;
+    let mut package_lock = PacmanLock::reconcile(lock)?;
     let id = format!("authority-{}", files::random_hex(16)?);
     let mut snapshot = transition_idle::Snapshot::authority_refresh(&id)?;
     let mounted = authority_mount::Authority::observe(&snapshot.guard)?;
@@ -71,7 +71,7 @@ pub fn refresh_locked(_lock: &files::Lock) -> Result<Value> {
         mounted.hashes()? == before,
         "authority drift before publication",
     )?;
-    package_lock.retain_on_failure()?;
+    package_lock.retain_for_review()?;
     record["phase"] = value!("publishing");
     files::atomic(&journal, &json::canonical(&record)?, 0o600, Some(0), true)?;
     snapshot.authority_checkpoint(&id, &record)?;

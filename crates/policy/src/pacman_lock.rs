@@ -24,8 +24,8 @@ impl PacmanLock {
     }
     // A crash between acquiring db.lck and writing a receipt must not
     // leave an unidentifiable lock. Publish an exclusive hard link to a
-    // durable private inode. Only reconciliation uses it, always under the
-    // operation lock. Never infer ownership from a lock's age or mode.
+    // durable private inode. Only reconciliation and the keyring refresh use it,
+    // always under the operation lock. Never infer ownership from a lock's age or mode.
     pub(crate) fn reconcile(lock: &files::Lock) -> Result<Self> {
         crate::storage_runtime::initial_namespace()?;
         lock.recheck()?;
@@ -161,6 +161,17 @@ impl PacmanLock {
         self.retain_on_drop = true;
         Ok(())
     }
+    /// From here an interruption leaves an ordinary lock, which nothing removes by itself.
+    pub(crate) fn retain_for_review(&mut self) -> Result<()> {
+        self.retain_on_failure()?;
+        if self.reconcile {
+            let base = format!("/proc/self/fd/{}", self.parent.as_raw_fd());
+            std::fs::remove_file(Path::new(&base).join(".enzimos-reconcile"))?;
+            self.reconcile = false;
+            self.parent.sync_all()?;
+        }
+        self.recheck()
+    }
     #[allow(unsafe_code, reason = "Linux syscall ABI (unlinkat).")]
     pub(crate) fn close(&mut self) -> Result<()> {
         if self.file.is_none() {
@@ -209,5 +220,10 @@ mod tests {
         drop(other);
         drop(PacmanLock::linked(path, owner, true).unwrap());
         assert!(!db.exists());
+        let mut kept = PacmanLock::linked(path, owner, true).unwrap().unwrap();
+        kept.retain_for_review().unwrap();
+        drop(kept);
+        PacmanLock::linked(path, owner, false).unwrap();
+        assert!(db.exists());
     }
 }
