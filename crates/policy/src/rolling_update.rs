@@ -386,6 +386,8 @@ pub(crate) struct Check {
     pub(crate) gpg: PathBuf,
     pub(crate) migration: Option<migration::Config>,
     pub(crate) review: Value,
+    /// Unpacked size of the resolved packages.
+    pub(crate) installed_bytes: u64,
 }
 
 impl Check {
@@ -509,6 +511,7 @@ impl Check {
             configuration: config_path,
             gpg,
             migration,
+            installed_bytes: 0,
             review: value!({"schema":1,"source":source.name(),"inventory_sha256":json::sha256(installed.as_bytes()),
                 "config_sha256":json::sha256(&configuration),"keyring_sha256":keyring_sha256}),
         };
@@ -584,6 +587,7 @@ impl Check {
                 let plan = json::decode(&output.stdout, MAX)?;
                 let packages = json::array(&plan["packages"])?;
                 let removals = json::array(&plan["removals"])?;
+                self.installed_bytes = plan["installed_bytes"].as_u64().unwrap_or(0);
                 self.review["status"] = value!(if packages.is_empty() && removals.is_empty() {
                     "up-to-date"
                 } else {

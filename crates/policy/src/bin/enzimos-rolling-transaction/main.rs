@@ -447,11 +447,15 @@ fn run() -> Result<ExitCode> {
         )?;
         let add = alpm_trans_get_add(handle);
         let mut download_bytes = 0u64;
+        let mut installed_bytes = 0u64;
         let mut cursor = add;
         while let Some(node) = NonNull::new(cursor) {
             let size = alpm_pkg_download_size(node.as_ref().data);
             if let Ok(bytes) = u64::try_from(size) {
                 download_bytes = download_bytes.saturating_add(bytes);
+            }
+            if let Ok(bytes) = u64::try_from(alpm_pkg_get_isize(node.as_ref().data)) {
+                installed_bytes = installed_bytes.saturating_add(bytes);
             }
             cursor = node.as_ref().next;
         }
@@ -459,6 +463,7 @@ fn run() -> Result<ExitCode> {
             "packages": package_rows(add, true)?,
             "removals": package_rows(alpm_trans_get_remove(handle), false)?,
             "download_bytes": download_bytes,
+            "installed_bytes": installed_bytes,
         });
         if !repairs.is_empty() {
             plan["runtime_action"] = value!(runtime_repair::action(&repairs, &plan)?);

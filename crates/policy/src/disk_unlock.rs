@@ -835,6 +835,7 @@ pub fn set_mode(
             },
         "invalid-disk-unlock-input",
     )?;
+    crate::live_update::install_update::disk_unlock_allowed()?;
     require(measured_boot()?, "disk-unlock-unavailable")?;
     authorize()?;
     let lock = operation::lock()?;

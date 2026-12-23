@@ -108,6 +108,7 @@ fn run(args: &[String]) -> Result<Value> {
         ("home-history", "create" | "create-auto") => &[],
         ("home-retention", "plan") => &[],
         ("generation", "confirm-current" | "confirm-rolling") => &[],
+        ("install-update", "settle" | "publishable" | "fetch") => &[],
         ("boot-inventory", "collect" | "collect-native") => &[],
         ("boot-retire", "plan") => &["generation"],
         ("boot-retire", "resume-review") => &["id"],
@@ -326,6 +327,15 @@ fn run(args: &[String]) -> Result<Value> {
         return Err(enzimos_platform::Error(
             "this system installs updates live; use Settings or pacman -Syu".into(),
         ));
+    }
+    if (scope, action) == ("install-update", "settle") {
+        return enzimos_policy::live_update::install_update::settle();
+    }
+    if (scope, action) == ("install-update", "publishable") {
+        return enzimos_policy::live_update::install_update::publishable();
+    }
+    if (scope, action) == ("install-update", "fetch") {
+        return enzimos_policy::live_update::install_update::fetch();
     }
     if (scope, action) == ("update", "activate-migration") {
         return enzimos_policy::rolling_update::activate_migration();

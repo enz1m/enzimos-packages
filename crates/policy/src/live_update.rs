@@ -8,6 +8,7 @@ mod cleanup;
 mod esp_refresh;
 mod flatpak;
 mod impact;
+pub mod install_update;
 mod payloads;
 mod restore;
 mod resume;
@@ -296,7 +297,8 @@ pub fn protect_hook() -> Result<()> {
         )?;
     }
     if !enabled()? {
-        return Ok(());
+        // A kernel hook would replace the boot files of the wrong installed version.
+        return install_update::packages_allowed();
     }
     let record = State::open(false)?
         .read(CURRENT, LIMIT)?

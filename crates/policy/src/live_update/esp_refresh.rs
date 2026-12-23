@@ -19,12 +19,16 @@ const MAX_WRITE: usize = 2 * 1024 * 1024;
 const MARGIN: u64 = super::MIB;
 /// Loader and boot art bytes that earlier enzimOS releases installed.
 const SHIPPED: &str = include_str!("esp_shipped.txt");
-/// Kernel copies the installer writes at the ESP root.
-const ROOT_IMAGES: [&str; 4] = [
+/// Kernel copies the installer writes at the ESP root, also for its own update.
+const ROOT_IMAGES: [&str; 8] = [
     "vmlinuz-linux",
     "vmlinuz-linux-lts",
     "initramfs-linux.img",
     "initramfs-linux-lts.img",
+    "vmlinuz-updated-linux",
+    "vmlinuz-updated-linux-lts",
+    "initramfs-updated-linux.img",
+    "initramfs-updated-linux-lts.img",
 ];
 /// systemd-boot entries the installer writes, unused on Limine (BIOS) installs.
 const BIOS_UNUSED_ENTRIES: [&str; 2] =
@@ -251,7 +255,7 @@ fn installer_entry(text: &str) -> bool {
 
 /// Whether any boot text names the ESP-root file `name` as a path of its own
 /// (`/name` or `boot():/name`), not as the tail of a longer path.
-fn referenced(texts: &crate::root_rebind_plan::Texts, name: &str) -> bool {
+pub(super) fn referenced(texts: &crate::root_rebind_plan::Texts, name: &str) -> bool {
     texts.values().any(|text| {
         text.split(|c: char| c.is_whitespace() || c == '"')
             .map(|token| token.trim_start_matches("boot():"))

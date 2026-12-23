@@ -207,7 +207,7 @@ pub(crate) fn esp_uuid(fstab: &str) -> Result<String> {
     Ok(rows[0].to_owned())
 }
 pub(crate) fn installation_name(name: &str) -> bool {
-    name == "enzimos-root"
+    matches!(name, "enzimos-root" | "enzimos-root-updated")
         || name
             .strip_prefix("restored-")
             .is_some_and(|rest| rest.len() == 24 && rest.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -775,6 +775,7 @@ mod mount_tests {
     #[test]
     fn a_root_from_a_restore_point_is_an_installation() {
         assert!(installation_name("restored-0123456789abcdef01234567"));
+        assert!(installation_name("enzimos-root-updated"));
         assert!(!installation_name("restored-20260101-120000"));
     }
 

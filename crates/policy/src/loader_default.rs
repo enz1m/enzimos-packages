@@ -3,6 +3,7 @@
 use crate::{
     boot_entries,
     boot_volume::Volume,
+    live_update::install_update,
     operation,
     recovery_activation_runtime::{EFI, GUID},
     recovery_boot,
@@ -26,14 +27,40 @@ pub(crate) fn variable() -> Result<Option<String>> {
 }
 
 pub(crate) fn optional_variable(name: &str) -> Result<Option<String>> {
+    raw_variable(name)?
+        .map(|id| Ok(entry_id(&id)?.to_owned()))
+        .transpose()
+}
+
+/// A loader variable as it is. It can also hold a choice such as `@saved` or `auto-windows`.
+pub(crate) fn raw_variable(name: &str) -> Result<Option<String>> {
     let path = Path::new(EFI).join(format!("{name}-{GUID}"));
     match std::fs::symlink_metadata(path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err.into()),
-        Ok(_) => Ok(Some(
-            entry_id(&crate::rolling_boot::variable(name)?)?.to_owned(),
-        )),
+        Ok(_) => crate::rolling_boot::variable(name).map(Some),
     }
+}
+
+/// Whether a loader choice names exactly one entry.
+pub(crate) fn names_entry(id: &str) -> bool {
+    entry_id(id).is_ok()
+}
+
+/// Remove the persistent firmware default, so `loader.conf` decides.
+#[allow(unsafe_code, reason = "Linux syscall ABI (ioctl).")]
+pub(crate) fn clear_variable() -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let path = Path::new(EFI).join(format!("LoaderEntryDefault-{GUID}"));
+    let file = std::fs::File::open(&path)?;
+    let mutable: libc::c_long = 0;
+    require(
+        // SAFETY: FS_IOC_SETFLAGS reads one long from `mutable`, and `file` stays open.
+        unsafe { libc::ioctl(file.as_raw_fd(), 0x4008_6602u64 as libc::c_ulong, &mutable) } == 0,
+        "firmware default is protected",
+    )?;
+    std::fs::remove_file(&path)?;
+    require(variable()?.is_none(), "firmware default was not cleared")
 }
 
 fn entry_id(id: &str) -> Result<&str> {
@@ -90,6 +117,10 @@ pub(crate) fn fallback_entry(volume: &Volume) -> Result<String> {
     let root = crate::boot_options::subvolume_from_options(options)?;
     if root.starts_with("restored-") {
         return Ok(format!("enzimos-{root}-{flavor}.conf"));
+    }
+    if root == install_update::UPDATED_ROOT && !entry.title.starts_with("enzimOS linux") {
+        // Its entries get the standard names when it is kept.
+        return Ok(format!("{}linux.conf", install_update::ENTRY_PREFIX));
     }
     Ok(format!("{flavor}.conf"))
 }

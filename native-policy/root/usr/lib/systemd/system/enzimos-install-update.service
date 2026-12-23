@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Keep the version that reached the desktop after an update during installation
+ConditionPathExistsGlob=/var/lib/enzimos-control/install-update*.json
+ConditionKernelCommandLine=!enzimos.live-preview=1
+RequiresMountsFor=/boot /var/lib/enzimos-control
+After=local-fs.target
+
+[Service]
+# Stays active until someone has used the desktop for a while.
+Type=exec
+ExecStart=/usr/lib/enzimos-native/enzimos-policy install-update settle
+Restart=on-failure
+RestartSec=5min

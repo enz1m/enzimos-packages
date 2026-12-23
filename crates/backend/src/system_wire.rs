@@ -383,6 +383,7 @@ pub fn public_failure(e: &Error) -> &'static str {
         "update-efi-space-insufficient",
         "update-restart-required",
         "disk-unlock-unavailable",
+        "disk-unlock-other-version",
         "invalid-disk-unlock-input",
         "disk-passphrase-refused",
         "disk-secret-refused",

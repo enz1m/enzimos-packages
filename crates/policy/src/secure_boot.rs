@@ -116,12 +116,17 @@ pub(crate) fn shim_validation_disabled() -> Result<bool> {
 }
 
 pub(crate) fn require_mok(certificate: &[u8]) -> Result<()> {
-    require(enforcing_shim()?, "enforcing shim boot required")?;
-    let body = files::read(&Path::new(EFI).join(MOK), 1024 * 1024, Some(0), false)?;
     require(
-        db_contains(&body, certificate)?,
+        mok_contains(certificate)?,
         "machine certificate is not enrolled in shim MOK",
     )
+}
+
+/// Whether shim accepts the certificate in this start. Needs an enforcing shim boot.
+pub(crate) fn mok_contains(certificate: &[u8]) -> Result<bool> {
+    require(enforcing_shim()?, "enforcing shim boot required")?;
+    let body = files::read(&Path::new(EFI).join(MOK), 1024 * 1024, Some(0), false)?;
+    db_contains(&body, certificate)
 }
 /// Whether the EFI signature database body contains the DER `certificate`.
 ///

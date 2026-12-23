@@ -399,7 +399,7 @@ fn open_cache() -> Result<tempfile::TempDir> {
     Ok(staging)
 }
 
-fn download(check: &Check, cache: &Path) -> Result<Value> {
+pub(crate) fn download(check: &Check, cache: &Path) -> Result<Value> {
     let expected = cache
         .parent()
         .ok_or_else(|| Error("rolling cache directory".into()))?;
@@ -510,19 +510,75 @@ impl MountedRoot {
     }
 }
 
-fn run_worker(
+pub(crate) fn run_worker(
     root: &Path,
     cache: &Path,
     work: &Path,
     command: &[&str],
     checkpoint: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Vec<u8>> {
+    run_worker_with_keyring(root, cache, work, GPG, command, checkpoint)
+}
+
+/// Like [`run_worker`], with the approved keyring at `gpg` inside the stage.
+/// At any other place than Pacman's own, package scripts see no keyring to change.
+pub(crate) fn run_worker_with_keyring(
+    root: &Path,
+    cache: &Path,
+    work: &Path,
+    gpg: &str,
+    command: &[&str],
+    checkpoint: &mut dyn FnMut() -> Result<()>,
+) -> Result<Vec<u8>> {
     let keyring = work.with_file_name("gnupg");
+    let output = run_isolated(
+        root,
+        &[
+            "--unshare-net",
+            "--ro-bind",
+            path(cache)?,
+            "/run/rolling-cache",
+            "--ro-bind",
+            path(work)?,
+            "/run/rolling-inputs",
+            "--tmpfs",
+            GPG,
+            "--bind",
+            path(&keyring)?,
+            gpg,
+        ],
+        command,
+        Duration::from_secs(1800),
+        checkpoint,
+    )?;
+    if matches!(command[0], TRANSACTION | MIGRATION_TRANSACTION)
+        && matches!(output.status.code(), Some(3 | 4))
+    {
+        return Err(Error("job-plan-changed".into()));
+    }
+    if !output.status.success()
+        || String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .any(|line| line.starts_with("error:"))
+    {
+        return Err(Error(process::refusal(command[0], &output)));
+    }
+    Ok(output.stdout)
+}
+
+/// Run a command of the system at `root` as its administrator, away from the
+/// running system's services, processes and mounts. `binds` are more bwrap options.
+pub(crate) fn run_isolated(
+    root: &Path,
+    binds: &[&str],
+    command: &[&str],
+    timeout: Duration,
+    checkpoint: &mut dyn FnMut() -> Result<()>,
+) -> Result<process::Output> {
     let mut args = vec![
         "--unshare-ipc",
         "--unshare-pid",
         "--unshare-uts",
-        "--unshare-net",
         "--die-with-parent",
         "--new-session",
         "--clearenv",
@@ -552,18 +608,9 @@ fn run_worker(
         "/run",
         "--tmpfs",
         "/tmp",
-        "--ro-bind",
-        path(cache)?,
-        "/run/rolling-cache",
-        "--ro-bind",
-        path(work)?,
-        "/run/rolling-inputs",
-        "--bind",
-        path(&keyring)?,
-        GPG,
-        "--chdir",
-        "/",
     ];
+    args.extend(binds);
+    args.extend(["--chdir", "/"]);
     // Pacman changes file ownership, sets file capabilities and chroots for
     // hooks. Keep those privileges inside the stage and leave mount authority
     // and block-device access outside.
@@ -589,12 +636,12 @@ fn run_worker(
     args.extend(command);
     let parent = files::directory(Path::new("/usr/bin"), Some(0))?;
     let bwrap = files::open_relative(&parent, Path::new("bwrap"))?;
-    let output = process::run_pinned_with_checkpoint(
+    process::run_pinned_with_checkpoint(
         BWRAP,
         &bwrap,
         &args,
         &[],
-        Duration::from_secs(1800),
+        timeout,
         if command == ["/usr/bin/pacman", "-Ql"] {
             32 * 1024 * 1024
         } else {
@@ -602,34 +649,37 @@ fn run_worker(
         },
         &[],
         checkpoint,
-    )?;
-    if matches!(command[0], TRANSACTION | MIGRATION_TRANSACTION)
-        && matches!(output.status.code(), Some(3 | 4))
-    {
-        return Err(Error("job-plan-changed".into()));
-    }
-    if !output.status.success()
-        || String::from_utf8_lossy(&output.stderr)
-            .lines()
-            .any(|line| line.starts_with("error:"))
-    {
-        return Err(Error(process::refusal(command[0], &output)));
-    }
-    Ok(output.stdout)
+    )
 }
 
-fn copy_sync(check: &Check, root: &Path) -> Result<()> {
+/// Binds that let [`run_isolated`] resolve host names. The folders are named because
+/// Pacman's unprivileged download user must be able to enter them.
+pub(crate) fn resolver() -> Result<[String; 7]> {
+    let source = fs::canonicalize("/etc/resolv.conf")?;
+    Ok([
+        "--dir",
+        "/run/systemd",
+        "--dir",
+        "/run/systemd/resolve",
+        "--ro-bind",
+        path(&source)?,
+        "/run/systemd/resolve/stub-resolv.conf",
+    ]
+    .map(str::to_owned))
+}
+
+pub(crate) fn copy_sync(sync: &Path, review: &Value, root: &Path) -> Result<()> {
     let directory = root.join("var/lib/pacman");
     files::directory(&directory, Some(0))?;
     let destination = files::ensure_directory(&directory.join("sync"), 0o755, 0)?;
-    let source = files::directory(&check.db.join("sync"), Some(0))?;
-    for (repo, hash) in json::object(&check.review["databases"])? {
+    let source = files::directory(sync, Some(0))?;
+    for (repo, hash) in json::object(&review["databases"])? {
         crate::identity::safe_id(repo)?;
         let database = format!("{repo}.db");
         let signature = format!("{database}.sig");
         for (name, expected, max) in [
             (database, hash, 128 * 1024 * 1024),
-            (signature, &check.review["signatures"][repo], 1024 * 1024),
+            (signature, &review["signatures"][repo], 1024 * 1024),
         ] {
             if expected.is_null() {
                 require(
@@ -662,7 +712,7 @@ fn copy_sync(check: &Check, root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn observe_kernels(
+pub(crate) fn observe_kernels(
     root: &Path,
     cache: &Path,
     work: &Path,
@@ -689,7 +739,7 @@ fn observe_kernels(
     Ok(observed)
 }
 
-fn stage_boot(
+pub(crate) fn stage_boot(
     root: &Path,
     stage: &Path,
     cache: &Path,
@@ -987,7 +1037,7 @@ fn prepare_generation(
             json::sha256(previous.as_bytes()) == check.review["inventory_sha256"],
             "rolling snapshot does not match reviewed package inventory",
         )?;
-        copy_sync(check, &target.path)?;
+        copy_sync(&check.db.join("sync"), &check.review, &target.path)?;
         let mut checkpoint = || {
             authorize()?;
             lock.recheck()?;
@@ -1155,7 +1205,7 @@ impl PreparedGeneration {
     }
 }
 
-fn verify_installed(previous: &str, installed: &str, review: &Value) -> Result<()> {
+pub(crate) fn verify_installed(previous: &str, installed: &str, review: &Value) -> Result<()> {
     fn inventory(body: &str) -> std::collections::BTreeMap<&str, &str> {
         body.lines().filter_map(|row| row.split_once(' ')).collect()
     }

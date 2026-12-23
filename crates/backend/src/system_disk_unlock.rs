@@ -47,6 +47,11 @@ impl<P: Provider> Api<P> {
             mode.as_str(),
             "check-passphrase" | "check-recovery-key" | "set-recovery-key"
         );
+        // These four change nothing that a start file knows, so either version can do them.
+        if !recovery && mode != "set-passphrase" {
+            // Nobody should confirm a change that has to wait anyway.
+            enzimos_policy::live_update::install_update::disk_unlock_allowed()?;
+        }
         let grant = self
             .authority
             .authorize(

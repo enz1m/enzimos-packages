@@ -75,6 +75,8 @@ fn classify(error: &Error) -> Reason {
     let text = error.0.as_str();
     if text == operation::BUSY {
         Reason::Wait("busy")
+    } else if text == super::install_update::UNSETTLED {
+        Reason::Wait("install-update")
     } else if text.contains("recovery image") {
         Reason::Wait("recovery-image")
     } else if text.contains("Limine") {

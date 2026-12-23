@@ -197,7 +197,7 @@ pub fn new(parent: BorrowedFd<'_>, name: &str) -> Result<()> {
 // Linux Btrfs UAPI SPEC_BY_ID selects a subvolume independently of its path.
 fn destruction_arguments(id: u64) -> Result<[u64; 512]> {
     require(
-        id > 256 && id < (1u64 << 63),
+        (256..1u64 << 63).contains(&id),
         "refuse top-level or invalid snapshot subvolume",
     )?;
     let mut arguments = [0u64; 512];

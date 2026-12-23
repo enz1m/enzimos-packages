@@ -92,6 +92,7 @@ fn observe_inner_catalog(
     root_retirement_owner: Option<&str>,
     catalog_pending: Option<&enzimos_platform::publication::Prepared>,
 ) -> Result<Value> {
+    crate::live_update::install_update::settled(guard.control())?;
     let filesystem = records::text(&guard.configuration, "filesystem_uuid")?;
     let boot_publications = control_registry::read(
         guard,
