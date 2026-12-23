@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 enzimos-platform = { path = "../platform" }
+enzimos-recovery-key = { path = "../recovery-key" }
 serde_json.workspace = true
 sha2.workspace = true
 libc.workspace = true

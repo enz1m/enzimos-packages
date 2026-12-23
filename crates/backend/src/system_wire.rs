@@ -385,6 +385,8 @@ pub fn public_failure(e: &Error) -> &'static str {
         "disk-unlock-unavailable",
         "invalid-disk-unlock-input",
         "disk-passphrase-refused",
+        "recovery-key-refused",
+        "recovery-key-incomplete",
         "disk-tpm-removal-incomplete",
         "disk-tpm-enrollment-incomplete",
         "disk-tpm-key-unsupported",

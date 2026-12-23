@@ -182,6 +182,7 @@ pub mod recovery_image;
 pub mod recovery_image_build;
 pub mod recovery_image_publish;
 pub mod recovery_journal;
+pub use enzimos_recovery_key as recovery_key;
 pub mod recovery_lineage;
 mod recovery_mounts;
 pub mod recovery_plan;

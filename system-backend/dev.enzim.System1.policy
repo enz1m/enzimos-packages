@@ -21,6 +21,15 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
+  <action id="dev.enzim.system.recovery-key">
+    <description>Check or replace the enzimOS disk recovery key</description>
+    <message>Authenticate as an administrator to change the disk recovery key.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
   <action id="dev.enzim.system.login-appearance">
     <description>Publish your selected login appearance for the sign-in screen</description>
     <description xml:lang="es">Publicar la apariencia elegida para la pantalla de inicio de sesión</description>

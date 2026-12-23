@@ -3,7 +3,7 @@
 use crate::{
     media_auth, media_origin, media_plan, operation, recovery_bootstrap,
     recovery_devices::{self, Block},
-    storage,
+    recovery_key, storage,
     storage_runtime::IndependentGuard,
 };
 use enzimos_platform::{Error, Result, files, json, process, require};
@@ -466,18 +466,20 @@ fn unlock(
     arguments.extend(["@fd:0", MAPPER]);
     loop {
         let secret = console.secret("Disk password: ")?;
-        device.recheck()?;
-        let result = process::recovery_cryptsetup(
-            &arguments,
-            &secret,
-            Duration::from_secs(120),
-            &[device.file.as_fd()],
-        )?;
-        if result.status.success() {
-            owned.mapper = true;
-            let mapped = mapped_device(MAPPER)?;
-            mapped.mapped_from(device, read_only)?;
-            return Ok(mapped);
+        for candidate in recovery_key::candidates(&secret) {
+            device.recheck()?;
+            let result = process::recovery_cryptsetup(
+                &arguments,
+                &candidate,
+                Duration::from_secs(120),
+                &[device.file.as_fd()],
+            )?;
+            if result.status.success() {
+                owned.mapper = true;
+                let mapped = mapped_device(MAPPER)?;
+                mapped.mapped_from(device, read_only)?;
+                return Ok(mapped);
+            }
         }
         console.say("Disk password incorrect, or disk cannot be unlocked. Try again.");
     }
