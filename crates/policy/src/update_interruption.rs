@@ -17,7 +17,7 @@ use crate::{
 use enzimos_platform::{Error, Result, files, json, mount_identity, require};
 use serde_json::{Value, json as value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::CString,
     fs::File,
     os::fd::{AsFd, AsRawFd},
@@ -32,6 +32,8 @@ const PUBLICATIONS: &str = "boot-publications";
 const BIRTHS: &str = "root-births";
 // The receipt a rolling update writes last, after arming its next restart.
 const RECEIPT: &str = "rolling-apply.json";
+// The board publisher's record of the slot it wrote last.
+const BOARD_PENDING: &str = "lapis/update-pending.json";
 const TOP: &str = "/run/enzimos/root-birth-top";
 const STAGED_ROOT: &str = "/run/enzimos/rolling-root-";
 /// Private staging an update removes when it ends normally: `(parent, prefix)`.
@@ -698,6 +700,97 @@ fn retire_record(
     registry.sync()
 }
 
+/// Finished rolling update copies that neither the generation catalog nor
+/// `kept` names.
+fn unused_copies(
+    births: &BTreeMap<String, Value>,
+    generations: &Value,
+    kept: &BTreeSet<String>,
+) -> Vec<String> {
+    births
+        .iter()
+        .filter(|(id, row)| {
+            id.starts_with("api-")
+                && recognized(id)
+                && row["phase"] == "ready"
+                && generations.get(id.as_str()).is_none()
+                && row["target_name"]
+                    .as_str()
+                    .is_some_and(|name| !kept.contains(name))
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// The roots both boot slots name. Refuses unless one slot names the running
+/// root and is confirmed.
+fn slot_roots(slots: [crate::board_slots::Slot; 2], running: &str) -> Result<BTreeSet<String>> {
+    require(
+        slots.iter().any(|s| s.confirmed && s.root == running),
+        "the running boot slot is not confirmed",
+    )?;
+    Ok(slots.into_iter().map(|slot| slot.root).collect())
+}
+
+/// Remove the copies earlier updates left on a board with two boot slots.
+/// Call only after `published` was written to the inactive slot.
+pub(crate) fn drop_unused_copies(
+    lock: &files::Lock,
+    published: &str,
+    authorize: &mut dyn FnMut() -> Result<()>,
+) -> Result<Vec<String>> {
+    require(
+        crate::boot_management::observe()? == crate::boot_management::Management::Depthcharge,
+        "unused copies are only known on a board with boot slots",
+    )?;
+    let guard = Guard::observe()?;
+    let filesystem = json::string(&guard.configuration["filesystem_uuid"])?;
+    let running = json::string(&guard.configuration["root_subvol"])?;
+    let mut kept = slot_roots(crate::board_slots::observe()?, running)?;
+    require(
+        kept.contains(published),
+        "no boot slot holds the published update",
+    )?;
+    let pending = files::open_relative(guard.control(), Path::new(BOARD_PENDING))?;
+    let pending = json::decode(&files::read_file(&pending, 8192, Some(0), true)?, 8192)?;
+    kept.insert(json::string(&pending["root"])?.to_owned());
+    let births = control_registry::read(&guard, BIRTHS, 80, |v, id| {
+        birth::validate(v, id, filesystem)
+    })?;
+    let catalog = read_catalog(&guard)?;
+    let unused = unused_copies(&births, &catalog["generations"], &kept);
+    let mut dropped = Vec::new();
+    for id in unused {
+        authorize()?;
+        lock.recheck()?;
+        let record = &births[&id];
+        let removed = holds_data(json::string(&record["target_name"])?).and_then(|holds| {
+            require(!holds, "it holds data in its own subvolumes")?;
+            discard_birth(&guard, &id, record, authorize)
+        });
+        match removed {
+            Ok(()) => dropped.push(id),
+            Err(error) => eprintln!("unused copy {id} kept: {}", error.0),
+        }
+    }
+    Ok(dropped)
+}
+
+/// Whether the copy `target` has a nested subvolume that newer roots lack:
+/// any but its own Snapper snapshots and the empty folders systemd creates.
+fn holds_data(target: &str) -> Result<bool> {
+    let store = crate::birth_runtime::Store::open(false)?;
+    let mut top = crate::birth_runtime::top(&store)?;
+    let found = crate::live_update::foreign_subvolume(top.path(), target, &|top, child| {
+        ["machines", "portables"]
+            .iter()
+            .any(|name| child == format!("{target}/var/lib/{name}"))
+            && std::fs::read_dir(top.join(child)).is_ok_and(|mut entries| entries.next().is_none())
+    });
+    top.close()?;
+    found
+}
+
 fn discard_birth(
     guard: &Guard,
     id: &str,
@@ -748,7 +841,10 @@ fn discard_birth(
         )?;
     }
     top.close()?;
-    if let Some(number) = record["snapshot"]["number"].as_u64() {
+    // Snapshot numbers belong to the root they were made from.
+    if record["source"]["path"] == guard.configuration["root_subvol"]
+        && let Some(number) = record["snapshot"]["number"].as_u64()
+    {
         let relative = format!(
             "{}/.snapshots/{number}/snapshot",
             json::string(&record["source"]["path"])?
@@ -782,6 +878,82 @@ fn discard_birth(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_copies_no_slot_or_record_names_are_unused() {
+        let id = |digit: &str| format!("api-{}", digit.repeat(32));
+        let row = |id: &str, phase: &str| {
+            (
+                id.to_owned(),
+                value!({"phase":phase,"target_name":format!("enzimos-old-{id}")}),
+            )
+        };
+        let manual = "old-manual-0123456789abcdef01234567";
+        let births = BTreeMap::from([
+            row(&id("1"), "ready"),
+            row(&id("2"), "ready"),
+            row(&id("3"), "ready"),
+            row(&id("4"), "ready"),
+            row(&id("5"), "root-recorded"),
+            row(manual, "ready"),
+        ]);
+        let catalog = value!({id("4"):{"state":"ready"}});
+        let name = |digit| format!("enzimos-old-{}", id(digit));
+        let (running, published) = (name("1"), name("2"));
+
+        let mut disk = vec![0; 64 * 512];
+        let mut put = |at: usize, bytes: &[u8]| disk[at..at + bytes.len()].copy_from_slice(bytes);
+        put(512, b"EFI PART");
+        put(512 + 72, &2_u64.to_le_bytes());
+        put(512 + 80, &6_u32.to_le_bytes());
+        put(512 + 84, &128_u32.to_le_bytes());
+        let labels = [
+            "boot_a",
+            "vendor_boot_a",
+            "vbmeta_a",
+            "boot_b",
+            "vendor_boot_b",
+            "vbmeta_b",
+        ];
+        for (index, label) in labels.iter().enumerate() {
+            let entry = 1024 + index * 128;
+            let start = 8 + index * 8;
+            put(entry + 32, &(start as u64).to_le_bytes());
+            put(
+                entry + 48,
+                &(if index == 2 { 0x010e_u64 } else { 0x001f } << 48).to_le_bytes(),
+            );
+            for (at, byte) in label.bytes().enumerate() {
+                put(entry + 56 + at * 2, &[byte, 0]);
+            }
+            let line = format!(
+                "quiet rootflags=subvol={} panic=20",
+                if index < 3 { &running } else { &published }
+            );
+            match index % 3 {
+                0 => {
+                    put(start * 512, b"ANDROID!");
+                    put(start * 512 + 44, line.as_bytes());
+                }
+                1 => {
+                    put(start * 512, b"VNDRBOOT");
+                    put(start * 512 + 28, line.as_bytes());
+                }
+                _ => (),
+            }
+        }
+        let slots = || {
+            crate::board_slots::read(&|at, length| {
+                let at = usize::try_from(at).unwrap();
+                Ok(disk[at..at + length].to_vec())
+            })
+            .unwrap()
+        };
+        assert!(slot_roots(slots(), &published).is_err());
+        let kept = slot_roots(slots(), &running).unwrap();
+        assert_eq!(kept, BTreeSet::from([running, published]));
+        assert_eq!(unused_copies(&births, &catalog, &kept), [id("3")]);
+    }
 
     #[test]
     fn recognizes_only_update_and_restore_point_names() {

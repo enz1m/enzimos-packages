@@ -158,6 +158,38 @@ fn listed_paths(listing: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether the root `id` holds a nested subvolume that is neither one of its
+/// own Snapper snapshots nor accepted by `disposable`.
+pub(crate) fn foreign_subvolume(
+    top: &Path,
+    id: &str,
+    disposable: &dyn Fn(&Path, &str) -> bool,
+) -> Result<bool> {
+    let mut pending = vec![id.to_owned()];
+    while let Some(path) = pending.pop() {
+        let absolute = top.join(&path);
+        if !absolute.exists() {
+            continue;
+        }
+        let text = absolute
+            .to_str()
+            .ok_or_else(|| Error("system copy path encoding".into()))?;
+        let listing = crate::operation::update_query(
+            "/usr/bin/btrfs",
+            &["subvolume", "list", "-o", text],
+            1024 * 1024,
+        )?;
+        for child in listed_paths(&String::from_utf8_lossy(&listing)) {
+            if snapper_member(id, &child) {
+                pending.push(child);
+            } else if !disposable(top, &child) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Nested subvolumes deepest first, or `None` when any is not the root's own
 /// Snapper snapshot tree and deletion must not proceed.
 pub(super) fn nested_subvolumes(top: &Path, id: &str) -> Result<Option<Vec<Value>>> {

@@ -91,6 +91,7 @@ mod backup_worker_scope;
 pub mod backup_worker_task;
 pub mod birth;
 pub mod birth_runtime;
+mod board_slots;
 pub mod block;
 mod boot_capture_member;
 pub mod boot_entries;

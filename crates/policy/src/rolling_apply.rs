@@ -1748,6 +1748,17 @@ pub fn apply(
         true,
         8192,
     )?;
+    if management == Management::Depthcharge {
+        let published = format!("enzimos-old-{id}");
+        match crate::update_interruption::drop_unused_copies(lock, &published, authorize) {
+            Ok(dropped) if dropped.is_empty() => (),
+            Ok(dropped) => eprintln!(
+                "rolling update {id}: removed unused copies {}",
+                dropped.join(" ")
+            ),
+            Err(error) => eprintln!("rolling update {id}: unused copies kept: {}", error.0),
+        }
+    }
     Ok(
         value!({"generation":id,"status":publication["status"],"reboot_requested":false,
         "installed_qualification":false}),
