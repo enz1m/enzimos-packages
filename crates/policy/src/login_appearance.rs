@@ -12,7 +12,8 @@ use std::{
     path::Path,
 };
 /// Largest document the greeter reads.
-pub(crate) const PUBLIC_LIMIT: usize = 12 * 1024 * 1024;
+pub(crate) const PUBLIC_LIMIT: usize = 33 * 1024 * 1024;
+const PICTURES: &str = "/usr/share/enzimos-desktop/assets/wallpapers";
 
 /// Validate only public presentation settings. Session, lock and power policy
 /// cannot be changed or disclosed by this operation.
@@ -75,6 +76,16 @@ pub fn request(body: &Value) -> Result<()> {
             }),
             "login-appearance-invalid",
         )?;
+    } else if background["kind"] == "bundled" {
+        json::fields(background, "kind name")?;
+        require(
+            background["name"].as_str().is_some_and(|s| {
+                (1..=64).contains(&s.len())
+                    && s.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            }),
+            "login-appearance-invalid",
+        )?;
     } else if background["kind"] == "color" {
         json::fields(background, "kind color")?;
         require(
@@ -128,7 +139,7 @@ fn input(file: &File, uid: u32) -> Result<Vec<u8>> {
 ///
 /// # Errors
 /// Refuses private accounts, superseded or invalid requests, unsealed inputs, untrusted scenes
-/// or changed authority.
+/// or pictures, or changed authority.
 pub fn publish(
     uid: u32,
     body: &Value,
@@ -165,6 +176,18 @@ pub fn publish(
             "login-scene-untrusted",
         )?;
     }
+    if body["appearance"]["background"]["kind"] == "bundled" {
+        let name = body["appearance"]["background"]["name"]
+            .as_str()
+            .ok_or_else(|| Error("login-appearance-invalid".into()))?;
+        let folder = files::directory(Path::new(PICTURES), Some(0))?;
+        let picture = files::open_relative(&folder, Path::new(&format!("{name}.webp")))?;
+        let m = picture.metadata()?;
+        require(
+            m.is_file() && m.uid() == 0 && m.mode() & 0o022 == 0,
+            "login-picture-untrusted",
+        )?;
+    }
     let document = json::canonical(&value!({"schema":1,"uid":uid,"account":account,
         "appearance":body["appearance"],"image_png_base64":png}))?;
     let staged = store.stage(uid, arrival, &document)?;
@@ -192,6 +215,10 @@ mod tests {
         color_good["appearance"]["background"] = value!({"kind":"color","color":"#1e293b"});
         color_good["appearance"]["light"] = value!(true);
         request(&color_good).unwrap();
+        let mut bundled_good = good.clone();
+        bundled_good["appearance"]["background"] =
+            value!({"kind":"bundled","name":"enzimos-graphite-dark"});
+        request(&bundled_good).unwrap();
         for (pointer, value) in [
             ("/appearance/uid", value!(1001)),
             (
@@ -207,6 +234,10 @@ mod tests {
             (
                 "/appearance/background",
                 value!({"kind":"scene","id":"../private"}),
+            ),
+            (
+                "/appearance/background",
+                value!({"kind":"bundled","name":"../private"}),
             ),
         ] {
             let mut bad = good.clone();

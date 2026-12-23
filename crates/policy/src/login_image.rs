@@ -3,14 +3,14 @@
 use enzimos_platform::{Error, Result, require};
 use flate2::{Compression, bufread::ZlibDecoder, write::ZlibEncoder};
 use std::io::{Read, Write};
-pub(crate) const LIMIT: usize = 8 * 1024 * 1024;
+pub(crate) const LIMIT: usize = 24 * 1024 * 1024;
 // The published document holds the image as base64 beside its bounded settings.
 const _: () = assert!(
     LIMIT.div_ceil(3) * 4 + 65536 <= crate::login_appearance::PUBLIC_LIMIT,
     "a published image exceeds what the greeter reads"
 );
-const MAX_WIDTH: usize = 2560;
-const MAX_HEIGHT: usize = 1440;
+const MAX_WIDTH: usize = 4320;
+const MAX_HEIGHT: usize = 2880;
 fn crc(bytes: &[u8]) -> u32 {
     let mut sum = !0u32;
     for byte in bytes {
