@@ -8,22 +8,20 @@ use std::{
     path::{Component, Path, PathBuf},
     time::Duration,
 };
-fn probe_uuid(device: &File) -> Result<String> {
+fn probe(device: &File, tag: &str) -> Result<String> {
     let output = process::run_with_fds_and_inactivity(
         "/usr/bin/blkid",
-        &["-p", "-s", "UUID", "-o", "value", "@fd:0"],
+        &["-p", "-s", tag, "-o", "value", "@fd:0"],
         Duration::from_secs(3600),
         Duration::from_secs(300),
         4096,
         &[device.as_fd()],
     )?;
     require(output.status.success(), "mounted ESP UUID probe refused")?;
-    let uuid = std::str::from_utf8(&output.stdout)
+    Ok(std::str::from_utf8(&output.stdout)
         .map_err(|_| Error("boot UUID encoding".into()))?
         .trim()
-        .to_owned();
-    recovery_records::fat_uuid(&uuid)?;
-    Ok(uuid)
+        .to_owned())
 }
 /// The mounted ESP at `/boot`, retained by its root directory, mount and disk topology.
 pub struct Volume {
@@ -87,7 +85,8 @@ impl Volume {
         // Probe the mounted block itself. RAM recovery has no udev tag cache,
         // so findmnt's UUID column can be empty despite a valid mounted ESP.
         let block = recovery_devices::Block::by_device(device)?;
-        let uuid = probe_uuid(&block.file)?;
+        let uuid = probe(&block.file, "UUID")?;
+        recovery_records::fat_uuid(&uuid)?;
         block.recheck()?;
 
         let graph = topology::observe(&[device])?;
@@ -134,6 +133,14 @@ impl Volume {
             topology::observe(&[self.device])? == self.topology,
             "boot disk topology or disk sequence changed",
         )
+    }
+    /// GPT partition UUID of the ESP.
+    pub(crate) fn partition(&self) -> Result<String> {
+        let block = recovery_devices::Block::by_device(self.device)?;
+        let uuid = probe(&block.file, "PART_ENTRY_UUID")?;
+        block.recheck()?;
+        crate::identity::uuid(&uuid)?;
+        Ok(uuid)
     }
     /// Open a directory below the ESP root without leaving its mount.
     ///
