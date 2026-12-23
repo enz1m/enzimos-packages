@@ -37,6 +37,7 @@ impl<P: Provider> Api<P> {
                         | "check-passphrase"
                         | "check-recovery-key"
                         | "set-recovery-key"
+                        | "set-passphrase"
                 ),
             "invalid-disk-unlock-input",
         )?;
@@ -80,8 +81,8 @@ impl<P: Provider> Api<P> {
             };
             checkpoint()?;
             let secret =
-                zeroize::Zeroizing::new(memfile::read_sealed(&descriptor, 1100, grant.peer.uid)?);
-            if recovery {
+                zeroize::Zeroizing::new(memfile::read_sealed(&descriptor, 2001, grant.peer.uid)?);
+            if recovery || mode == "set-passphrase" {
                 enzimos_policy::disk_unlock::recovery(&mode, &secret, &mut checkpoint)
             } else {
                 enzimos_policy::disk_unlock::set_mode(&mode, &secret, Some(owner), &mut checkpoint)
