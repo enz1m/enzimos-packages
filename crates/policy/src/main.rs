@@ -152,8 +152,8 @@ fn run(args: &[String]) -> Result<Value> {
         }
         use std::io::Read as _;
         let mut secret = zeroize::Zeroizing::new(Vec::new());
-        std::io::stdin().take(1101).read_to_end(&mut secret)?;
-        require(secret.len() <= 1100, "disk unlock input bound")?;
+        std::io::stdin().take(2002).read_to_end(&mut secret)?;
+        require(secret.len() <= 2001, "disk unlock input bound")?;
         if action == "recovery" {
             return enzimos_policy::disk_unlock::recovery(&options["action"], &secret, &mut || {
                 operation::root_only()
