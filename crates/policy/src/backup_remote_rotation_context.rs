@@ -148,6 +148,11 @@ impl<'a> Context<'a> {
     ) -> Result<Self> {
         crate::operation::root_only()?;
         crate::namespaces::initial()?;
+        // Removing the old key needs a delete the append-only server refuses.
+        require(
+            !crate::backup_remote_endpoint::configured_server(),
+            crate::backup_remote_endpoint::SERVER_UNSUPPORTED,
+        )?;
         authorize()?;
         guard.recheck()?;
         lock.recheck()?;

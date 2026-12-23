@@ -74,6 +74,8 @@ pub mod remote_mount_child;
 
 pub mod remote_restic;
 
+pub mod server_relay;
+
 pub mod copy_publication;
 
 pub mod receipt_registry;

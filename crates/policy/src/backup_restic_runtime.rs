@@ -933,10 +933,15 @@ pub(crate) fn remote_share(
     enzimos_platform::remote_restic::Endpoint,
 )> {
     let endpoint = crate::backup_remote_endpoint::endpoint(configuration)?;
-    let attachment = std::sync::Arc::new(enzimos_platform::remote_mount_child::Prepared::prepare(
-        &endpoint,
-        share_password,
-    )?);
+    let attachment = std::sync::Arc::new(if endpoint.relay().is_some() {
+        enzimos_platform::remote_mount_child::Prepared::prepare_server(
+            &endpoint,
+            crate::backup_remote_endpoint::ca_pem(configuration)?,
+            share_password,
+        )?
+    } else {
+        enzimos_platform::remote_mount_child::Prepared::prepare(&endpoint, share_password)?
+    });
     Ok((attachment, endpoint))
 }
 

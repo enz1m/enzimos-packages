@@ -33,7 +33,15 @@ pub(crate) fn run(
                 }
                 (false, None) => return Err(Error("remote-repository-password-required".into())),
             };
-            remote_share::setup_locked(guard, &lock, selection, share, source, &mut permission)
+            remote_share::setup_locked(
+                guard,
+                &lock,
+                selection,
+                share,
+                source,
+                request["replace"] == true,
+                &mut permission,
+            )
         }
         (None, Some("test")) => remote_share::test_locked(guard, &lock, &mut permission),
         (None, Some("remove")) => remote_share::remove_locked(guard, &lock, &mut permission),
