@@ -1238,7 +1238,8 @@ impl Provider for Native {
                         Ok(value!({"status":"applied-restart","id":update["generation"]}))
                     }
                     Some("up-to-date-no-new-generation") => Ok(value!({"status":"nothing-to-do"})),
-                    Some("postponed" | "review-changed") => Err(Error("job-plan-changed".into())),
+                    // Nothing was changed: the job ends and Settings checks again.
+                    Some("postponed" | "review-changed") => Ok(value!({"status":"review-changed"})),
                     Some("failed-no-change") => {
                         Ok(value!({"status":"failed","id":update["generation"],
                         "interrupted":false,"message":update["message"]}))

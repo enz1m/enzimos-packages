@@ -178,8 +178,10 @@ impl<P: Provider> Jobs<P> {
             Err(e) => return Err(e),
         }
         // An uncertain update row refuses the retention this plan runs.
-        if matches!(request.operation, "update-apply" | "update-recovery")
-            && let Err(error) = lock(&self.ledger)?.settle_interrupted_updates()
+        if matches!(
+            request.operation,
+            "update-apply" | "live-update-apply" | "update-recovery"
+        ) && let Err(error) = lock(&self.ledger)?.settle_interrupted_updates()
         {
             eprintln!("enzimos-system-backend: interrupted update reconciliation: {error}");
         }

@@ -490,6 +490,20 @@ impl Check {
         Self::prepare(true, true, Value::Null)
     }
 
+    /// Resolve the update and, on boards that apply offline, fetch its archives.
+    pub(crate) fn prepared(allow_metered: bool) -> Result<Self> {
+        let mut check = Self::observe()?;
+        if crate::boot_management::depthcharge()? && check.review["status"] == "available" {
+            let previous = if allow_metered { Some(status()?) } else { None };
+            check.prepare_archives(
+                allow_metered,
+                previous.as_ref(),
+                crate::hardware_drivers::network().1,
+            )?;
+        }
+        Ok(check)
+    }
+
     pub(crate) fn ai_component(installing: bool) -> Result<Self> {
         Self::prepare(installing, false, Value::Null)
     }
@@ -606,7 +620,8 @@ impl Check {
         Ok(this)
     }
 
-    // A check may fetch packages. Applying the resulting review must be offline.
+    // A check, or the re-check that starts an apply, may fetch packages. The
+    // transaction itself must be offline.
     fn prepare_archives(
         &mut self,
         allow_metered: bool,
@@ -845,19 +860,8 @@ pub fn check_with_metered(allow_metered: bool) -> Result<Value> {
 
 pub(crate) fn check_locked(allow_metered: bool) -> Result<Value> {
     let source = source()?;
-    let result = Check::observe().and_then(|mut check| {
-        if crate::boot_management::depthcharge()? && check.review["status"] == "available" {
-            let previous = if allow_metered { Some(status()?) } else { None };
-            check.prepare_archives(
-                allow_metered,
-                previous.as_ref(),
-                crate::hardware_drivers::network().1,
-            )?;
-        }
-        Ok(check.review)
-    });
-    match result {
-        Ok(review) => write_status(&review),
+    match Check::prepared(allow_metered) {
+        Ok(check) => write_status(&check.review),
         Err(error) => {
             write_status(
                 &value!({"schema":1,"source":source.name(),"status":"failed",

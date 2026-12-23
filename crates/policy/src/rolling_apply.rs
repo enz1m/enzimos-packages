@@ -17,6 +17,7 @@ use crate::{
 use enzimos_platform::{Error, Result, files, json, process, require, stream_copy};
 use serde_json::{Value, json as value};
 use std::{
+    collections::BTreeSet,
     fs,
     os::{
         fd::AsFd,
@@ -945,6 +946,36 @@ pub(crate) fn stage_boot(
 /// room for the two generations an update adds.
 pub const BOOT_GENERATIONS_FULL: &str = "boot-generations-full";
 
+/// Arch repositories move many times a day. A newer Arch package set keeps the
+/// approval; changed trust, enzimOS repositories, repairs or new removals do not.
+fn same_consent(approved: &Value, fresh: &Value) -> bool {
+    let removals = |review: &Value| -> BTreeSet<String> {
+        review["removals"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row["name"].as_str().map(str::to_owned))
+            .collect()
+    };
+    approved["status"] == "available"
+        && fresh["status"] == "available"
+        && [
+            "config_sha256",
+            "keyring_sha256",
+            "runtime_repair",
+            "runtime_action",
+        ]
+        .iter()
+        .all(|key| fresh[*key] == approved[*key])
+        && ["enzimos-os", "enzimos", "enzimos-lapis"]
+            .iter()
+            .all(|repo| {
+                fresh["databases"][*repo] == approved["databases"][*repo]
+                    && fresh["signatures"][*repo] == approved["signatures"][*repo]
+            })
+        && removals(fresh).is_subset(&removals(approved))
+}
+
 fn unchanged(id: &str, status: &str) -> Value {
     value!({"generation":id,"status":status,"reboot_requested":false})
 }
@@ -1584,8 +1615,10 @@ pub fn apply(
             );
         }
     }
-    let check = match Check::observe() {
+    let approved = status()?;
+    let check = match Check::prepared(false) {
         Ok(check) => check,
+        Err(error) if management == Management::Depthcharge => return stage_failed(id, error),
         Err(error) => {
             rolling_update::write_status(
                 &value!({"schema":1,"source":expected["source"],"status":"failed",
@@ -1594,18 +1627,15 @@ pub fn apply(
             return Err(error);
         }
     };
-    if management == Management::Depthcharge
-        && check.review["status"] == "available"
-        && check.review["download_bytes"] != 0
-    {
-        let mut changed = check.review.clone();
-        changed["status"] = value!("not-checked");
-        rolling_update::write_status(&changed)?;
-        return Ok(unchanged(id, "review-changed"));
-    }
     rolling_update::write_status(&check.review)?;
     if expected["rolling_review"] != review_binding(&check.review)? {
-        return Ok(unchanged(id, "review-changed"));
+        if management != Management::Depthcharge
+            || expected["rolling_review"] != review_binding(&approved)?
+            || !same_consent(&approved, &check.review)
+        {
+            return Ok(unchanged(id, "review-changed"));
+        }
+        eprintln!("rolling update {id}: Arch repositories changed since review; applying the re-check");
     }
     if check.review["status"] == "postponed" {
         return Ok(unchanged(id, "postponed"));
@@ -1781,6 +1811,30 @@ mod tests {
         assert!(!depthcharge_armed(&armed, "0123"));
         let disarmed = value!({"activation":null,"generation":null});
         assert!(!depthcharge_armed(&disarmed, "api-0123"));
+    }
+
+    #[test]
+    fn newer_arch_packages_keep_the_approval() {
+        let approved = value!({"status":"available","download_bytes":0,"keyring_sha256":"k",
+            "databases":{"core":"a","enzimos-lapis":"b"},"signatures":{"enzimos-lapis":"c"},
+            "packages":[{"name":"linux","version":"1-1"}],
+            "removals":[{"name":"old","version":"1-1"}]});
+        let mut fresh = approved.clone();
+        fresh["databases"]["core"] = value!("newer");
+        fresh["packages"][0]["version"] = value!("1-2");
+        fresh["removals"] = value!([]);
+        assert!(same_consent(&approved, &fresh));
+        for (path, changed) in [
+            ("/databases/enzimos-lapis", value!("newer")),
+            ("/signatures/enzimos-lapis", value!("newer")),
+            ("/status", value!("metered")),
+            ("/keyring_sha256", value!("newer")),
+            ("/removals", value!([{"name":"other","version":"1-1"}])),
+        ] {
+            let mut next = fresh.clone();
+            *next.pointer_mut(path).unwrap() = changed;
+            assert!(!same_consent(&approved, &next), "{path}");
+        }
     }
 
     #[test]
