@@ -24,7 +24,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std", "
 
 [dev-dependencies]
 tempfile = "3"
-tokio = { version = "1", features = ["process", "io-util"] }
+tokio = { version = "1", features = ["process", "io-util", "test-util"] }
 
 [[bin]]
 name = "enzimos-user-switch"

@@ -11,11 +11,35 @@ use zbus::{
 /// Object path of the systemd manager.
 pub const PATH: &str = "/org/freedesktop/systemd1";
 pub(crate) const MANAGER: &str = "org.freedesktop.systemd1.Manager";
+/// How long a slow or overloaded computer may take to answer, in total.
+const PATIENCE: Duration = Duration::from_secs(60);
+/// How long one question waits before it is asked again.
+const ATTEMPT: Duration = Duration::from_secs(10);
+
+/// Wait for one answer. A request that may change something is never sent twice.
 async fn bounded<T, F: Future<Output = zbus::Result<T>>>(future: F) -> Result<T> {
-    tokio::time::timeout(Duration::from_secs(5), future)
+    tokio::time::timeout(PATIENCE, future)
         .await
-        .map_err(|_| Error("update manager provider deadline; outcome may be uncertain".into()))?
+        .map_err(|_| {
+            Error(
+                "the system manager did not answer for 60 seconds; outcome may be uncertain".into(),
+            )
+        })?
         .map_err(|_| Error("update manager provider unavailable; no automatic retry".into()))
+}
+/// Ask a question that changes nothing, again when no answer comes. A refusal is an answer.
+async fn ask<T, E, F>(question: impl Fn() -> F) -> Result<std::result::Result<T, E>>
+where
+    F: Future<Output = std::result::Result<T, E>>,
+{
+    for _ in 0..PATIENCE.as_secs() / ATTEMPT.as_secs() {
+        if let Ok(answer) = tokio::time::timeout(ATTEMPT, question()).await {
+            return Ok(answer);
+        }
+    }
+    Err(Error(
+        "the system manager did not answer for 60 seconds; the computer may be overloaded".into(),
+    ))
 }
 /// Systemd on the system bus, pinned to its current owner and process.
 pub struct Manager {
@@ -37,25 +61,16 @@ impl Manager {
             .map_err(|_| Error("system bus unavailable".into()))?;
         let name = BusName::try_from("org.freedesktop.systemd1")
             .map_err(|_| Error("system manager name".into()))?;
-        let owner = tokio::time::timeout(Duration::from_secs(2), daemon.get_name_owner(name))
-            .await
-            .map_err(|_| Error("system manager owner deadline".into()))?
+        let owner = ask(|| daemon.get_name_owner(name.clone()))
+            .await?
             .map_err(|_| Error("system manager unavailable".into()))?;
         let bus_name = BusName::from(owner.as_ref());
-        let process = tokio::time::timeout(
-            Duration::from_secs(2),
-            daemon.get_connection_unix_process_id(bus_name.clone()),
-        )
-        .await
-        .map_err(|_| Error("system manager PID deadline".into()))?
-        .map_err(|_| Error("system manager PID unavailable".into()))?;
-        let root = tokio::time::timeout(
-            Duration::from_secs(2),
-            daemon.get_connection_unix_user(bus_name),
-        )
-        .await
-        .map_err(|_| Error("system manager UID deadline".into()))?
-        .map_err(|_| Error("system manager UID unavailable".into()))?;
+        let process = ask(|| daemon.get_connection_unix_process_id(bus_name.clone()))
+            .await?
+            .map_err(|_| Error("system manager PID unavailable".into()))?;
+        let root = ask(|| daemon.get_connection_unix_user(bus_name.clone()))
+            .await?
+            .map_err(|_| Error("system manager UID unavailable".into()))?;
         require(
             process == 1 && root == 0,
             "initial Root system manager required",
@@ -90,16 +105,11 @@ impl Manager {
         let daemon = DBusProxy::new(&self.connection)
             .await
             .map_err(|_| Error("system bus unavailable".into()))?;
-        let owner = tokio::time::timeout(
-            Duration::from_secs(2),
-            daemon.get_name_owner(
-                BusName::try_from("org.freedesktop.systemd1")
-                    .map_err(|_| Error("system manager name".into()))?,
-            ),
-        )
-        .await
-        .map_err(|_| Error("system manager owner deadline".into()))?
-        .map_err(|_| Error("system manager owner lost".into()))?;
+        let name = BusName::try_from("org.freedesktop.systemd1")
+            .map_err(|_| Error("system manager name".into()))?;
+        let owner = ask(|| daemon.get_name_owner(name.clone()))
+            .await?
+            .map_err(|_| Error("system manager owner lost".into()))?;
         require(
             owner == self.owner,
             "system manager owner changed; no retry",
@@ -149,9 +159,8 @@ impl Manager {
             MANAGER,
         ))
         .await?;
-        let result = tokio::time::timeout(Duration::from_secs(5), proxy.call("GetUnit", &(name,)))
-            .await
-            .map_err(|_| Error("terminal lookup deadline".into()))?;
+        let body = (name,);
+        let result = ask(|| proxy.call("GetUnit", &body)).await?;
         self.recheck().await?;
         match result {
             Ok(path) => Ok(Some(path)),
@@ -195,5 +204,27 @@ impl Manager {
             "power request returned an invalid job identity",
         )?;
         Ok(path.as_str().into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_answer_is_asked_for_again_but_not_forever() {
+        let asked = std::cell::Cell::new(0);
+        let answer = ask(|| {
+            asked.set(asked.get() + 1);
+            let wait = if asked.get() < 3 { 3600 } else { 0 };
+            async move {
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+                Ok::<_, Error>(7)
+            }
+        });
+        assert_eq!(answer.await.unwrap().unwrap(), 7);
+        assert_eq!(asked.get(), 3);
+        let silent = ask(std::future::pending::<Result<()>>);
+        assert!(silent.await.is_err());
     }
 }
