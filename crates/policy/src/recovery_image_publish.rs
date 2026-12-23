@@ -336,8 +336,7 @@ pub fn publish_locked(options: &str, lock: &files::Lock) -> Result<Value> {
             && text(&volume, "limine/limine.conf")? == bios,
         "boot metadata changed during image creation",
     )?;
-    let (uefi, addition) = images::entry_texts(&id, &options)?;
-    let uefi = signed_entry::wrap_locked(&uefi, lock)?;
+    let uefi = signed_entry::wrap_locked(&images::entry_text(&id, &options)?, lock)?;
     idle.recheck()?;
     publications.unchanged()?;
     volume.writable()?;
@@ -351,24 +350,11 @@ pub fn publish_locked(options: &str, lock: &files::Lock) -> Result<Value> {
     idle.recheck()?;
     publications.unchanged()?;
     volume.writable()?;
+    images::verify_published(&record)?;
     require(
         text(&volume, "limine/limine.conf")? == bios
             && text(&volume, "loader/loader.conf")? == defaults,
-        "image loader baseline changed",
-    )?;
-    let next = format!("{}\n{addition}", bios.trim_end());
-    boot_entries::menu(&next)?;
-    files::atomic(
-        &volume.path(Path::new("limine/limine.conf"))?,
-        next.as_bytes(),
-        public_mode,
-        Some(0),
-        true,
-    )?;
-    images::verify_published(&record)?;
-    require(
-        text(&volume, "loader/loader.conf")? == defaults,
-        "image publication changed default",
+        "boot menu or default changed during image publication",
     )?;
     idle.recheck()?;
     publications.unchanged()?;

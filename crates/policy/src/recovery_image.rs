@@ -80,21 +80,18 @@ pub fn manifest(v: &Value) -> Result<()> {
         "recovery kernel descriptor mismatch",
     )
 }
+/// Loader entry file name and title of image `id`. The image refuses to start without a
+/// recovery run, and Limine shows every entry it reads, so the BIOS menu leaves it out.
 pub(crate) fn entry_names(id: &str) -> Result<(String, String)> {
     identifier(id)?;
     Ok((format!("{id}.conf"), format!("enzimOS recovery {id}")))
 }
-pub(crate) fn entry_texts(id: &str, options: &str) -> Result<(String, String)> {
+pub(crate) fn entry_text(id: &str, options: &str) -> Result<String> {
     let (_, title) = entry_names(id)?;
     records::command_line(options)?;
     let prefix = format!("/enzimos/recovery-images/{id}");
-    Ok((
-        format!(
-            "title {title}\nlinux {prefix}/kernel\ninitrd {prefix}/initrd.img\noptions {options}\n"
-        ),
-        format!(
-            "/{title}\n protocol: linux\n path: boot():{prefix}/kernel\n module_path: boot():{prefix}/initrd.img\n cmdline: {options}\n"
-        ),
+    Ok(format!(
+        "title {title}\nlinux {prefix}/kernel\ninitrd {prefix}/initrd.img\noptions {options}\n"
     ))
 }
 /// Validate recovery image record `id`.
@@ -323,8 +320,8 @@ impl Published {
         let artifacts = retain_artifacts(v)?;
         let volume = &artifacts.volume;
         let id = records::text(v, "id")?;
-        let (filename, title) = entry_names(id)?;
-        let (expected, expected_bios) = entry_texts(id, records::text(v, "options")?)?;
+        let (filename, _) = entry_names(id)?;
+        let expected = entry_text(id, records::text(v, "options")?)?;
         let entry = volume.artifact(
             Path::new(&format!("loader/entries/{filename}")),
             boot_entries::MAX_TEXT as u64,
@@ -347,32 +344,11 @@ impl Published {
             "unrecognized recovery entry field",
         )?;
         let signed = signed_entry::retain(&actual)?;
-        let menu_file = volume.artifact(
-            Path::new("limine/limine.conf"),
-            boot_entries::MAX_TEXT as u64,
-        )?;
-        let menu_bytes = files::read_file(&menu_file.file, boot_entries::MAX_TEXT, Some(0), true)?;
-        let menu = boot_entries::menu(
-            std::str::from_utf8(&menu_bytes)
-                .map_err(|_| Error("recovery BIOS menu encoding".into()))?,
-        )?;
-        let matches = menu
-            .entries
-            .iter()
-            .filter(|row| row.title == title)
-            .collect::<Vec<_>>();
-        require(
-            matches.len() == 1
-                && boot_entries::fields(&matches[0].text, true)?
-                    == boot_entries::fields(&expected_bios, true)?,
-            "recovery BIOS entry drift",
-        )?;
         entry.recheck()?;
-        menu_file.recheck()?;
         artifacts.recheck()?;
         let retained = Self {
             artifacts,
-            loaders: vec![entry, menu_file],
+            loaders: vec![entry],
             signed,
         };
         retained.recheck()?;

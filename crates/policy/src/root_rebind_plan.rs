@@ -10,6 +10,7 @@ pub type Texts = BTreeMap<String, String>;
 pub struct RecoveryOwners {
     uefi: BTreeSet<String>,
     bios: BTreeSet<String>,
+    images: BTreeSet<String>,
     ready_image: bool,
 }
 impl RecoveryOwners {
@@ -29,6 +30,7 @@ impl RecoveryOwners {
         let mut this = Self {
             uefi: BTreeSet::new(),
             bios: BTreeSet::new(),
+            images: BTreeSet::new(),
             ready_image: false,
         };
         for (id, record) in images {
@@ -39,7 +41,7 @@ impl RecoveryOwners {
             )?;
             let (uefi, bios) = recovery_image::entry_names(id)?;
             require(
-                this.uefi.insert(uefi) && this.bios.insert(bios),
+                this.uefi.insert(uefi) && this.images.insert(bios),
                 "duplicate recovery image owner",
             )?;
             this.ready_image = true;
@@ -213,6 +215,14 @@ pub fn redirect<F: FnMut(&str) -> Result<String>>(
         .iter()
         .map(|entry| (entry.title.clone(), entry.text.clone()))
         .collect::<Texts>();
+    // Menus written by earlier releases still list the recovery images.
+    expected_bios.extend(
+        owners
+            .images
+            .iter()
+            .filter(|title| bios.contains_key(*title))
+            .cloned(),
+    );
     if let Some(recovery) = files.get("loader/entries/recovery.conf") {
         require(
             expected_uefi.insert("recovery.conf".into())
