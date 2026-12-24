@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Take over changes made while a board update waited for its restart
+DefaultDependencies=no
+RequiresMountsFor=/var/lib/enzimos-control
+After=local-fs.target systemd-sysusers.service systemd-tmpfiles-setup.service enzimos-live-adopt-lock.service
+Before=basic.target
+ConditionPathExists=/var/lib/enzimos-control/lapis/update-pending.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/enzimos-native/enzimos-live-gate carry-board-changes
+# The desktop starts even when the old copy cannot be read.
+TimeoutStartSec=90
