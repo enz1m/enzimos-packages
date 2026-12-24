@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Vulkan Cube
+Exec=vkcube
+NoDisplay=true
+Terminal=false
