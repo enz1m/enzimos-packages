@@ -781,14 +781,71 @@ pub(crate) fn drop_unused_copies(
 fn holds_data(target: &str) -> Result<bool> {
     let store = crate::birth_runtime::Store::open(false)?;
     let mut top = crate::birth_runtime::top(&store)?;
-    let found = crate::live_update::foreign_subvolume(top.path(), target, &|top, child| {
-        ["machines", "portables"]
-            .iter()
-            .any(|name| child == format!("{target}/var/lib/{name}"))
-            && std::fs::read_dir(top.join(child)).is_ok_and(|mut entries| entries.next().is_none())
-    });
+    let holds = crate::live_update::foreign_subvolumes(target, &|path| top.path().join(path)).map(
+        |children| {
+            children.iter().any(|child| {
+                !["machines", "portables"]
+                    .iter()
+                    .any(|name| *child == format!("{target}/var/lib/{name}"))
+                    || !empty(&top.path().join(child))
+            })
+        },
+    );
     top.close()?;
-    found
+    holds
+}
+
+fn empty(path: &Path) -> bool {
+    std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
+}
+
+/// The running root's folders whose content a new system copy would lack.
+/// A snapshot replaces each nested subvolume with an empty folder.
+pub(crate) fn left_behind() -> Result<Vec<String>> {
+    let guard = Guard::observe()?;
+    let running = json::string(&guard.configuration["root_subvol"])?;
+    let prefix = format!("{running}/");
+    let locate = |path: &str| Path::new("/").join(path.strip_prefix(&prefix).unwrap_or_default());
+    let mut folders = BTreeSet::new();
+    for child in crate::live_update::foreign_subvolumes(running, &locate)? {
+        let path = child
+            .strip_prefix(&prefix)
+            .ok_or_else(|| Error("nested subvolume outside the running root".into()))?;
+        if let Some(folder) = data_folder(path)
+            && !empty(&locate(&child))
+        {
+            folders.insert(folder);
+        }
+    }
+    Ok(folders.into_iter().collect())
+}
+
+/// The folder to name for a nested subvolume, or `None` for temporary data
+/// and saved system copies.
+fn data_folder(path: &str) -> Option<String> {
+    const SERVICES: [&str; 9] = [
+        "containerd",
+        "containers",
+        "docker",
+        "incus",
+        "libvirt",
+        "lxc",
+        "lxd",
+        "machines",
+        "portables",
+    ];
+    let path = Path::new(path);
+    if ["tmp", "var/tmp", "var/cache", ".snapshots"]
+        .iter()
+        .any(|folder| path.starts_with(folder))
+    {
+        return None;
+    }
+    let service = SERVICES
+        .iter()
+        .map(|name| Path::new("var/lib").join(name))
+        .find(|folder| path.starts_with(folder));
+    Some(format!("/{}", service.as_deref().unwrap_or(path).display()))
 }
 
 fn discard_birth(
@@ -953,6 +1010,23 @@ mod tests {
         let kept = slot_roots(slots(), &running).unwrap();
         assert_eq!(kept, BTreeSet::from([running, published]));
         assert_eq!(unused_copies(&births, &catalog, &kept), [id("3")]);
+    }
+
+    #[test]
+    fn names_the_folder_a_nested_subvolume_belongs_to() {
+        for (path, folder) in [
+            (
+                "var/lib/docker/btrfs/subvolumes/0123",
+                Some("/var/lib/docker"),
+            ),
+            ("var/lib/machines", Some("/var/lib/machines")),
+            ("var/lib/dockerfiles", Some("/var/lib/dockerfiles")),
+            ("srv/media", Some("/srv/media")),
+            ("var/cache/builds", None),
+            (".snapshots/3/snapshot/srv/media", None),
+        ] {
+            assert_eq!(data_folder(path).as_deref(), folder, "{path}");
+        }
     }
 
     #[test]

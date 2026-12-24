@@ -5,7 +5,7 @@ mod boot;
 mod boot_inputs;
 mod carry;
 mod cleanup;
-pub(crate) use cleanup::foreign_subvolume;
+pub(crate) use cleanup::foreign_subvolumes;
 mod esp_refresh;
 mod flatpak;
 mod impact;

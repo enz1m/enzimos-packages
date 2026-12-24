@@ -4,7 +4,12 @@ use super::{LIMIT, State, boot, field, restore, retention};
 use crate::{boot_entries, boot_volume::Volume, namespaces, storage_runtime};
 use enzimos_platform::{Error, Result, files, json, require};
 use serde_json::{Value, json as value};
-use std::{collections::BTreeMap, fs, os::fd::AsFd, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    os::fd::AsFd,
+    path::{Path, PathBuf},
+};
 
 const RECEIPT: &str = "retirement.json";
 const MENU: &str = "limine/limine.conf";
@@ -158,16 +163,16 @@ fn listed_paths(listing: &str) -> Vec<String> {
         .collect()
 }
 
-/// Whether the root `id` holds a nested subvolume that is neither one of its
-/// own Snapper snapshots nor accepted by `disposable`.
-pub(crate) fn foreign_subvolume(
-    top: &Path,
+/// The subvolumes nested directly in the root `id` or in its own Snapper
+/// snapshots, without those snapshots. `locate` finds a listed path on disk.
+pub(crate) fn foreign_subvolumes(
     id: &str,
-    disposable: &dyn Fn(&Path, &str) -> bool,
-) -> Result<bool> {
+    locate: &dyn Fn(&str) -> PathBuf,
+) -> Result<Vec<String>> {
+    let mut found = Vec::new();
     let mut pending = vec![id.to_owned()];
     while let Some(path) = pending.pop() {
-        let absolute = top.join(&path);
+        let absolute = locate(&path);
         if !absolute.exists() {
             continue;
         }
@@ -177,17 +182,17 @@ pub(crate) fn foreign_subvolume(
         let listing = crate::operation::update_query(
             "/usr/bin/btrfs",
             &["subvolume", "list", "-o", text],
-            1024 * 1024,
+            16 * 1024 * 1024,
         )?;
         for child in listed_paths(&String::from_utf8_lossy(&listing)) {
             if snapper_member(id, &child) {
                 pending.push(child);
-            } else if !disposable(top, &child) {
-                return Ok(true);
+            } else {
+                found.push(child);
             }
         }
     }
-    Ok(false)
+    Ok(found)
 }
 
 /// Nested subvolumes deepest first, or `None` when any is not the root's own

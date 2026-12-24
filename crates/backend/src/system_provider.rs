@@ -1144,6 +1144,7 @@ impl Provider for Native {
                         &lock,
                         expected,
                         &format!("api-{request_id}"),
+                        None,
                         progress,
                         &mut authorize,
                     )?
@@ -1225,6 +1226,7 @@ impl Provider for Native {
                     &lock,
                     expected,
                     &format!("api-{request}"),
+                    plan["selection"]["left_behind_sha256"].as_str(),
                     progress,
                     &mut || {
                         self.recheck()?;
