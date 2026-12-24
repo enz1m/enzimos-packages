@@ -18,6 +18,12 @@ if [[ ${1:-} == --fallback ]]; then
     exit
 fi
 
+# The recovery console draws text, which a retained splash would hide until a
+# key is pressed.
+if [[ -e /run/enzimos-recovery-console ]]; then
+    exec "$plymouth" quit
+fi
+
 read -r -a cmdline < /proc/cmdline
 graphical=1
 for option in "${cmdline[@]}"; do
@@ -27,7 +33,7 @@ for option in "${cmdline[@]}"; do
     esac
 done
 
-if (( graphical )) && [[ ! -e /run/enzimos-recovery-console ]] &&
+if (( graphical )) &&
    { [[ -x /usr/lib/enzimos-live/live-root.sh ]] ||
      [[ $(systemctl get-default) == graphical.target &&
         $(systemctl show --property=Id --value display-manager.service) == greetd.service ]]; } &&
