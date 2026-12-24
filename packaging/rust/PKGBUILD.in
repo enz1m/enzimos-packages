@@ -2,7 +2,7 @@
 # Prebuilt Rust binaries and runtime configuration.
 pkgname=enzimos-native-runtime
 pkgver=0.2.1
-pkgrel=83
+pkgrel=84
 pkgdesc='enzimOS native runtime binaries'
 arch=('x86_64')
 license=('MIT')
