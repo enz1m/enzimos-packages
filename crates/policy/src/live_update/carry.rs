@@ -81,7 +81,7 @@ fn temporary(destination: &Path, suffix: &str) -> Result<PathBuf> {
 /// Replace `relative` in `clone` with the main root's version, or remove it
 /// when the main root has none. Each step tolerates an earlier interrupted
 /// attempt, so a retried restore converges on the same result.
-fn carry(main: &Path, clone: &Path, relative: &str) -> Result<&'static str> {
+pub(super) fn replace(main: &Path, clone: &Path, relative: &str) -> Result<&'static str> {
     require(
         !relative.starts_with('/')
             && !relative
@@ -100,7 +100,6 @@ fn carry(main: &Path, clone: &Path, relative: &str) -> Result<&'static str> {
         return Ok("absent");
     }
     let metadata = std::fs::symlink_metadata(&source)?;
-    require(metadata.uid() == 0, "carried state must be owned by root")?;
     let parent = destination
         .parent()
         .ok_or_else(|| Error("carried path parent".into()))?;
@@ -130,6 +129,13 @@ fn carry(main: &Path, clone: &Path, relative: &str) -> Result<&'static str> {
     remove(&old)?;
     files::directory(parent, None)?.sync_all()?;
     Ok("carried")
+}
+
+fn carry(main: &Path, clone: &Path, relative: &str) -> Result<&'static str> {
+    if let Ok(metadata) = std::fs::symlink_metadata(main.join(relative)) {
+        require(metadata.uid() == 0, "carried state must be owned by root")?;
+    }
+    replace(main, clone, relative)
 }
 
 /// Carry the account and machine state from the main root at `main` into the

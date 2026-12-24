@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 //! Opt-in live ALPM preflight, Btrfs restore capture and durable status.
 mod adopt;
+mod board_carry;
+pub use board_carry::carry_board_changes;
+pub(crate) use board_carry::changes_missing;
 mod boot;
 mod boot_inputs;
 mod carry;

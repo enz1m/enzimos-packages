@@ -55,6 +55,9 @@ fn run() -> Result<()> {
         [action] if action == "close-interrupted-switch" => {
             enzimos_policy::live_update::close_interrupted_switch()?
         }
+        [action] if action == "carry-board-changes" => {
+            enzimos_policy::live_update::carry_board_changes()?
+        }
         [action] if action == "adopt" => {
             let result = enzimos_policy::live_update::adopt(false)?;
             io::stdout().write_all(&json::canonical(&result)?)?;

@@ -144,6 +144,7 @@ pub(crate) fn depthcharge_settings() -> Result<Value> {
     Ok(
         value!({"schema":1,"mode":"managed","boot_management":"depthcharge-android-v4",
         "runtime":crate::live_update::runtime_repair::report(),"repair_pending":pending && update["runtime_repair"]==true,
+        "changes_missing":crate::live_update::changes_missing(),
         "preview":false,"review":review,"points":[],"keep":0,"activation":published["activation"]}),
     )
 }
