@@ -64,15 +64,18 @@ never a font file; weights are integers 1–1000. Unknown fields are refused.
 
 The second argument is an anonymous memfd belonging to that same user, mode
 0600, link count zero, with WRITE/GROW/SHRINK/SEAL seals. Its file offset is
-irrelevant. It is empty for `default`, for `{"kind":"color","color":"#RRGGBB"}`
-and for `{"kind":"scene","id":"ID"}`. Scene IDs are simple names beneath
+irrelevant. It is empty for `default`, for `{"kind":"color","color":"#RRGGBB"}`,
+for `{"kind":"bundled","name":"NAME"}` and for `{"kind":"scene","id":"ID"}`. A
+bundled name is the file name without `.webp` of a protected system file in
+root-owned `/usr/share/enzimos-desktop/assets/wallpapers`; the greeter draws the
+installed picture in the shape of the screen. Scene IDs are simple names beneath
 root-owned `/usr/share/enzimos-desktop/enzwall/scenes`; the selected directory and
 bounded `scene.toml` must be protected system files. No user package publication,
 executable, plugin, shader or source path is supported.
 
 For `{"kind":"image"}`, supply PNG bytes in the sealed FD. Import/resize in
-the ordinary user's bounded importer first: maximum 2560×1440, 8-bit RGB/RGBA,
-noninterlaced, 8 MiB encoded. The backend checks the complete chunk/CRC structure,
+the ordinary user's bounded importer first: maximum 4320×2880, 8-bit RGB/RGBA,
+noninterlaced, 24 MiB encoded. The backend checks the complete chunk/CRC structure,
 exact bounded decompressed rows and zlib closure, then reencodes only IHDR/IDAT/IEND.
 Metadata, profiles, source paths and animation are not published.
 
@@ -84,7 +87,7 @@ and nothing readable behind.
 
 ## Consumption
 
-The greeter must check protected root ownership, bounded file size (12 MiB),
+The greeter must check protected root ownership, bounded file size (33 MiB),
 schema, selected account name and UID. Read one complete file, never reopen image
 or private-home paths. Treat invalid, missing or mismatched data as shared
 defaults. Preserve the existing bounded live renderer sandbox and still fallback; a

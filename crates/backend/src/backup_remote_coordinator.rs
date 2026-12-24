@@ -37,11 +37,15 @@ fn selection<'a>(role: &str, selected: &'a Value) -> Result<(Direction, &'a str,
 fn measurement(original: &Value, role: &str, selected: &Value) -> Result<Value> {
     let mut stable = original.clone();
     // This field is a fresh internal worker nonce. Public selection, receipt ID,
-    // original descriptor epochs, mounts, pins and vendor images remain bound.
+    // original descriptor epochs, pins and vendor images remain bound.
     stable
         .as_object_mut()
         .ok_or_else(|| Error("original remote context required".into()))?
         .remove("id");
+    // The review and the job may each attach the backup drive with their own
+    // temporary mount: bind the drive's filesystem, repository and header, not
+    // one mount epoch. The job's worker handoff compares the full context.
+    enzimos_policy::backup_destination::stable_remote_copy_context(&mut stable)?;
     Ok(value!({"schema":1,"operation":role,"selection":selected,
         "boot_id":original["remote"]["boot_id"],"context_sha256":json::fingerprint(&stable)?,
         "remote_authenticated":false,"copy_complete":false,"worker_closed":false,"receipt_complete":false}))
@@ -66,19 +70,26 @@ pub(crate) fn observe(guard: &Guard, role: &str, selected: &Value) -> Result<Val
     enzimos_policy::namespaces::initial()?;
     let (direction, snapshot, receipt) = selection(role, selected)?;
     let lock = enzimos_policy::operation::lock()?;
-    let configuration = Configuration::open()?;
-    let destination = Destination::open(&configuration, guard)?;
-    let context = Context::observe(
-        guard,
-        &lock,
-        &destination,
-        direction,
-        snapshot,
-        &"0".repeat(32),
-        receipt,
-        &mut || Ok(()),
-    )?;
-    measure(&context, role, selected, &mut || Ok(()))
+    // Borrowed when mounted, otherwise one reviewed temporary owned mount.
+    let attached = || -> Result<()> {
+        guard.recheck()?;
+        lock.recheck()
+    };
+    enzimos_policy::backup_destination_attach::with_destination(guard, &lock, &attached, || {
+        let configuration = Configuration::open()?;
+        let destination = Destination::open(&configuration, guard)?;
+        let context = Context::observe(
+            guard,
+            &lock,
+            &destination,
+            direction,
+            snapshot,
+            &"0".repeat(32),
+            receipt,
+            &mut || Ok(()),
+        )?;
+        measure(&context, role, selected, &mut || Ok(()))
+    })
 }
 pub(crate) fn run(
     guard: &Guard,
@@ -93,15 +104,25 @@ pub(crate) fn run(
     selection(role, selected)?;
     authorize()?;
     let lock = enzimos_policy::operation::lock()?;
-    copy_locked(
-        guard,
-        &lock,
-        role,
-        selected,
-        Some(expected),
-        authorize,
-        progress,
-    )
+    // A standalone copy or retrieval attaches the backup drive itself, as the
+    // copy after a backup does: borrowed when mounted, otherwise one owned
+    // temporary mount closed when the copy ends.
+    let attached = || -> Result<()> {
+        authorize()?;
+        guard.recheck()?;
+        lock.recheck()
+    };
+    enzimos_policy::backup_destination_attach::with_destination(guard, &lock, &attached, || {
+        copy_locked(
+            guard,
+            &lock,
+            role,
+            selected,
+            Some(expected),
+            authorize,
+            progress,
+        )
+    })
 }
 /// Copy the snapshot a local backup just created to the NAS share, with the
 /// configured destination attached, and record the outcome as backup status.
@@ -214,4 +235,70 @@ fn copy_locked(
         value!({"id":result["id"],"status":result["status"],"remote_snapshot":result["remote_snapshot"],
             "local_snapshot":result["local_snapshot"],"automatic_retry":false})
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A remote copy context as `Context::evidence` gives it, for a drive
+    /// mounted with `mount` and a remote destination described by `remote`.
+    fn context(mount: u64, remote: &Value, header: &str) -> Value {
+        let directory = |inode: u64| value!({"device":mount,"inode":inode,"mount":mount,"mode":16832,"uid":0,"gid":0});
+        value!({"schema":1,"role":"remote-copy-context","id":format!("{mount:032x}"),"receipt_id":"m5r1",
+            "direction":"retrieve","snapshot":"a".repeat(64),"remote":remote,"source":{"root":"binding"},
+            "destination":{"root":directory(256),"unique_mount":mount,"mount":{"id":mount,"options":"rw,nodev,nosuid,noexec"},
+                "filesystem":{"filesystem_uuid":"770ad320-b812-4bcb-9301-b155047ff1c7"},
+                "topology":{"leaves":["vdb"]},"pin":{"repository_sha256":"b".repeat(64)}},
+            "local_configuration":{"sha":"c"},"local_pin":{"sha":"d"},
+            "local_root":directory(256),"local_repository":directory(257),
+            "local_header":{"identity":[mount,258,1],"sha256":header},
+            "local_credential":{"inode":[1,2],"mount":7},"operation_lock":{"inode":[3,4],"mount":7},
+            "remote_authenticated":false,"copy_complete":false,"worker_closed":false,"receipt_complete":false,
+            "scheduler_enabled":false,"automatic_retry":false})
+    }
+
+    fn remotes() -> [Value; 2] {
+        [
+            value!({"boot_id":"boot","inputs":{"binding":{"configuration_sha256":"smb share"}},"pin":{"repository_id":"r"}}),
+            value!({"boot_id":"boot","inputs":{"binding":{"configuration_sha256":"paired server"}},"pin":{"repository_id":"r"}}),
+        ]
+    }
+
+    #[test]
+    fn a_review_survives_a_second_temporary_mount_of_the_same_drive() {
+        let selected = value!({"id":"m5r1","snapshot":"a".repeat(64)});
+        for remote in remotes() {
+            let review =
+                measurement(&context(41, &remote, "h"), "remote-retrieve", &selected).unwrap();
+            let job =
+                measurement(&context(97, &remote, "h"), "remote-retrieve", &selected).unwrap();
+            assert_eq!(review, job, "{remote}");
+        }
+    }
+
+    #[test]
+    fn a_review_still_binds_the_repository_and_the_destination() {
+        let selected = value!({"id":"m5r1","snapshot":"a".repeat(64)});
+        let [smb, server] = remotes();
+        let review = measurement(&context(41, &smb, "h"), "remote-retrieve", &selected).unwrap();
+        // Another repository header on the drive.
+        assert_ne!(
+            review,
+            measurement(&context(41, &smb, "other"), "remote-retrieve", &selected).unwrap()
+        );
+        // The NAS share replaced by a paired server.
+        assert_ne!(
+            review,
+            measurement(&context(41, &server, "h"), "remote-retrieve", &selected).unwrap()
+        );
+        // Another drive.
+        let mut other = context(41, &smb, "h");
+        other["destination"]["filesystem"]["filesystem_uuid"] =
+            value!("00000000-0000-0000-0000-000000000000");
+        assert_ne!(
+            review,
+            measurement(&other, "remote-retrieve", &selected).unwrap()
+        );
+    }
 }

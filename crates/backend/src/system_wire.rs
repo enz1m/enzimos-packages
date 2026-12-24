@@ -234,13 +234,17 @@ pub(crate) fn recovery(bytes: &[u8], confirm: bool) -> Result<Value> {
     Ok(body)
 }
 /// `BackupRemoteShare` (`test` or `remove`) or `BackupRemoteShareSetup`
-/// (`share`: the NAS share fields; the passwords come as sealed descriptors).
+/// (`share`: the NAS share fields; the passwords come as sealed descriptors;
+/// `replace`: a paired server may take the place of another destination).
 #[cfg(feature = "update-worker")]
 pub(crate) fn remote_share(bytes: &[u8], setup: bool) -> Result<Value> {
-    let body = decode(bytes, 2048)?;
+    // A paired server's certificate authority is part of the share fields.
+    let body = decode(bytes, 8192)?;
     fields(
         &body,
-        if setup {
+        if setup && body.get("replace").is_some() {
+            "schema allow_interaction share replace"
+        } else if setup {
             "schema allow_interaction share"
         } else {
             "schema allow_interaction action"
@@ -249,6 +253,10 @@ pub(crate) fn remote_share(bytes: &[u8], setup: bool) -> Result<Value> {
     require(body["schema"].as_u64() == Some(1), "request-version")?;
     require(body["allow_interaction"].is_boolean(), "interaction-type")?;
     if setup {
+        require(
+            body.get("replace").is_none_or(Value::is_boolean),
+            "request-fields",
+        )?;
         enzimos_policy::backup_restic_runtime::remote_share::selection(&body["share"])
             .map_err(|_| error("remote-share-invalid"))?;
     } else {

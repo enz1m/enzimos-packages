@@ -29,6 +29,10 @@ impl<P: Provider> Api<P> {
         enzimos_policy::login_appearance::request(&request)?;
         let arrival = enzimos_policy::login_sharing::Arrival::now();
         let grant = self.appearance_grant(&call).await?;
+        let picture = (request["appearance"]["background"]["kind"] == "image")
+            .then(|| Arc::clone(&self.pictures).try_acquire_owned())
+            .transpose()
+            .map_err(|_| Error("service-busy".into()))?;
         let descriptor = call
             .descriptor
             .ok_or_else(|| Error("wire-signature".into()))?;
@@ -37,7 +41,7 @@ impl<P: Provider> Api<P> {
         let authority = self.authority.clone();
         let runtime = tokio::runtime::Handle::current();
         let result = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+            let _permits = (permit, picture);
             enzimos_policy::login_appearance::publish(
                 grant.peer.uid,
                 &request,

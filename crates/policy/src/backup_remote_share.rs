@@ -48,7 +48,7 @@ const STAGED: [&str; 3] = [
     "backup-remote-setup.password",
 ];
 /// Public codes of this module; the backend passes exactly these to callers.
-pub const CODES: [&str; 13] = [
+pub const CODES: [&str; 14] = [
     "remote-share-invalid",
     "remote-share-secret-refused",
     "remote-share-not-configured",
@@ -62,6 +62,7 @@ pub const CODES: [&str; 13] = [
     "remote-share-unavailable",
     "remote-repository-password-refused",
     "remote-repository-foreign",
+    "remote-share-in-use",
 ];
 /// Also public: an unfinished compromise rotation of the current share.
 pub const ROTATION_UNFINISHED: &str = "remote-rotation-unfinished";
@@ -78,12 +79,21 @@ fn refuse(code: &'static str, detail: &str) -> Error {
     Error(format!("{code}: {detail}"))
 }
 /// A Settings request: the share fields of `backup-remote.json` (schema 2),
-/// without a schema. Returns the configuration document.
+/// without a schema, or a paired server's fields (schema 3, with
+/// `"kind":"server"`). Returns the configuration document.
 ///
 /// # Errors
 /// `remote-share-invalid` for unknown or missing fields or a value outside
 /// the closed share syntax.
 pub fn selection(v: &Value) -> Result<Value> {
+    if endpoint::server(v) {
+        json::fields(v, "kind host port repository ca_pem")
+            .map_err(|e| refuse("remote-share-invalid", &e.0))?;
+        let mut configuration = v.clone();
+        configuration["schema"] = value!(3);
+        endpoint::validate(&configuration).map_err(|e| refuse("remote-share-invalid", &e.0))?;
+        return Ok(configuration);
+    }
     let fields = if v.get("domain").is_some() {
         "server share folder user domain"
     } else {
@@ -167,6 +177,15 @@ fn rotation_blocks(control: &Path) -> Result<()> {
         sftp || matches!(record["phase"].as_str(), Some("complete" | "abandoned")),
         ROTATION_UNFINISHED,
     )
+}
+/// Whether setting up `new` would end copies to another destination than the
+/// one it renews: a paired server keeps its repository when it is renamed.
+fn replaces(current: Option<&Value>, new: &Value) -> bool {
+    current.is_some_and(|current| {
+        endpoint::server(new)
+            && endpoint::validate(current).is_ok()
+            && !(endpoint::server(current) && current["repository"] == new["repository"])
+    })
 }
 fn optional(path: &Path) -> Result<Option<File>> {
     match std::fs::symlink_metadata(path) {
@@ -354,7 +373,9 @@ fn probe_failure(probe: &Probe) -> Error {
         Probe::Opened(_) | Probe::Absent => refuse("remote-share-unavailable", "unexpected state"),
     }
 }
-/// Set up the NAS share (see the module documentation).
+/// Set up the NAS share (see the module documentation). A paired server takes
+/// the place of another destination only with `replace`; that destination's
+/// settings go once the new one has answered, its backups stay.
 ///
 /// # Errors
 /// The public [`CODES`] and [`ROTATION_UNFINISHED`]; `service-busy` while
@@ -365,11 +386,25 @@ pub fn setup_locked(
     request: &Value,
     share: &enzimos_platform::secret::Retained,
     repository: Repository<'_>,
+    replace: bool,
     authorize: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Value> {
     crate::operation::root_only()?;
     crate::namespaces::initial()?;
     let configuration = selection(request)?;
+    let current = files::read_optional(
+        &Path::new(ETC).join("backup-remote.json"),
+        32768,
+        Some(0),
+        true,
+    )?
+    .and_then(|bytes| json::decode(&bytes, 32768).ok());
+    if !replace && replaces(current.as_ref(), &configuration) {
+        return Err(refuse(
+            "remote-share-in-use",
+            "another backup destination is set up",
+        ));
+    }
     let mut permission = || {
         authorize()?;
         guard.recheck()?;
@@ -640,6 +675,43 @@ mod tests {
             probe(None, Some(libc::SIGALRM), b"", b""),
             Probe::Unknown("remote-share-unreachable")
         );
+    }
+    #[test]
+    fn a_paired_server_is_a_schema_3_destination() {
+        let ca = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        let request = value!({"kind":"server","host":"tower.local","port":8443,
+            "repository":"a1B2_c3-D4e5F6g7","ca_pem":ca});
+        let configuration = selection(&request).unwrap();
+        assert_eq!(configuration["schema"], 3);
+        let e = endpoint::endpoint(&configuration).unwrap();
+        assert_eq!(e.relay(), Some(("tower.local", 8443, "a1B2_c3-D4e5F6g7")));
+        assert_eq!(endpoint::ca_pem(&configuration).unwrap(), ca);
+        for bad in [
+            value!({"kind":"server","host":"tower.local","port":8443,"repository":"a"}),
+            value!({"kind":"server","host":"tower.local","port":70000,"repository":"a","ca_pem":ca}),
+            value!({"kind":"server","host":"tower.local","port":8443,"repository":"a/b","ca_pem":ca}),
+            value!({"kind":"server","host":"tower.local","port":8443,"repository":"a","ca_pem":"x"}),
+            value!({"kind":"server","host":"tower.local","port":8443,"repository":"a","ca_pem":ca,"user":"ann"}),
+        ] {
+            assert_eq!(
+                code(&selection(&bad).unwrap_err()),
+                Some("remote-share-invalid"),
+                "{bad}"
+            );
+        }
+        // It renews its own destination, and replaces another only when asked.
+        let mut renamed = configuration.clone();
+        renamed["host"] = value!("attic.local");
+        assert!(!replaces(Some(&configuration), &renamed));
+        renamed["repository"] = value!("other");
+        assert!(replaces(Some(&configuration), &renamed));
+        assert!(!replaces(None, &renamed));
+        // A share stays a share.
+        let share =
+            selection(&value!({"server":"nas.local","share":"b","folder":"f","user":"u"})).unwrap();
+        assert_eq!(share["schema"], 2);
+        assert!(replaces(Some(&share), &configuration));
+        assert!(!endpoint::server(&share));
     }
     #[test]
     fn live_and_staged_share_inputs_never_enter_a_backup() {

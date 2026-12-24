@@ -3,6 +3,10 @@
 //! server, checks that it answers and reads the share password; only an owned
 //! fork child mounts the share, with kernel CIFS in its own private mount
 //! namespace, so the mount ends with that child.
+//!
+//! For a paired enzimOS Server the parent starts the backup relay instead
+//! (see `server_relay`) and each child binds the relay's socket directory at
+//! the same place.
 use crate::remote_restic::{Endpoint, MOUNT};
 use crate::{Error, Result, files, mount_identity, require};
 use std::{
@@ -107,13 +111,40 @@ fn answering(endpoint: &Endpoint) -> Result<Ipv4Addr> {
     )?;
     Ok(ip)
 }
-/// Whether the NAS can be found and answers on the SMB port within the
-/// connect timeout. Nothing is mounted and no password is read.
+/// A paired server answers on its device port.
+fn server_answering(host: &str, port: u16) -> Result<()> {
+    let unreachable = |reason: String| {
+        Error(format!(
+            "remote-share-unreachable: the server {host} {reason}"
+        ))
+    };
+    let addresses = (host, port)
+        .to_socket_addrs()
+        .map_err(|_| unreachable("could not be found".into()))?
+        .collect::<Vec<_>>();
+    let mut last = None;
+    for address in addresses {
+        match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
+            Ok(_) => return Ok(()),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(unreachable(match last {
+        Some(e) => format!("did not answer: {e}"),
+        None => "has no address".into(),
+    }))
+}
+/// Whether the NAS can be found and answers on the SMB port (or a paired
+/// server on its device port) within the connect timeout. Nothing is mounted
+/// and no password is read.
 ///
 /// # Errors
 /// `remote-share-unreachable` with the reason.
 pub fn reachable(endpoint: &Endpoint) -> Result<()> {
-    answering(endpoint).map(|_| ())
+    match endpoint.relay() {
+        Some((host, port, _)) => server_answering(host, port),
+        None => answering(endpoint).map(|_| ()),
+    }
 }
 type Shape = (u64, u64, u32, u32, u32);
 fn shape(file: &File) -> Result<Shape> {
@@ -134,6 +165,77 @@ pub struct Prepared {
     credential_parent: Shape,
     strings: Vec<(&'static std::ffi::CStr, CString)>,
     password: Password,
+    relay: Option<crate::server_relay::Relay>,
+}
+/// Root-only checks shared by both kinds of attachment.
+struct Base {
+    namespace: File,
+    anchor: File,
+    anchor_epoch: files::FileIdentity,
+    anchor_mount: u64,
+    credential_epoch: files::FileIdentity,
+    credential_parent: Shape,
+}
+#[allow(
+    unsafe_code,
+    reason = "Linux syscall ABI (fcntl, getegid, geteuid, getgid and others)."
+)]
+fn base(credential: &File) -> Result<Base> {
+    require(
+        crate::process_identity::real_uid() == 0
+            && crate::process_identity::effective_uid() == 0
+            && crate::process_identity::real_gid() == 0
+            && crate::process_identity::effective_gid() == 0,
+        "Root SMB attachment preparation",
+    )?;
+    let namespace = File::open("/proc/self/ns/mnt")?;
+    let initial = File::open("/proc/1/ns/mnt")?;
+    require(
+        // SAFETY: Both descriptors are owned by live Files for the duration of the call.
+        unsafe {
+            crate::backup_mount_child::same_inode(namespace.as_raw_fd(), initial.as_raw_fd())
+        },
+        "initial SMB preparation mount namespace",
+    )?;
+    let anchor = files::directory(Path::new(MOUNT), Some(0))?;
+    let m = anchor.metadata()?;
+    let anchor_mount = mount_identity::id(anchor.as_fd(), true)?;
+    require(
+        m.gid() == 0
+            && m.mode() & 0o7777 == 0o700
+            && anchor_mount
+                == mount_identity::id(files::directory(Path::new("/"), Some(0))?.as_fd(), true)?,
+        "protected empty /backup-remote mount point on the root file system",
+    )?;
+    let c = credential.metadata()?;
+    let flags = crate::files::status_flags(credential);
+    require(
+        c.is_file()
+            && c.uid() == 0
+            && c.gid() == 0
+            && c.nlink() == 1
+            && c.mode() & 0o077 == 0
+            && flags >= 0
+            && flags & libc::O_ACCMODE == libc::O_RDONLY,
+        "Root-only original SMB share password file",
+    )?;
+    Ok(Base {
+        namespace,
+        anchor_epoch: files::identity(&m),
+        anchor_mount,
+        anchor,
+        credential_epoch: files::identity(&c),
+        credential_parent: shape(&files::directory(Path::new("/etc/enzimos"), Some(0))?)?,
+    })
+}
+#[allow(unsafe_code, reason = "Linux syscall ABI (pidfd_open).")]
+fn creator_pidfd() -> Result<(u32, File)> {
+    let creator = std::process::id();
+    // SAFETY: pidfd_open takes no pointers.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, creator, 0) };
+    require(fd >= 0, "original SMB creator pidfd")?;
+    // SAFETY: `fd` was just returned by pidfd_open and is owned by nothing else.
+    Ok((creator, unsafe { File::from_raw_fd(fd as i32) }))
 }
 impl Prepared {
     /// Resolve the server once (every child of this workflow uses the same
@@ -143,53 +245,9 @@ impl Prepared {
     /// # Errors
     /// Non-Root callers, a changed namespace or mount point, an unprotected or
     /// malformed password file, an unknown server or one that does not answer.
-    #[allow(
-        unsafe_code,
-        reason = "Linux syscall ABI (fcntl, getegid, geteuid, getgid and others)."
-    )]
     pub fn prepare(endpoint: &Endpoint, credential: &File) -> Result<Self> {
-        require(
-            crate::process_identity::real_uid() == 0
-                && crate::process_identity::effective_uid() == 0
-                && crate::process_identity::real_gid() == 0
-                && crate::process_identity::effective_gid() == 0,
-            "Root SMB attachment preparation",
-        )?;
-        let namespace = File::open("/proc/self/ns/mnt")?;
-        let initial = File::open("/proc/1/ns/mnt")?;
-        require(
-            // SAFETY: Both descriptors are owned by live Files for the duration of the call.
-            unsafe {
-                crate::backup_mount_child::same_inode(namespace.as_raw_fd(), initial.as_raw_fd())
-            },
-            "initial SMB preparation mount namespace",
-        )?;
-        let anchor = files::directory(Path::new(MOUNT), Some(0))?;
-        let m = anchor.metadata()?;
-        let anchor_mount = mount_identity::id(anchor.as_fd(), true)?;
-        require(
-            m.gid() == 0
-                && m.mode() & 0o7777 == 0o700
-                && anchor_mount
-                    == mount_identity::id(
-                        files::directory(Path::new("/"), Some(0))?.as_fd(),
-                        true,
-                    )?,
-            "protected empty /backup-remote mount point on the root file system",
-        )?;
-        let c = credential.metadata()?;
-        let flags = crate::files::status_flags(&credential);
-        require(
-            c.is_file()
-                && c.uid() == 0
-                && c.gid() == 0
-                && c.nlink() == 1
-                && c.mode() & 0o077 == 0
-                && flags >= 0
-                && flags & libc::O_ACCMODE == libc::O_RDONLY,
-            "Root-only original SMB share password file",
-        )?;
-        let credential_parent = shape(&files::directory(Path::new("/etc/enzimos"), Some(0))?)?;
+        require(endpoint.relay().is_none(), "SMB share endpoint required")?;
+        let base = base(credential)?;
         let password = password(credential)?;
         let ip = answering(endpoint)?;
         let text =
@@ -209,24 +267,55 @@ impl Prepared {
         if let Some(domain) = endpoint.domain() {
             strings.push((c"domain", text(domain)?));
         }
-        let creator = std::process::id();
-        // SAFETY: pidfd_open takes no pointers.
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, creator, 0) };
-        require(fd >= 0, "original SMB creator pidfd")?;
-        // SAFETY: `fd` was just returned by pidfd_open and is owned by nothing else.
-        let creator_pidfd = unsafe { File::from_raw_fd(fd as i32) };
+        Self::finish(base, credential, strings, password, None)
+    }
+    /// Check that a paired server answers on its device port and start the
+    /// backup relay with its certificate authority and the device identity
+    /// read from the Root-only credential file.
+    ///
+    /// # Errors
+    /// As [`Self::prepare`], plus a malformed authority or identity, or a
+    /// relay that cannot start.
+    pub fn prepare_server(endpoint: &Endpoint, ca_pem: &str, credential: &File) -> Result<Self> {
+        let (host, port, _) = endpoint
+            .relay()
+            .ok_or_else(|| Error("server endpoint required".into()))?;
+        let base = base(credential)?;
+        let identity = Password(
+            files::read_file(credential, crate::server_relay::PEM_LIMIT, Some(0), true)
+                .map_err(|_| Error("remote-share-secret-refused: the device identity is too large or unprotected".into()))?,
+        );
+        server_answering(host, port)?;
+        let relay = crate::server_relay::Relay::start(endpoint, ca_pem.as_bytes(), &identity.0)?;
+        Self::finish(
+            base,
+            credential,
+            Vec::new(),
+            Password(Vec::new()),
+            Some(relay),
+        )
+    }
+    fn finish(
+        base: Base,
+        credential: &File,
+        strings: Vec<(&'static std::ffi::CStr, CString)>,
+        password: Password,
+        relay: Option<crate::server_relay::Relay>,
+    ) -> Result<Self> {
+        let (creator, creator_pidfd) = creator_pidfd()?;
         let this = Self {
             creator,
             creator_pidfd,
-            namespace,
-            anchor_epoch: files::identity(&m),
-            anchor_mount,
-            anchor,
-            credential_epoch: files::identity(&c),
+            namespace: base.namespace,
+            anchor_epoch: base.anchor_epoch,
+            anchor_mount: base.anchor_mount,
+            anchor: base.anchor,
+            credential_epoch: base.credential_epoch,
             credential: credential.try_clone()?,
-            credential_parent,
+            credential_parent: base.credential_parent,
             strings,
             password,
+            relay,
         };
         this.recheck()?;
         Ok(this)
@@ -268,7 +357,11 @@ impl Prepared {
                 && shape(&files::directory(Path::new("/etc/enzimos"), Some(0))?)?
                     == self.credential_parent,
             "original SMB share password file changed",
-        )
+        )?;
+        match &self.relay {
+            Some(relay) => relay.recheck(),
+            None => Ok(()),
+        }
     }
     /// Mount the share at `/backup-remote` in a new private mount namespace.
     ///
@@ -357,6 +450,12 @@ impl Prepared {
             // SAFETY: `target` is owned by this function and closed exactly once.
             unsafe { libc::close(target) };
             return Err(denied());
+        }
+        if let Some(relay) = &self.relay {
+            // SAFETY: `target` is owned by this function and closed exactly once.
+            unsafe { libc::close(target) };
+            // SAFETY: This child is in its own private mount namespace.
+            return unsafe { relay.bind_child() };
         }
         // SAFETY: This is the pre_exec child required by `mount`, and `target` is an open directory
         // descriptor.

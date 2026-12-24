@@ -385,8 +385,14 @@ fn remote_summary(body: Option<&[u8]>) -> Value {
     if crate::backup_remote_endpoint::validate(&v).is_err() {
         return value!({"state":"invalid"});
     }
-    let mut summary = value!({"state":"configured","transport":"smb","server":v["server"],"share":v["share"],
-        "folder":v["folder"],"user":v["user"],"domain":v.get("domain").cloned().unwrap_or(Value::Null)});
+    let server = crate::backup_remote_endpoint::server(&v);
+    let mut summary = if server {
+        value!({"state":"configured","transport":"enzimos-server","host":v["host"],"port":v["port"],
+            "repository":v["repository"],"server_id":server_id(v["ca_pem"].as_str().unwrap_or_default())})
+    } else {
+        value!({"state":"configured","transport":"smb","server":v["server"],"share":v["share"],
+            "folder":v["folder"],"user":v["user"],"domain":v.get("domain").cloned().unwrap_or(Value::Null)})
+    };
     // Metadata only: whether the share password, the repository password and
     // the pinned repository (for exactly this configuration) are in place.
     for (key, ready) in crate::backup_restic_runtime::remote_share::readiness(bytes)
@@ -395,13 +401,29 @@ fn remote_summary(body: Option<&[u8]>) -> Value {
     {
         summary[key] = ready.clone();
     }
-    summary["location"] = value!(format!(
-        "smb://{}/{}/{}",
-        v["server"].as_str().unwrap_or_default(),
-        v["share"].as_str().unwrap_or_default(),
-        v["folder"].as_str().unwrap_or_default()
-    ));
+    summary["location"] = value!(if server {
+        format!(
+            "enzimos-server://{}:{}/{}",
+            v["host"].as_str().unwrap_or_default(),
+            v["port"].as_u64().unwrap_or_default(),
+            v["repository"].as_str().unwrap_or_default()
+        )
+    } else {
+        format!(
+            "smb://{}/{}/{}",
+            v["server"].as_str().unwrap_or_default(),
+            v["share"].as_str().unwrap_or_default(),
+            v["folder"].as_str().unwrap_or_default()
+        )
+    });
     summary
+}
+/// The paired server's id as Server Link lists it: the first 16 hex digits of
+/// its certificate authority's SHA-256 fingerprint.
+fn server_id(ca_pem: &str) -> Option<String> {
+    let ca = openssl::x509::X509::from_pem(ca_pem.as_bytes()).ok()?;
+    let digest = ca.digest(openssl::hash::MessageDigest::sha256()).ok()?;
+    Some(digest[..8].iter().map(|b| format!("{b:02x}")).collect())
 }
 fn public_configuration(bytes: &[u8]) -> Result<()> {
     require(
@@ -438,4 +460,22 @@ pub fn timestamp(seconds: i64, nanoseconds: i64) -> Result<String> {
         },
         true,
     ))
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_server_destination_has_the_id_server_link_lists() {
+        let ca = "\
+-----BEGIN CERTIFICATE-----
+MIIBNjCB6aADAgECAhQvkS8upl08/4Skajcu+BXUYZEyFDAFBgMrZXAwEDEOMAwG
+A1UEAwwFdG93ZXIwIBcNMjYxMjIzMTQ1ODIwWhgPMjEyNjExMjkxNDU4MjBaMBAx
+DjAMBgNVBAMMBXRvd2VyMCowBQYDK2VwAyEAHzBgwTueriEyjnrZ+b3iOzYJwpe6
+Vjfjt/EXxi1yVJqjUzBRMB0GA1UdDgQWBBStDHePmA95BGI6U1tKm3RJVzzO+TAf
+BgNVHSMEGDAWgBStDHePmA95BGI6U1tKm3RJVzzO+TAPBgNVHRMBAf8EBTADAQH/
+MAUGAytlcANBAA0zrRvHqQPCfvRCSB2r5/9AFQ4+dJqVOwkrRfkgdCCVcaaiRzns
+JsIalPW34nxz8n1X409ZdVjE3AgSdqSp1Qc=
+-----END CERTIFICATE-----
+";
+        assert_eq!(super::server_id(ca).as_deref(), Some("688c4a6e23e754ce"));
+    }
 }

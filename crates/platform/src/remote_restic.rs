@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT
-//! Closed SMB-share Restic queries, one-snapshot copies and whole-system
-//! backups into the share; initialization has its own factory.
+//! Closed remote Restic queries, one-snapshot copies and whole-system
+//! backups into the remote repository; initialization has its own factory.
 //!
-//! The NAS repository is a folder on an SMB share. Each Restic child mounts the
-//! share with kernel CIFS in its own private mount namespace (see
-//! `remote_mount_child`) and uses Restic's local backend on the mounted folder;
-//! Restic itself runs without network access. A backup child also attaches the
+//! The remote repository is a folder on an SMB share or a paired enzimOS
+//! Server's repository for this computer. For a share, each Restic child
+//! mounts it with kernel CIFS in its own private mount namespace (see
+//! `remote_mount_child`) and uses Restic's local backend on the mounted
+//! folder. For a server, the child sees only the backup relay's socket at the
+//! same place and uses Restic's REST backend through it. Restic itself runs
+//! without network access either way. A backup child also attaches the
 //! reviewed read-only sources in that namespace (see `backup_mount_child`).
 use crate::{Error, Result, files, mount_identity, process, require};
 use std::{
@@ -17,6 +20,21 @@ use std::{
 };
 /// Where the share is mounted inside each Restic child's private namespace.
 pub const MOUNT: &str = "/backup-remote";
+/// The backup relay's socket in a server child's `/backup-remote`.
+pub const RELAY_SOCKET: &str = "rest.sock";
+/// A server's repository name for this computer: the device id it assigned.
+///
+/// # Errors
+/// A value outside this closed syntax.
+pub fn server_repository(value: &str) -> Result<()> {
+    require(
+        (1..=64).contains(&value.len())
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "server repository name",
+    )
+}
 /// The server: a canonical IPv4 address or a lower-case DNS host name.
 ///
 /// # Errors
@@ -111,8 +129,34 @@ pub struct Endpoint {
     folder: String,
     user: String,
     domain: Option<String>,
+    /// The device port of a paired enzimOS Server; `None` for an SMB share.
+    port: Option<u16>,
 }
 impl Endpoint {
+    /// This computer's repository on a paired enzimOS Server.
+    ///
+    /// # Errors
+    /// A host outside [`server`], port 0, or a repository outside
+    /// [`server_repository`].
+    pub fn paired_server(host: &str, port: u16, repository: &str) -> Result<Self> {
+        server(host)?;
+        require(port != 0, "server device port")?;
+        server_repository(repository)?;
+        Ok(Self {
+            server: host.into(),
+            share: String::new(),
+            folder: repository.into(),
+            user: String::new(),
+            domain: None,
+            port: Some(port),
+        })
+    }
+    /// The server's device port, the repository name and the host, for a
+    /// paired server.
+    pub fn relay(&self) -> Option<(&str, u16, &str)> {
+        self.port
+            .map(|port| (self.server.as_str(), port, self.folder.as_str()))
+    }
     /// # Errors
     /// Any part outside the closed syntax of [`server`], [`share`],
     /// [`folder`] or [`account`].
@@ -133,11 +177,17 @@ impl Endpoint {
             folder: folder_path.into(),
             user: user.into(),
             domain: domain.map(str::to_owned),
+            port: None,
         })
     }
-    /// The Restic repository inside the child's private share mount.
+    /// The Restic repository inside the child's private share mount, or the
+    /// relay socket of a paired server.
     pub fn repository(&self) -> String {
-        format!("{MOUNT}/{}", self.folder)
+        if self.port.is_some() {
+            format!("rest:http+unix://{MOUNT}/{RELAY_SOCKET}:/")
+        } else {
+            format!("{MOUNT}/{}", self.folder)
+        }
     }
     pub(crate) fn server(&self) -> &str {
         &self.server
@@ -884,6 +934,37 @@ mod tests {
                 !args.contains(&"copy".into())
                     && !args.contains(&"init".into())
                     && !args.contains(&"forget".into())
+            );
+        }
+    }
+    #[test]
+    fn a_server_endpoint_reaches_only_the_relay_socket() {
+        let e = Endpoint::paired_server("tower.local", 8443, "a1B2_c3-D4e5F6g7").unwrap();
+        assert_eq!(
+            e.repository(),
+            "rest:http+unix:///backup-remote/rest.sock:/"
+        );
+        assert_eq!(e.relay(), Some(("tower.local", 8443, "a1B2_c3-D4e5F6g7")));
+        assert_eq!(
+            Endpoint::new("nas.local", "b", "f", "u", None)
+                .unwrap()
+                .relay(),
+            None
+        );
+        let args = arguments(&e, Task::RemoteIdentity, &"0".repeat(64)).unwrap();
+        assert_eq!(args[1], "rest:http+unix:///backup-remote/rest.sock:/");
+        for (host, port, repository) in [
+            ("Tower.local", 8443, "a"),
+            ("-oip=1.2.3.4", 8443, "a"),
+            ("tower.local", 0, "a"),
+            ("tower.local", 8443, ""),
+            ("tower.local", 8443, "../a"),
+            ("tower.local", 8443, "a/b"),
+            ("tower.local", 8443, "a:b"),
+        ] {
+            assert!(
+                Endpoint::paired_server(host, port, repository).is_err(),
+                "{host} {port} {repository}"
             );
         }
     }
