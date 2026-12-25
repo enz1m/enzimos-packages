@@ -17,6 +17,7 @@ use crate::{
 };
 use enzimos_platform::{Error, Result, files, require};
 use serde_json::Value;
+use std::path::Path;
 
 const TARGET: &str = "/backup-repository";
 /// Typed refusal: the configured backup drive is not attached.
@@ -62,6 +63,30 @@ pub(crate) fn configured_selection(candidates: &[Value], uuid: &str) -> Result<S
     })?;
     crate::identity::sha(token)?;
     Ok(token.into())
+}
+/// Whether a backup drive is set up but not attached; nothing is mounted.
+fn away() -> Result<bool> {
+    if mounted()? {
+        return Ok(false);
+    }
+    let configuration = Configuration::open()?;
+    let uuid = enzimos_platform::json::string(&configuration.value()["destination_uuid"])?;
+    let inventory = Discovery::observe()?.inventory()?;
+    Ok(inventory["candidates"]
+        .as_array()
+        .is_some_and(|rows| rows.iter().all(|row| row["filesystem_uuid_hint"] != uuid)))
+}
+/// Whether backups are read from the share or server: no drive is set up, or
+/// the drive is away and the share keeps copies.
+///
+/// # Errors
+///
+/// Fails when the drive's configuration or the attached drives can't be read.
+pub fn from_share() -> Result<bool> {
+    if !crate::backup_share_destination::set_up() {
+        return Ok(false);
+    }
+    Ok(!Path::new(crate::backup_configuration::PATH).exists() || away()?)
 }
 fn select<'d>(
     discovery: &'d Discovery,
