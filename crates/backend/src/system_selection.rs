@@ -212,16 +212,8 @@ pub(crate) fn validate(schema: u64, v: &Value) -> Result<()> {
             v["allow_metered"].is_boolean()
         }
         37 => {
-            let agreed = v.get("left_behind_sha256");
-            fields(
-                v,
-                if agreed.is_some() {
-                    "review_sha256 left_behind_sha256"
-                } else {
-                    "review_sha256"
-                },
-            )?;
-            sha(&v["review_sha256"]) && agreed.is_none_or(sha)
+            fields(v, "review_sha256")?;
+            sha(&v["review_sha256"])
         }
         38 => {
             fields(v, "id kernel")?;

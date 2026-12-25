@@ -125,7 +125,6 @@ pub fn creation_time(fd: BorrowedFd<'_>) -> Result<i64> {
     )?;
     Ok(seconds)
 }
-#[allow(unsafe_code, reason = "Linux syscall ABI (ioctl).")]
 fn create(
     parent: BorrowedFd<'_>,
     source: Option<BorrowedFd<'_>>,
@@ -141,6 +140,16 @@ fn create(
         name.len() <= 255 && (!readonly || source.is_some()),
         "invalid subvolume creation request",
     )?;
+    request(parent, source, name, readonly)?;
+    sync(parent)
+}
+#[allow(unsafe_code, reason = "Linux syscall ABI (ioctl).")]
+fn request(
+    parent: BorrowedFd<'_>,
+    source: Option<BorrowedFd<'_>>,
+    name: &str,
+    readonly: bool,
+) -> Result<()> {
     let mut buffer = [0u64; 512];
     buffer[0] = source.map_or(-1i64, |fd| i64::from(fd.as_raw_fd())) as u64;
     buffer[2] = if readonly { 2 } else { 0 };
@@ -155,7 +164,52 @@ fn create(
             "new Btrfs subvolume creation refused; retain transaction for review".into(),
         ));
     }
-    sync(parent)
+    Ok(())
+}
+/// Snapshot `source`, which people may have named, as `name` in `parent`. The
+/// caller syncs.
+pub(crate) fn snapshot_nested(
+    parent: BorrowedFd<'_>,
+    source: BorrowedFd<'_>,
+    name: &std::ffi::OsStr,
+) -> Result<()> {
+    operation::root_only()?;
+    let name = name
+        .to_str()
+        .filter(|name| name.len() <= 255 && !name.contains('/'))
+        .ok_or_else(|| Error("nested subvolume name".into()))?;
+    request(parent, Some(source), name, false)
+}
+
+const NO_COPY_ON_WRITE: libc::c_long = 0x0080_0000;
+
+#[allow(unsafe_code, reason = "Linux ioctl ABI (FS_IOC_GETFLAGS).")]
+fn inode_flags(fd: BorrowedFd<'_>) -> Result<libc::c_long> {
+    let mut flags: libc::c_long = 0;
+    // SAFETY: the ioctl writes at most one long into `flags`, and `fd` stays open.
+    let result = unsafe { libc::ioctl(fd.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) };
+    require(result == 0, "file flags unavailable")?;
+    Ok(flags)
+}
+/// Whether the file or folder `fd` has copy-on-write switched off.
+///
+/// # Errors
+///
+/// Fails when the flags cannot be read.
+pub(crate) fn writes_in_place(fd: BorrowedFd<'_>) -> Result<bool> {
+    Ok(inode_flags(fd)? & NO_COPY_ON_WRITE != 0)
+}
+/// Switch copy-on-write off for files created in the folder `fd`.
+///
+/// # Errors
+///
+/// Fails when the flags cannot be changed.
+#[allow(unsafe_code, reason = "Linux ioctl ABI (FS_IOC_SETFLAGS).")]
+pub(crate) fn write_in_place(fd: BorrowedFd<'_>) -> Result<()> {
+    let flags = inode_flags(fd)? | NO_COPY_ON_WRITE;
+    // SAFETY: the ioctl reads one integer from `flags`, and `fd` stays open.
+    let result = unsafe { libc::ioctl(fd.as_raw_fd(), libc::FS_IOC_SETFLAGS, &flags) };
+    require(result == 0, "copy-on-write could not be switched off")
 }
 /// Sync the Btrfs filesystem of `fd`.
 ///

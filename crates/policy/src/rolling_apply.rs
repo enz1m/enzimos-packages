@@ -131,9 +131,7 @@ pub(crate) fn depthcharge_settings() -> Result<Value> {
     let review = if pending {
         value!({"status":"installed"})
     } else {
-        let left_behind = crate::update_interruption::left_behind()?;
-        value!({"status":update["status"],"left_behind":left_behind.iter().take(32).collect::<Vec<_>>(),
-            "left_behind_sha256":left_behind_digest(&left_behind)?,"checked_seconds":update["checked_at"],
+        value!({"status":update["status"],"checked_seconds":update["checked_at"],
             "runtime_action":update["runtime_action"],"runtime_repair":update["runtime_repair"],
             "review_sha256":review_digest(&update)?,
             "count":update["packages"].as_array().map_or(0, Vec::len),
@@ -141,10 +139,11 @@ pub(crate) fn depthcharge_settings() -> Result<Value> {
             "download_bytes":update["download_bytes"],"packages":rows("packages"),
             "removals":rows("removals"),"predicted":{"action":"restart","reasons":[reason]}})
     };
+    let missing = crate::live_update::changes_missing();
     Ok(
         value!({"schema":1,"mode":"managed","boot_management":"depthcharge-android-v4",
         "runtime":crate::live_update::runtime_repair::report(),"repair_pending":pending && update["runtime_repair"]==true,
-        "changes_missing":crate::live_update::changes_missing(),
+        "changes_missing":missing.is_some(),"missing_folders":missing.unwrap_or_else(|| value!([])),
         "preview":false,"review":review,"points":[],"keep":0,"activation":published["activation"]}),
     )
 }
@@ -438,14 +437,6 @@ pub fn review_digest(review: &Value) -> Result<String> {
     let mut review = review.clone();
     json::object_mut(&mut review)?.remove("checked_at");
     Ok(json::sha256(&json::canonical(&review)?))
-}
-
-/// `None` when a new system copy would hold everything the running one does.
-fn left_behind_digest(folders: &[String]) -> Result<Option<String>> {
-    if folders.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(json::sha256(&json::canonical(&value!(folders))?)))
 }
 
 fn review_binding(review: &Value) -> Result<Value> {
@@ -956,10 +947,6 @@ pub(crate) fn stage_boot(
 /// The `failed-no-change` message when the boot generation catalog has no
 /// room for the two generations an update adds.
 pub const BOOT_GENERATIONS_FULL: &str = "boot-generations-full";
-
-/// The `failed-no-change` message when the new system copy would lack folders
-/// and nobody agreed to leave exactly those behind.
-pub const LEAVES_DATA_BEHIND: &str = "update-leaves-data-behind";
 
 /// Arch repositories move many times a day. A newer Arch package set keeps the
 /// approval; changed trust, enzimOS repositories, repairs or new removals do not.
@@ -1567,27 +1554,7 @@ fn failed_before_publication(id: &str, error: &Error) -> Result<Value> {
     )
 }
 
-/// The refusal when the new system copy would lack folders nobody agreed to
-/// leave. The prepared update stays available for a later agreement.
-fn refuse_leaving_data(id: &str, leave_behind: Option<&str>) -> Result<Option<Value>> {
-    let folders = crate::update_interruption::left_behind()?;
-    let digest = left_behind_digest(&folders)?;
-    if digest.is_none() || digest.as_deref() == leave_behind {
-        return Ok(None);
-    }
-    eprintln!(
-        "rolling update {id}: the new system copy would lack {}",
-        folders.join(" ")
-    );
-    Ok(Some(
-        value!({"generation":id,"status":"failed-no-change",
-        "message":LEAVES_DATA_BEHIND,"reboot_requested":false}),
-    ))
-}
-
 /// Run a full upgrade of a separate root under the authorized operation lease.
-/// `leave_behind` is the digest of the folders someone agreed to leave in the
-/// old copy.
 ///
 /// # Errors
 /// Fails when the source or prepared package set changed or any stage fails.
@@ -1595,7 +1562,6 @@ pub fn apply(
     lock: &files::Lock,
     expected: &Value,
     id: &str,
-    leave_behind: Option<&str>,
     progress: &mut dyn FnMut(&str) -> Result<()>,
     authorize: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Value> {
@@ -1625,9 +1591,6 @@ pub fn apply(
             }),
             "depthcharge update requires a Settings job identifier",
         )?;
-        if let Some(refused) = refuse_leaving_data(id, leave_behind)? {
-            return Ok(refused);
-        }
         boot_management::publisher(&["preflight"], &mut || {
             authorize()?;
             lock.recheck()
@@ -1734,12 +1697,6 @@ pub fn apply(
         json::sha256(rolling_update::inventory()?.as_bytes()) == check.review["inventory_sha256"],
         "installed inventory changed while downloading the rolling transaction",
     )?;
-    // The download can take long enough for a new folder to appear.
-    if management == Management::Depthcharge
-        && let Some(refused) = refuse_leaving_data(id, leave_behind)?
-    {
-        return Ok(refused);
-    }
     let staged = match prepare_generation(
         id,
         guard,

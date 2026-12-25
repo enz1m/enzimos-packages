@@ -54,6 +54,7 @@ pub const DATA_MOUNTS: &[&str] = &[
     "/var/lib/libvirt/images",
     "/var/lib/machines",
     "/var/lib/docker",
+    "/var/lib/containerd",
     "/var/lib/containers",
 ];
 

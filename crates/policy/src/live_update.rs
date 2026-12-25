@@ -2,8 +2,10 @@
 //! Opt-in live ALPM preflight, Btrfs restore capture and durable status.
 mod adopt;
 mod board_carry;
+mod board_data;
 pub use board_carry::carry_board_changes;
 pub(crate) use board_carry::changes_missing;
+pub(crate) use board_data::{holds_data as board_holds_data, unlock_nested};
 mod boot;
 mod boot_inputs;
 mod carry;

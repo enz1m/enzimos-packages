@@ -764,10 +764,11 @@ pub(crate) fn drop_unused_copies(
         authorize()?;
         lock.recheck()?;
         let record = &births[&id];
-        let removed = holds_data(json::string(&record["target_name"])?).and_then(|holds| {
-            require(!holds, "it holds data in its own subvolumes")?;
-            discard_birth(&guard, &id, record, authorize)
-        });
+        let removed =
+            holds_data(json::string(&record["target_name"])?, running).and_then(|holds| {
+                require(!holds, "it holds data in its own subvolumes")?;
+                discard_birth(&guard, &id, record, authorize)
+            });
         match removed {
             Ok(()) => dropped.push(id),
             Err(error) => eprintln!("unused copy {id} kept: {}", error.0),
@@ -776,9 +777,10 @@ pub(crate) fn drop_unused_copies(
     Ok(dropped)
 }
 
-/// Whether the copy `target` has a nested subvolume that newer roots lack:
-/// any but its own Snapper snapshots and the empty folders systemd creates.
-fn holds_data(target: &str) -> Result<bool> {
+/// Whether the copy `target` has data that newer roots may lack: a nested
+/// subvolume other than its own Snapper snapshots and the empty folders systemd
+/// creates, or data an update left there. Later updates can have taken it over.
+fn holds_data(target: &str, running: &str) -> Result<bool> {
     let store = crate::birth_runtime::Store::open(false)?;
     let mut top = crate::birth_runtime::top(&store)?;
     let holds = crate::live_update::foreign_subvolumes(target, &|path| top.path().join(path)).map(
@@ -791,6 +793,9 @@ fn holds_data(target: &str) -> Result<bool> {
             })
         },
     );
+    let holds = holds.and_then(|foreign| {
+        crate::live_update::board_holds_data(top.path(), target, running, foreign)
+    });
     top.close()?;
     holds
 }
@@ -799,41 +804,22 @@ fn empty(path: &Path) -> bool {
     std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
 }
 
-/// The running root's folders whose content a new system copy would lack.
-/// A snapshot replaces each nested subvolume with an empty folder.
-pub(crate) fn left_behind() -> Result<Vec<String>> {
-    let guard = Guard::observe()?;
-    let running = json::string(&guard.configuration["root_subvol"])?;
-    let prefix = format!("{running}/");
-    let locate = |path: &str| Path::new("/").join(path.strip_prefix(&prefix).unwrap_or_default());
-    let mut folders = BTreeSet::new();
-    for child in crate::live_update::foreign_subvolumes(running, &locate)? {
-        let path = child
-            .strip_prefix(&prefix)
-            .ok_or_else(|| Error("nested subvolume outside the running root".into()))?;
-        if let Some(folder) = data_folder(path)
-            && !empty(&locate(&child))
-        {
-            folders.insert(folder);
-        }
-    }
-    Ok(folders.into_iter().collect())
-}
+/// Services in `/var/lib` that keep people's containers and machines.
+pub(crate) const DATA_SERVICES: [&str; 9] = [
+    "containerd",
+    "containers",
+    "docker",
+    "incus",
+    "libvirt",
+    "lxc",
+    "lxd",
+    "machines",
+    "portables",
+];
 
 /// The folder to name for a nested subvolume, or `None` for temporary data
 /// and saved system copies.
-fn data_folder(path: &str) -> Option<String> {
-    const SERVICES: [&str; 9] = [
-        "containerd",
-        "containers",
-        "docker",
-        "incus",
-        "libvirt",
-        "lxc",
-        "lxd",
-        "machines",
-        "portables",
-    ];
+pub(crate) fn data_folder(path: &str) -> Option<String> {
     let path = Path::new(path);
     if ["tmp", "var/tmp", "var/cache", ".snapshots"]
         .iter()
@@ -841,7 +827,7 @@ fn data_folder(path: &str) -> Option<String> {
     {
         return None;
     }
-    let service = SERVICES
+    let service = DATA_SERVICES
         .iter()
         .map(|name| Path::new("var/lib").join(name))
         .find(|folder| path.starts_with(folder));
@@ -889,6 +875,7 @@ fn discard_birth(
         let spelled = path
             .to_str()
             .ok_or_else(|| Error("fallback path encoding".into()))?;
+        crate::live_update::unlock_nested(top.path(), target)?;
         operation::query(
             "/usr/bin/btrfs",
             &["subvolume", "delete", "--recursive", spelled],

@@ -746,7 +746,6 @@ fn run(args: &[String]) -> Result<Value> {
                         &lock,
                         &enzimos_policy::rolling_apply::review(&lock)?,
                         &format!("api-{}", enzimos_platform::files::random_hex(16)?),
-                        None,
                         &mut progress,
                         &mut || lock.recheck(),
                     )

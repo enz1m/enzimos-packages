@@ -5,7 +5,7 @@
 //! The update went into a copy made when it began. The first start of that copy
 //! compares the old root with the snapshot the copy was made from and takes over
 //! what people changed since. The old root and the snapshot are only read.
-use super::carry;
+use super::{board_data, carry};
 use crate::{
     birth_runtime, operation,
     storage_runtime::{Guard, TopMount},
@@ -282,9 +282,16 @@ fn take_over_all(roots: &Roots) -> Vec<String> {
     missed
 }
 
-fn record(generation: &Value, status: &str, missed: &[String]) -> Result<Value> {
+/// `folders` holds the data that did not come over, as people know it.
+fn record(
+    generation: &Value,
+    status: &str,
+    missed: &[String],
+    folders: &[String],
+) -> Result<Value> {
     let record = value!({"schema":1,"generation":generation,"boot_id":operation::boot_id()?,
-        "status":status,"missed":missed.iter().take(32).collect::<Vec<_>>()});
+        "status":status,"missed":missed.iter().take(32).collect::<Vec<_>>(),
+        "folders":folders.iter().take(32).collect::<Vec<_>>()});
     write_record(&record)?;
     Ok(record)
 }
@@ -335,7 +342,7 @@ pub fn carry_board_changes() -> Result<Value> {
         write_record(&last)?;
         return Ok(value!({"status":"nothing-to-do"}));
     }
-    record(generation, "running", &[])?;
+    record(generation, "running", &[], &[])?;
     let _lock = operation::lock_wait(Duration::from_secs(30))?;
     let births = birth_runtime::Store::open(false)?;
     let id = format!("api-{}", json::string(generation)?);
@@ -360,35 +367,44 @@ pub fn carry_board_changes() -> Result<Value> {
         Ok(path)
     };
     let missed = (|| {
+        let source = json::string(&birth["source"]["path"])?;
+        board_data::remember(top.path(), source, running, None)?;
+        let base = locate(&birth["snapshot"]["object"])?;
+        let old = locate(&birth["source"])?;
         let missed = take_over_all(&Roots {
-            base: &locate(&birth["snapshot"]["object"])?,
-            old: &locate(&birth["source"])?,
+            base: &base,
+            old: &old,
             new: Path::new("/"),
         });
+        let nested = board_data::nested(top.path(), source)?;
+        let folders = board_data::take_over([&base, &old, &top.path().join(running)], &nested)?;
         subvolume::sync(guard.root_descriptor()?.as_fd())?;
-        Ok::<_, Error>(missed)
+        if folders.is_empty() {
+            board_data::remember(top.path(), source, running, Some(&nested))?;
+        }
+        Ok::<_, Error>((missed, folders))
     })();
     let closed = top.close();
-    let missed = missed?;
+    let (missed, folders) = missed?;
     if let Ok(name) = fs::read_to_string("/etc/hostname") {
         let _ = fs::write("/proc/sys/kernel/hostname", name.trim());
     }
-    let status = if missed.is_empty() {
+    let status = if missed.is_empty() && folders.is_empty() {
         "complete"
     } else {
         "incomplete"
     };
-    let record = record(generation, status, &missed)?;
+    let record = record(generation, status, &missed, &folders)?;
     closed?;
     Ok(record)
 }
 
-/// Whether this boot started an update whose waiting changes were not all taken over.
-pub(crate) fn changes_missing() -> bool {
-    last_record().is_some_and(|last| {
-        last["status"] != "complete"
-            && operation::boot_id().is_ok_and(|boot| last["boot_id"] == boot)
-    })
+/// The data folders that did not come over when this boot started an update, or
+/// `None` when all its waiting changes did.
+pub(crate) fn changes_missing() -> Option<Value> {
+    let mut last = last_record()?;
+    (last["status"] != "complete" && last["boot_id"] == operation::boot_id().ok()?)
+        .then(|| last["folders"].take())
 }
 
 #[cfg(test)]

@@ -155,7 +155,7 @@ fn snapper_member(id: &str, path: &str) -> bool {
             .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn listed_paths(listing: &str) -> Vec<String> {
+pub(super) fn listed_paths(listing: &str) -> Vec<String> {
     listing
         .lines()
         .filter_map(|line| line.split_once(" path "))
