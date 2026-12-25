@@ -539,7 +539,9 @@ impl Consumer {
         match self {
             Self::Remote(task) => task.timeout(),
             Self::Workflow(task) => task.timeout(),
-            Self::RotationRead(..) => Duration::from_secs(120),
+            // Just past the minute a list request waits, so the caller answers first.
+            Self::Points => Duration::from_secs(70),
+            Self::RotationRead(..) | Self::SelectivePlan(..) => Duration::from_secs(120),
             Self::RotationPrepare(RotationPrepare::Copy | RotationPrepare::ReadData) => {
                 BACKUP_TIMEOUT
             }
@@ -548,7 +550,6 @@ impl Consumer {
             Self::CredentialEnroll => Duration::from_secs(120),
             Self::Retain(_) | Self::Rewrite(_) => Duration::from_secs(86400),
             Self::RestoreSystem(_) | Self::RestoreComplete(_) => Duration::from_secs(86400),
-            Self::Points | Self::SelectivePlan(..) => Duration::from_secs(5),
             Self::Selective(_, task) => Duration::from_secs(if *task == SelectiveTask::Dump {
                 300
             } else {
@@ -661,7 +662,7 @@ pub fn execute(
         boundary,
     )
 }
-/// Display-only snapshots use a distinct enforced read-only profile and five-second bound.
+/// Display-only snapshots use a distinct enforced read-only profile and 70-second bound.
 /// No caller-provided arguments, initialization, locking, cache or scratch creation.
 ///
 /// # Errors
