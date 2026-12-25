@@ -42,7 +42,7 @@ pub(crate) fn read<T>(
     tick: &dyn Fn() -> Result<()>,
     body: impl FnOnce(&mut Query<'_>) -> Result<T>,
 ) -> Result<T> {
-    if crate::backup_share_destination::without_drive() {
+    if crate::backup_destination_attach::from_share()? {
         return share_reader::selected(guard, selection, tick, body);
     }
     let mut outcome = None;

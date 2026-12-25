@@ -218,9 +218,7 @@ impl<'a> Status<'a> {
         use std::os::fd::AsRawFd;
         self.recheck()?;
         let Some(configuration) = &self.configuration else {
-            if self.remote.file.is_some() {
-                return crate::backup_restic_runtime::share_reader::points(self.guard);
-            }
+            self.recheck()?;
             return Ok(value!([]));
         };
         // This reader never mounts; System1's `backup-points` attaches the

@@ -212,6 +212,9 @@ impl Native {
     /// `backup-destination-busy` instead of waiting.
     fn backup_points(&self) -> Result<Value> {
         use enzimos_policy::{backup_destination_attach as attach, backup_status::Status};
+        if attach::from_share()? {
+            return enzimos_policy::backup_restic_runtime::share_reader::points(&self.guard);
+        }
         if attach::mounted()? || !Status::observe(&self.guard)?.configured() {
             return Status::observe(&self.guard)?.points();
         }
