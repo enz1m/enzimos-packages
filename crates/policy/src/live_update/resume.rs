@@ -33,6 +33,11 @@ pub fn resume_at_boot() -> Result<Value> {
     let Some(state) = State::optional()? else {
         return Ok(Value::Null);
     };
+    if !storage_runtime::live_preview()
+        && let Err(error) = restore::abandon_interrupted(&state, &lock)
+    {
+        eprintln!("restore transition retained: {error}");
+    }
     // An admission cut short before Pacman wrote anything is abandoned by
     // reconcile, which checks that the inventory and Pacman log are unchanged.
     let Some(record) = state.read(CURRENT, LIMIT)?.filter(|record| {

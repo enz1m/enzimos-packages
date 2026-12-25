@@ -13,12 +13,79 @@ use std::{
 pub(super) const RECEIPT: &str = "restore-transition.json";
 
 pub(super) fn idle(state: &State) -> Result<()> {
+    let Some(record) = state.read(RECEIPT, LIMIT)? else {
+        return Ok(());
+    };
     require(
-        state
-            .read(RECEIPT, LIMIT)?
-            .is_none_or(|record| record["phase"] == "confirmed"),
+        matches!(record["phase"].as_str(), Some("confirmed" | "abandoned"))
+            || (record["phase"] == "boot-ready"
+                && record["returned_boot"] == operation::boot_id()?),
         "unconfirmed restore transition requires review",
     )
+}
+
+pub(super) fn abandon_interrupted(state: &State, lock: &files::Lock) -> Result<()> {
+    let Some(mut record) = state.read(RECEIPT, LIMIT)? else {
+        return Ok(());
+    };
+    if storage_runtime::live_preview()
+        || !matches!(
+            record["phase"].as_str(),
+            Some("intent" | "cloned" | "boot-ready")
+        )
+        || (record["phase"] == "boot-ready"
+            && (field(&record, "created_boot")? == operation::boot_id()?
+                || record["returned_boot"] == operation::boot_id()?))
+        || trial_running(state)?
+    {
+        return Ok(());
+    }
+    let guard = storage_runtime::Guard::observe()?;
+    let binding = guard.backup_root_binding()?;
+    let running = field(&binding["root"], "path")?;
+    let saved = &record["boot"];
+    if running == field(&record, "id")? {
+        return Ok(());
+    }
+    if let Some(original) = record.get("original") {
+        require(original == running, "restore origin changed")?;
+    } else if let Some(options) = saved["options"].as_str() {
+        require(
+            crate::boot_options::subvolume_from_options(options)? == running,
+            "restore origin changed",
+        )?;
+    }
+    // The selected entry and default must still boot this root. An armed
+    // one-shot or a partially promoted clone must keep its confirmation gate.
+    let observed = if let Some(update) = state.read(super::CURRENT, LIMIT)?.filter(super::pending) {
+        require(
+            binding["root"] == update["root"]
+                && record["interrupted"] == json::fingerprint(&update)?,
+            "interrupted update changed during restore",
+        )?;
+        boot::restore_from_safe_default(&update)?
+    } else {
+        let intent = boot::restore_intent()?;
+        require(
+            crate::boot_options::subvolume_from_options(field(&intent, "options")?)? == running,
+            "restore boot root changed",
+        )?;
+        intent
+    };
+    require(
+        observed["uuid"] == saved["uuid"] && observed["uefi"] == saved["uefi"],
+        "restore boot selection changed",
+    )?;
+    guard.recheck()?;
+    lock.recheck()?;
+    // A menu entry may already refer to the clone or its source payloads.
+    if record["phase"] == "boot-ready" {
+        // The user can still select this trial from the menu on a later boot.
+        record["returned_boot"] = value!(operation::boot_id()?);
+    } else {
+        record["phase"] = value!("abandoned");
+    }
+    state.write(RECEIPT, &record)
 }
 
 /// Whether this boot is the trial of the unconfirmed restore transition. Its
@@ -71,10 +138,11 @@ pub(super) fn prepare(id: &str) -> Result<Value> {
     let pacman_lock = if preview {
         None
     } else {
-        Some(crate::pacman_lock::PacmanLock::acquire()?)
+        Some(crate::pacman_lock::PacmanLock::reconcile(&lock)?)
     };
     let guard = storage_runtime::Guard::observe()?;
     let state = State::open(false)?;
+    abandon_interrupted(&state, &lock)?;
     super::retention::idle(&state)?;
     let intent = if preview {
         boot::recovery_intent()?
@@ -110,6 +178,59 @@ pub(super) fn prepare(id: &str) -> Result<Value> {
     result
 }
 
+/// Let a new restore replace an unconfirmed one, keeping the earlier clone's
+/// receipt so that its space and boot files can be removed later.
+fn replace_unconfirmed(
+    state: &State,
+    top: &File,
+    intent: &Value,
+    lock: &files::Lock,
+) -> Result<()> {
+    let Some(mut record) = state.read(RECEIPT, LIMIT)? else {
+        return Ok(());
+    };
+    if record["phase"] == "confirmed" {
+        return Ok(());
+    }
+    let id = crate::identity::safe_id(field(&record, "id")?)?.to_owned();
+    require(
+        id.starts_with("restored-"),
+        "unknown restore transition receipt",
+    )?;
+    if storage_runtime::live_preview() || crate::graphical_recovery::requested()? {
+        // The original root is not running here. The recovery intent already
+        // refused one-shot and BootNext overrides, so check the default.
+        let default = if intent["uefi"] == true {
+            crate::loader_default::observed_entry(&crate::boot_volume::Volume::observe()?)?
+        } else {
+            let menu = crate::boot_entries::menu(field(intent, "before")?)?;
+            menu.entries[menu.selected - 1].text.clone()
+        };
+        require(
+            !default.contains(&id) && !trial_running(state)?,
+            "unconfirmed restore is still selected",
+        )?;
+    } else {
+        idle(state)?;
+    }
+    if !record["root"].is_object() {
+        // A cut can fall between creating the clone and recording it.
+        let Some(clone) = super::retention::optional_directory(top, &id)? else {
+            return Ok(());
+        };
+        record["root"] = subvolume::observe(clone.as_fd(), &id)?.0;
+    }
+    let name = format!("{id}.json");
+    require(
+        state
+            .read(&name, LIMIT)?
+            .is_none_or(|saved| saved["root"] == record["root"]),
+        "restore clone receipt changed",
+    )?;
+    lock.recheck()?;
+    state.write(&name, &record)
+}
+
 pub(super) fn prepare_clone(
     id: &str,
     configuration: &Value,
@@ -120,7 +241,6 @@ pub(super) fn prepare_clone(
 ) -> Result<Value> {
     authorize()?;
     let state = State::open(false)?;
-    idle(&state)?;
     let (point, source) = point(&state, id)?;
     boot::verify(&point)?;
     let top = files::directory(top_path, Some(0))?;
@@ -129,10 +249,11 @@ pub(super) fn prepare_clone(
             == configuration["filesystem_uuid"],
         "restore destination belongs to a different filesystem",
     )?;
+    replace_unconfirmed(&state, &top, &intent, lock)?;
     let interrupted = state.read(super::CURRENT, LIMIT)?.filter(super::pending);
     let clone = format!("restored-{}", files::random_hex(12)?);
     let mut receipt = value!({"schema":1,"id":clone,"source":id,"created_boot":operation::boot_id()?,
-        "phase":"intent","boot":intent,"inventory":point["old_sha256"],"interrupted":interrupted.as_ref().map(json::fingerprint).transpose()?});
+        "phase":"intent","original":configuration["root_subvol"],"boot":intent,"inventory":point["old_sha256"],"interrupted":interrupted.as_ref().map(json::fingerprint).transpose()?});
     state.write(RECEIPT, &receipt)?;
     lock.recheck()?;
     authorize()?;

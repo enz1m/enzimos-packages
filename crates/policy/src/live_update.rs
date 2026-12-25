@@ -217,6 +217,7 @@ pub(crate) fn external_writer_idle(lock: &files::Lock) -> Result<()> {
     }
     if let Some(state) = State::optional()? {
         if !restore::trial_running(&state)? {
+            restore::abandon_interrupted(&state, lock)?;
             restore::idle(&state)?;
         }
         retention::idle(&state)?;

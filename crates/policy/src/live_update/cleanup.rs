@@ -41,6 +41,7 @@ fn plan(
 ) -> Result<Option<Value>> {
     let mut rest = texts.clone();
     let mut entries = Vec::new();
+    let mut artifacts = value!({});
     let mut bios = Value::Null;
     if record["boot"]["uefi"] == true {
         let loader = boot_entries::fields(&texts[LOADER], false)?;
@@ -54,6 +55,12 @@ fn plan(
                     format!("loader/entries/{leaf}"),
                     json::sha256(body.as_bytes())
                 ]));
+                // An interrupted publication recorded no digests.
+                if record["publication"].is_null()
+                    && let Some(uki) = boot_entries::fields(&body, false)?.get("uki")
+                {
+                    artifacts[uki.trim_start_matches('/')] = Value::Null;
+                }
             }
         }
     } else {
@@ -68,7 +75,6 @@ fn plan(
     if rest.values().any(|body| body.contains(id)) {
         return Ok(None);
     }
-    let mut artifacts = value!({});
     if let Some(map) = record["publication"]["artifacts"].as_object() {
         for (path, sha) in map {
             if path.starts_with("enzimos/secure-boot/") && path.ends_with(".efi") {
@@ -91,13 +97,15 @@ fn unmounted(top: &Path, id: &str) -> Result<()> {
     namespaces::observe_active()?.refuse_subtrees(path, path, &format!("/{id}"))
 }
 
-/// Retire every restored root that a later confirmed restore replaced.
+/// Retire every restored root that a later restore replaced. A confirmed one
+/// goes only once its replacement was confirmed too.
 pub(super) fn superseded_roots(state: &State, control: &str, lock: &files::Lock) -> Result<()> {
     retention::resume(state, control, lock)?;
     let Some(transition) = state.read(restore::RECEIPT, LIMIT)? else {
         return Ok(());
     };
-    if transition["phase"] != "confirmed" {
+    let confirmed = transition["phase"] == "confirmed";
+    if !confirmed && restore::idle(state).is_err() {
         return Ok(());
     }
     let guard = storage_runtime::Guard::observe()?;
@@ -109,7 +117,15 @@ pub(super) fn superseded_roots(state: &State, control: &str, lock: &files::Lock)
         let Some(record) = state.read(&format!("{id}.json"), LIMIT)? else {
             continue;
         };
-        if record["id"] != id || record["phase"] != "confirmed" || id == running {
+        if record["id"] != id || id == running {
+            continue;
+        }
+        let superseded = if record["phase"] == "confirmed" {
+            confirmed
+        } else {
+            transition["id"] != id
+        };
+        if !superseded {
             continue;
         }
         let volume = Volume::observe()?;
@@ -133,6 +149,11 @@ pub(super) fn superseded_roots(state: &State, control: &str, lock: &files::Lock)
             continue;
         }
         receipt["nested"] = Value::Array(nested);
+        for (path, sha) in receipt["artifacts"].as_object_mut().into_iter().flatten() {
+            if sha.is_null() {
+                *sha = retention::member_digest(&volume, path)?;
+            }
+        }
         lock.recheck()?;
         state.write(RECEIPT, &receipt)?;
         retire_root(state, &mut receipt, lock)?;
