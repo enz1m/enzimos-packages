@@ -16,11 +16,21 @@ fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
         .ok_or_else(|| Error("export text required".into()))
 }
 fn size(record: &Value, id: &str) -> Result<u64> {
-    json::fields(
-        record,
-        "schema id snapshot file phase created_boot destination_binding content_sha256 metadata_restored per_user_authorized",
-    )?;
-    json::fields(&record["file"], "path size node_sha256")?;
+    // A folder is exported as one tar file, with its listing's totals.
+    let (fields, file) = if record.get("kind").is_some() {
+        require(record["kind"] == "tree-tar", "private export kind")?;
+        (
+            "schema id snapshot file phase created_boot destination_binding content_sha256 metadata_restored per_user_authorized kind",
+            "path size node_sha256 entries content_bytes",
+        )
+    } else {
+        (
+            "schema id snapshot file phase created_boot destination_binding content_sha256 metadata_restored per_user_authorized",
+            "path size node_sha256",
+        )
+    };
+    json::fields(record, fields)?;
+    json::fields(&record["file"], file)?;
     require(
         record["schema"] == 1
             && record["id"] == id
@@ -169,5 +179,23 @@ impl Export {
         Ok(
             value!({"binding":self.binding(guard)?,"record_epoch":self.record.evidence()?,"file":self.identity,"mount":self.mount,"directory":self.shape,"parent":self.parent_shape}),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_finished_folder_export_can_be_delivered() {
+        let sha = "a".repeat(64);
+        let mut record = value!({"schema":1,"id":"restore-1","snapshot":sha,"kind":"tree-tar",
+            "file":{"path":"/backup-source/home/ann/Documents/Trip","size":3072,"node_sha256":sha,
+                "entries":3,"content_bytes":4},
+            "phase":"complete","created_boot":"01234567-89ab-cdef-0123-456789abcdef",
+            "destination_binding":{},"content_sha256":sha,"metadata_restored":false,
+            "per_user_authorized":false});
+        assert_eq!(size(&record, "restore-1").unwrap(), 3072);
+        record["kind"] = value!("other");
+        assert!(size(&record, "restore-1").is_err());
     }
 }
