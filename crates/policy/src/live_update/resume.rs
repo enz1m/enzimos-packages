@@ -25,6 +25,7 @@ pub fn resume_at_boot() -> Result<Value> {
     if !super::enabled()? || crate::graphical_recovery::requested()? {
         return Ok(Value::Null);
     }
+    crate::recovery_bootstrap::protect_credentials()?;
     let lock = operation::lock_for_live_publication()?;
     if !storage_runtime::live_preview() {
         // The last receipt may already be terminal when power was lost.
@@ -61,7 +62,6 @@ pub fn resume_at_boot() -> Result<Value> {
     if record["boot_id"] == operation::boot_id()? {
         return Ok(Value::Null);
     }
-    crate::recovery_bootstrap::protect_credentials()?;
     let guard = storage_runtime::Guard::observe()?;
     if !storage_runtime::live_preview() {
         if guard.backup_root_binding()?["root"] != record["root"] {
