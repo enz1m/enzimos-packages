@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Original exclusive private stage and typed worker closure precede legacy completion.
 use crate::{
-    backup_selective_context::Context, backup_selective_report::Closed, control_record::Retained,
-    storage_runtime::Guard,
+    backup_selective_context::Context, backup_selective_report::Closed,
+    backup_selective_request::Kind, control_record::Retained, storage_runtime::Guard,
 };
 use enzimos_platform::{Result, files, mount_identity, require, stream_copy};
 use serde_json::{Value, json as value};
@@ -90,9 +90,60 @@ pub(crate) fn preflight(guard: &Guard, id: &str) -> Result<()> {
     }
     guard.recheck()
 }
+/// The unchanged inputs one export reads: the drive's, or the share's.
+pub trait Origin<'g> {
+    /// Storage the export is staged on.
+    fn guard(&self) -> &'g Guard;
+    /// A single file, or a folder as one archive.
+    fn kind(&self) -> Kind;
+    /// The recorded inputs, after checking that they are unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Fails when an input changed or `authorize` fails.
+    fn evidence(&self, authorize: &mut dyn FnMut() -> Result<()>) -> Result<&Value>;
+}
+impl<'g> Origin<'g> for Context<'_, 'g> {
+    fn guard(&self) -> &'g Guard {
+        Context::guard(self)
+    }
+    fn kind(&self) -> Kind {
+        Context::kind(self)
+    }
+    fn evidence(&self, authorize: &mut dyn FnMut() -> Result<()>) -> Result<&Value> {
+        Context::evidence(self, authorize)
+    }
+}
+/// The verified header and bytes read from one origin.
+pub trait Reading<O> {
+    /// Check that the bytes were read from `origin`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when they belong to other inputs or `authorize` fails.
+    fn require_origin(&self, origin: &O, authorize: &mut dyn FnMut() -> Result<()>) -> Result<()>;
+    /// The header (snapshot, file, digest) and the bytes.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the retained output changed.
+    fn data(&self) -> Result<(Value, Vec<u8>)>;
+}
+impl<'a, 'g> Reading<Context<'a, 'g>> for Closed<'g> {
+    fn require_origin(
+        &self,
+        origin: &Context<'a, 'g>,
+        authorize: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        self.require_context(origin, authorize)
+    }
+    fn data(&self) -> Result<(Value, Vec<u8>)> {
+        self.observed_data()
+    }
+}
 /// A private stage receiving one selective export.
-pub struct Staging<'r, 'a, 'g> {
-    context: &'r Context<'a, 'g>,
+pub struct Staging<'r, O> {
+    context: &'r O,
     original: Value,
     parent: File,
     parent_shape: Shape,
@@ -101,23 +152,20 @@ pub struct Staging<'r, 'a, 'g> {
     record: Retained,
     value: Value,
 }
-impl<'r, 'a, 'g> Staging<'r, 'a, 'g> {
+impl<'r, 'g, O: Origin<'g>> Staging<'r, O> {
     /// Durable selected ID fence exists before starting the worker. An observing
     /// record has no metadata/bytes or completion authority and is never adopted.
     ///
     /// # Errors
     ///
     /// Fails when the export registry or stage is unsafe or exists, or `authorize` fails.
-    pub fn enter(
-        context: &'r Context<'a, 'g>,
-        authorize: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<Self> {
-        context.recheck(authorize)?;
+    pub fn enter(context: &'r O, authorize: &mut dyn FnMut() -> Result<()>) -> Result<Self> {
+        context.evidence(authorize)?;
         let original = context.evidence(authorize)?.clone();
         let guard = context.guard();
         let id = enzimos_platform::json::string(&original["selection"]["id"])?;
         preflight(guard, id)?;
-        context.recheck(authorize)?;
+        context.evidence(authorize)?;
         let parent =
             files::ensure_directory_relative(guard.control(), Path::new(FOLDER), 0o700, 0)?;
         let parent_shape = shape(&parent)?;
@@ -125,7 +173,7 @@ impl<'r, 'a, 'g> Staging<'r, 'a, 'g> {
             parent_shape.5 == guard.control_mount_id(),
             "original export registry mount",
         )?;
-        context.recheck(authorize)?;
+        context.evidence(authorize)?;
         preflight(guard, id)?;
         let directory = files::create_directory_relative(&parent, Path::new(id), 0o700, 0)?;
         let directory_shape = shape(&directory)?;
@@ -136,7 +184,7 @@ impl<'r, 'a, 'g> Staging<'r, 'a, 'g> {
         let mut value = value!({"schema":1,"id":id,"snapshot":original["selection"]["snapshot"],
             "file":null,"phase":"observing","created_boot":original["boot_id"],
             "destination_binding":original["destination"],"content_sha256":null,"metadata_restored":false,"per_user_authorized":false});
-        if context.kind() == crate::backup_selective_request::Kind::Tree {
+        if context.kind() == Kind::Tree {
             value["kind"] = value!("tree-tar");
         }
         let record = Retained::create(
@@ -160,7 +208,7 @@ impl<'r, 'a, 'g> Staging<'r, 'a, 'g> {
         Ok(this)
     }
     pub(crate) fn recheck(&self, authorize: &mut dyn FnMut() -> Result<()>) -> Result<()> {
-        self.context.recheck(authorize)?;
+        self.context.evidence(authorize)?;
         require(
             *self.context.evidence(authorize)? == self.original,
             "original selected context changed",
@@ -199,14 +247,14 @@ impl<'r, 'a, 'g> Staging<'r, 'a, 'g> {
     /// # Errors
     ///
     /// Fails when the stage already advanced, the content changed, or `authorize` fails.
-    pub fn publish(
+    pub fn publish<R: Reading<O>>(
         mut self,
-        closed: Closed<'g>,
+        closed: R,
         authorize: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<Completed<'r, 'a, 'g>> {
+    ) -> Result<Completed<'r, O, R>> {
         self.recheck(authorize)?;
-        closed.require_context(self.context, authorize)?;
-        let (header, data) = closed.observed_data()?;
+        closed.require_origin(self.context, authorize)?;
+        let (header, data) = closed.data()?;
         require(
             self.value["phase"] == "observing"
                 && header["snapshot"] == self.original["selection"]["snapshot"],
@@ -216,7 +264,7 @@ impl<'r, 'a, 'g> Staging<'r, 'a, 'g> {
         next["phase"] = value!("copying");
         next["file"] = header["file"].clone();
         self.recheck(authorize)?;
-        closed.require_context(self.context, authorize)?;
+        closed.require_origin(self.context, authorize)?;
         self.record.replace(&next)?;
         self.value = next;
         self.recheck(authorize)?;
@@ -227,12 +275,12 @@ impl<'r, 'a, 'g> Staging<'r, 'a, 'g> {
             0,
             &mut || {
                 self.recheck(authorize)?;
-                closed.require_context(self.context, authorize)
+                closed.require_origin(self.context, authorize)
             },
         )?;
         let epoch = files::identity(&content.metadata()?);
         self.recheck(authorize)?;
-        closed.require_context(self.context, authorize)?;
+        closed.require_origin(self.context, authorize)?;
         let named = files::open_relative(&self.directory, Path::new("content.bin"))?;
         require(
             files::identity(&named.metadata()?) == epoch,
@@ -255,13 +303,13 @@ impl<'r, 'a, 'g> Staging<'r, 'a, 'g> {
 }
 /// No constructor from decoded receipts or a digest. Completion retains the
 /// original stage, original content and original actual whole-worker closure.
-pub struct Completed<'r, 'a, 'g> {
-    stage: Staging<'r, 'a, 'g>,
-    closed: Closed<'g>,
+pub struct Completed<'r, O, R> {
+    stage: Staging<'r, O>,
+    closed: R,
     content: File,
     epoch: files::FileIdentity,
 }
-impl Completed<'_, '_, '_> {
+impl<'g, O: Origin<'g>, R: Reading<O>> Completed<'_, O, R> {
     /// Verify the completed export is unchanged.
     ///
     /// # Errors
@@ -269,7 +317,7 @@ impl Completed<'_, '_, '_> {
     /// Fails when the record or content changed, or `authorize` fails.
     pub fn recheck(&self, authorize: &mut dyn FnMut() -> Result<()>) -> Result<()> {
         self.stage.recheck(authorize)?;
-        self.closed.require_context(self.stage.context, authorize)?;
+        self.closed.require_origin(self.stage.context, authorize)?;
         let named = files::open_relative(&self.stage.directory, Path::new("content.bin"))?;
         require(
             files::identity(&self.content.metadata()?) == self.epoch
@@ -303,8 +351,8 @@ impl Completed<'_, '_, '_> {
     pub fn result(&self, authorize: &mut dyn FnMut() -> Result<()>) -> Result<Value> {
         self.recheck(authorize)?;
         let r = &self.stage.value;
-        let mut result = value!({"status":if self.stage.context.kind()==crate::backup_selective_request::Kind::Tree {"private-tree-export-complete"}else{"private-file-export-complete"},"id":r["id"],"snapshot":r["snapshot"],"bytes":r["file"]["size"],"sha256":r["content_sha256"],"live_home_written":false,"metadata_restored":false,"per_user_authorized":false});
-        if self.stage.context.kind() == crate::backup_selective_request::Kind::Tree {
+        let mut result = value!({"status":if self.stage.context.kind()==Kind::Tree {"private-tree-export-complete"}else{"private-file-export-complete"},"id":r["id"],"snapshot":r["snapshot"],"bytes":r["file"]["size"],"sha256":r["content_sha256"],"live_home_written":false,"metadata_restored":false,"per_user_authorized":false});
+        if self.stage.context.kind() == Kind::Tree {
             result["entries"] = r["file"]["entries"].clone();
         }
         Ok(result)
@@ -340,7 +388,7 @@ impl Completed<'_, '_, '_> {
     pub fn system_result(&self, authorize: &mut dyn FnMut() -> Result<()>) -> Result<Value> {
         let result = self.result(authorize)?;
         let mut projected = value!({"id":result["id"],"status":result["status"],"bytes":result["bytes"],"sha256":result["sha256"]});
-        if self.stage.context.kind() == crate::backup_selective_request::Kind::Tree {
+        if self.stage.context.kind() == Kind::Tree {
             projected["entries"] = result["entries"].clone();
         }
         Ok(projected)

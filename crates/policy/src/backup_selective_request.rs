@@ -22,9 +22,12 @@ fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
         .as_str()
         .ok_or_else(|| Error("selective export text field required".into()))
 }
+/// What a selective export reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Kind {
+pub enum Kind {
+    /// One regular file.
     File,
+    /// One folder, as a tar archive.
     Tree,
 }
 impl Kind {

@@ -233,23 +233,18 @@ impl SelectedFile {
             "--no-cache",
             "--no-lock",
         ];
-        match task {
-            SelectiveTask::Snapshot => args.extend(["snapshots", self.snapshot.as_str(), "--json"]),
-            SelectiveTask::Listing => {
-                args.extend(["ls", "--json", self.snapshot.as_str(), self.path.as_str()]);
-            }
-            SelectiveTask::TreeListing => args.extend([
-                "ls",
-                "--json",
-                "--recursive",
-                self.snapshot.as_str(),
-                self.path.as_str(),
-            ]),
-            SelectiveTask::Dump => {
-                args.extend(["dump", self.snapshot.as_str(), self.path.as_str()]);
-            }
-        }
+        args.extend(self.query(task));
         args
+    }
+    /// The query itself, after the repository and password arguments.
+    pub(crate) fn query(&self, task: SelectiveTask) -> Vec<&str> {
+        let (snapshot, path) = (self.snapshot.as_str(), self.path.as_str());
+        match task {
+            SelectiveTask::Snapshot => vec!["snapshots", snapshot, "--json"],
+            SelectiveTask::Listing => vec!["ls", "--json", snapshot, path],
+            SelectiveTask::TreeListing => vec!["ls", "--json", "--recursive", snapshot, path],
+            SelectiveTask::Dump => vec!["dump", snapshot, path],
+        }
     }
 }
 /// Closed system staging command; target is only the independently supplied FD.
@@ -590,7 +585,7 @@ impl Consumer {
     }
     fn output_limit(&self) -> usize {
         match self {
-            Self::Remote(_) => crate::remote_restic::OUTPUT_LIMIT,
+            Self::Remote(task) => task.output_limit(),
             Self::Workflow(task) => task.output_limit(),
             Self::RotationRead(..) => 4 * 1024 * 1024,
             Self::RotationPrepare(..) => 2 * 1024 * 1024,

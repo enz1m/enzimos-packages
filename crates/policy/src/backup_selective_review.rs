@@ -2,7 +2,8 @@
 //! Server review data; no stage/worker/export is created during planning.
 use crate::{
     backup_configuration::Configuration, backup_destination::Destination,
-    backup_selective_context::Context, storage_runtime::Guard,
+    backup_restic_runtime::share_reader::Selected, backup_selective_context::Context,
+    storage_runtime::Guard,
 };
 use enzimos_platform::{Result, json};
 use serde_json::{Value, json as value};
@@ -27,6 +28,9 @@ fn observe_kind(guard: &Guard, selection: &Value, tree: bool) -> Result<Value> {
     crate::namespaces::initial()?;
     crate::backup_selective_request::selection(selection)?;
     let lock = crate::operation::lock()?;
+    if crate::backup_share_destination::without_drive() {
+        return Selected::observe(guard, &lock, selection, tree)?.measure(&mut || Ok(()));
+    }
     // Borrowed when mounted, otherwise one reviewed temporary owned mount.
     let attached = || -> Result<()> {
         guard.recheck()?;
