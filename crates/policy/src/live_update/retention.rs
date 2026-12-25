@@ -284,6 +284,46 @@ fn advance(state: &State, receipt: &mut Value, phase: &str) -> Result<()> {
     state.write(RECEIPT, receipt)
 }
 
+pub(super) fn resume_interrupted(state: &State, lock: &files::Lock) -> Result<()> {
+    if state
+        .read(RECEIPT, LIMIT)?
+        .is_some_and(|receipt| receipt["phase"] != "complete")
+    {
+        let _recovery = super::space::recovery_lock()?;
+        let mut held = crate::pacman_lock::PacmanLock::reconcile(lock)?;
+        resume(state, &super::state_control()?, lock)?;
+        held.close()?;
+    }
+    Ok(())
+}
+
+fn finish_missing(
+    state: &State,
+    volume: &Volume,
+    receipt: &mut Value,
+    lock: &files::Lock,
+) -> Result<()> {
+    let id = crate::identity::safe_id(field(receipt, "id")?)?;
+    require(
+        optional_directory(&state.dir, id)?.is_none(),
+        "retired restore point left snapshot without a receipt",
+    )?;
+    let texts = boot::reference_texts(volume)?;
+    let remaining = directory_files(volume, id)?;
+    let shared = shared_artifact_digests(state, id)?;
+    require(
+        remaining.iter().all(|(path, sha)| {
+            receipt
+                .get("retained")
+                .is_none_or(|allowed| allowed[path] == *sha)
+                && artifact_referenced(&texts, &shared, path, sha)
+        }),
+        "retired restore point left unexpected boot files",
+    )?;
+    lock.recheck()?;
+    advance(state, receipt, "complete")
+}
+
 /// Finish an interrupted retirement before any other boot or package change.
 pub(super) fn resume(state: &State, control: &str, lock: &files::Lock) -> Result<()> {
     let Some(mut receipt) = state.read(RECEIPT, LIMIT)? else {
@@ -307,21 +347,7 @@ fn retire_point(
     let id = crate::identity::safe_id(field(receipt, "id")?)?.to_owned();
     let volume = Volume::observe()?;
     let Some(candidate) = state.read(&format!("{id}.json"), LIMIT)? else {
-        // The receipt is the last object removed. Shared boot files still named
-        // by another entry may remain in the boot directory.
-        require(
-            optional_directory(&state.dir, &id)?.is_none(),
-            "retired restore point left snapshot without a receipt",
-        )?;
-        let texts = boot::reference_texts(&volume)?;
-        let remaining = directory_files(&volume, &id)?;
-        require(
-            remaining
-                .keys()
-                .all(|path| texts.values().any(|body| body.contains(path))),
-            "retired restore point left unreferenced boot files without a receipt",
-        )?;
-        return advance(state, receipt, "complete");
+        return finish_missing(state, &volume, receipt, lock);
     };
     require(
         candidate["snapshot"] == receipt["snapshot"],
@@ -345,6 +371,14 @@ fn retire_point(
             remove_present(&volume, name, sha, lock)?;
         }
         remove_directory_if_empty(&volume, &id, artifacts, lock)?;
+        let retained = directory_files(&volume, &id)?;
+        require(
+            retained.iter().all(|(path, sha)| {
+                artifacts.get(path) == Some(sha) && artifact_referenced(&texts, &shared, path, sha)
+            }),
+            "retained boot files changed",
+        )?;
+        receipt["retained"] = value!(retained);
         advance(state, receipt, "payloads-removed")?;
     }
     lock.recheck()?;

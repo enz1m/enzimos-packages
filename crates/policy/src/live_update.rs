@@ -214,6 +214,9 @@ pub(crate) fn external_writer_idle(lock: &files::Lock) -> Result<()> {
             restore::abandon_interrupted(&state, lock)?;
             restore::idle(&state)?;
         }
+        if !storage_runtime::live_preview() && !restore::trial_running(&state)? {
+            retention::resume_interrupted(&state, lock)?;
+        }
         retention::idle(&state)?;
         let current = state.read(CURRENT, LIMIT)?;
         if let Some(record) = current.as_ref().filter(|r| pending(r)) {
@@ -1900,7 +1903,7 @@ pub fn prune_restore_points() -> Result<Value> {
     crate::recovery_bootstrap::protect_credentials()?;
     let lock = operation::lock_for_live_update()?;
     let guard = storage_runtime::Guard::observe()?;
-    let mut pacman_lock = crate::pacman_lock::PacmanLock::acquire()?;
+    let mut pacman_lock = crate::pacman_lock::PacmanLock::reconcile(&lock)?;
     let state = State::open(false)?;
     let control = field(&guard.configuration, "control_subvol")?.to_owned();
     let mut result = retention::prune(&state, &control, &lock)?;
