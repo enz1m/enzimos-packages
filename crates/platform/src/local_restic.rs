@@ -539,7 +539,9 @@ impl Consumer {
         match self {
             Self::Remote(task) => task.timeout(),
             Self::Workflow(task) => task.timeout(),
-            Self::RotationRead(..) => Duration::from_secs(120),
+            Self::RotationRead(..) | Self::Points | Self::SelectivePlan(..) => {
+                Duration::from_secs(120)
+            }
             Self::RotationPrepare(RotationPrepare::Copy | RotationPrepare::ReadData) => {
                 BACKUP_TIMEOUT
             }
@@ -548,7 +550,6 @@ impl Consumer {
             Self::CredentialEnroll => Duration::from_secs(120),
             Self::Retain(_) | Self::Rewrite(_) => Duration::from_secs(86400),
             Self::RestoreSystem(_) | Self::RestoreComplete(_) => Duration::from_secs(86400),
-            Self::Points | Self::SelectivePlan(..) => Duration::from_secs(5),
             Self::Selective(_, task) => Duration::from_secs(if *task == SelectiveTask::Dump {
                 300
             } else {
