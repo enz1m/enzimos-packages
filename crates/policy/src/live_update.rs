@@ -922,9 +922,15 @@ fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
         .filter(|v| v["boot_id"] == id)
         .and_then(|v| v["pending_activation"].as_u64())
         .unwrap_or_default();
+    let held = fs::symlink_metadata(LOCK)?;
+    require(
+        held.dev() == t.device && held.ino() == t.inode,
+        "package lock changed during admission",
+    )?;
     let mut record = value!({"schema":1,"id":point,"phase":"intent","utc_seconds":timestamp,
         "boot_id":id,"capture_time_source":"system-clock","reason":"before-system-update",
-        "root":binding["root"],"wire_sha256":t.digest,"lock":{"device":t.device,"inode":t.inode},
+        "root":binding["root"],"wire_sha256":t.digest,"lock":{"device":t.device,"inode":t.inode,
+        "ctime":[held.ctime(),held.ctime_nsec()]},
         "pid":t.pid,"component":t.component,"review_sha256":t.review,"old_sha256":json::sha256(&json::canonical(&value!(live))?),
         "expected":expected,"databases":databases,"epoch":epoch["manifest_sha256"],
         "packages":additions,"removals":removals,"log":log_identity()?,
@@ -1627,11 +1633,22 @@ fn release_interrupted_lock(guard: &storage_runtime::Guard) -> Result<()> {
     let Some(state) = State::optional()? else {
         return Ok(());
     };
-    let Some(record) = state.read(CURRENT, LIMIT)?.filter(pending) else {
+    let Some(record) = state.read(CURRENT, LIMIT)? else {
         return Ok(());
     };
     let held = fs::symlink_metadata(LOCK)?;
-    let interrupted = record["boot_id"] != operation::boot_id()?
+    let previous_boot = crate::identity::uuid(field(&record, "boot_id")?)? != operation::boot_id()?;
+    // A terminal receipt outlives its lock. Check the change stamp as well
+    // as the inode so a later lock reusing that number is left alone.
+    if !pending(&record)
+        && !(record["phase"] == "applied"
+            && previous_boot
+            && record["root"] == guard.backup_root_binding()?["root"]
+            && record["lock"]["ctime"] == value!([held.ctime(), held.ctime_nsec()]))
+    {
+        return Ok(());
+    }
+    let interrupted = previous_boot
         || (component_prewrite(&record)
             && record["pid"].as_u64().is_some_and(|pid| {
                 pid > 1
@@ -1647,6 +1664,7 @@ fn release_interrupted_lock(guard: &storage_runtime::Guard) -> Result<()> {
         && held.len() == 0
     {
         fs::remove_file(LOCK)?;
+        files::directory(Path::new("/var/lib/pacman"), Some(0))?.sync_all()?;
     }
     Ok(())
 }
