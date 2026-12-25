@@ -636,7 +636,11 @@ impl Check {
                 self.review["status"] = value!("metered");
                 return Ok(());
             }
-            files::directory(Path::new(CACHE), Some(0))?;
+            let cache = files::directory(Path::new(CACHE), Some(0))?;
+            // A staged update can still need its archives, so keep them if both fit.
+            if crate::update_resources::available(&cache)? < bytes {
+                crate::live_update::reclaim_outdated(json::array(&self.review["packages"])?)?;
+            }
             crate::rolling_apply::fetch(self, Path::new(CACHE))?;
         }
         crate::rolling_apply::cached_archives(&self.review, Path::new(CACHE), None)?;
