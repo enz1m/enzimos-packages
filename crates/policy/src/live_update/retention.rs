@@ -521,6 +521,11 @@ pub(super) fn reclaim_orphans(state: &State, control: &str, lock: &files::Lock) 
     Ok(())
 }
 
+// Btrfs allocates subvolume numbers in creation order on this filesystem.
+pub(super) fn point_order(row: &Value) -> Option<u64> {
+    row["snapshot"]["id"].as_u64()
+}
+
 fn bootable_points(state: &State) -> Result<Vec<Value>> {
     let mut points = Vec::new();
     for name in files::directory_names(&state.dir, 256)? {
@@ -534,7 +539,10 @@ fn bootable_points(state: &State) -> Result<Vec<Value>> {
         let Some(candidate) = state.read(&format!("{id}.json"), LIMIT)? else {
             continue;
         };
-        if candidate["id"] == id && candidate["bootable"] == true {
+        if candidate["id"] == id
+            && candidate["bootable"] == true
+            && optional_directory(&state.dir, id)?.is_some()
+        {
             points.push(candidate);
         }
     }
@@ -559,7 +567,7 @@ pub(super) fn make_room(
         return Ok(false);
     }
     let current = state.read(CURRENT, LIMIT)?.unwrap_or(Value::Null);
-    points.sort_by_key(|row| row["utc_seconds"].as_u64());
+    points.sort_by_key(point_order);
     let mut remaining = points.len();
     let mut retired = false;
     points.pop();
@@ -611,13 +619,18 @@ fn retire_candidate(
 fn retire_older(state: &State, control: &str, lock: &files::Lock) -> Result<u64> {
     let volume = Volume::observe()?;
     let mut points = bootable_points(state)?;
-    points.sort_by_key(|row| row["utc_seconds"].as_u64());
+    let current = state.read(CURRENT, LIMIT)?.unwrap_or(Value::Null);
+    points.sort_by_key(point_order);
     let Some(newest) = points.pop() else {
         return Ok(0);
     };
     let mut removed = 0u64;
     for candidate in points {
-        if candidate["id"] == newest["id"] || pending(&candidate) || candidate["pinned"] == true {
+        if candidate["id"] == newest["id"]
+            || candidate["id"] == current["id"]
+            || pending(&candidate)
+            || candidate["pinned"] == true
+        {
             continue;
         }
         if retire_candidate(state, control, &volume, &candidate, lock)? {

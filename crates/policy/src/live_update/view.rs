@@ -244,18 +244,22 @@ pub(super) fn settings() -> Result<Value> {
             .to_str()
             .and_then(|name| name.strip_suffix(".json"))
             .filter(|id| id.starts_with("pre-update-"))
-            && let Some(record) = state.read(&format!("{id}.json"), LIMIT)?
+            && let Some(mut record) = state.read(&format!("{id}.json"), LIMIT)?
             && record["id"] == id
         {
+            if super::retention::optional_directory(&state.dir, id)?.is_none() {
+                record["bootable"] = value!(false);
+            }
             records.push(record);
         }
     }
-    if let Some(current) = state.read(CURRENT, LIMIT)?
+    if let Some(mut current) = state.read(CURRENT, LIMIT)?
         && !records.iter().any(|row| row["id"] == current["id"])
     {
+        current["bootable"] = value!(false);
         records.push(current);
     }
-    records.sort_by_key(|row| std::cmp::Reverse(row["utc_seconds"].as_u64()));
+    records.sort_by_key(|row| std::cmp::Reverse(super::retention::point_order(row)));
     let once = state
         .read(TRY_ONCE, 65536)?
         .filter(|row| row["boot_id"] == boot_id);
