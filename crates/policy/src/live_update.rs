@@ -1906,57 +1906,9 @@ pub fn prune_restore_points() -> Result<Value> {
     let mut pacman_lock = crate::pacman_lock::PacmanLock::reconcile(&lock)?;
     let state = State::open(false)?;
     let control = field(&guard.configuration, "control_subvol")?.to_owned();
-    let mut result = retention::prune(&state, &control, &lock)?;
-    lock.recheck()?;
-    let snapshots = prune_root_snapshots()?;
-    result["removed"] = value!(json::unsigned(&result["removed"])? + snapshots);
-    result["system_snapshots_removed"] = value!(snapshots);
+    let result = retention::prune(&state, &control, &lock)?;
     pacman_lock.close()?;
     Ok(result)
-}
-
-/// Delete the root Snapper snapshots no rollback uses: everything except the
-/// required-update fallback's own snapshots, which its record retires.
-fn prune_root_snapshots() -> Result<u64> {
-    let root = files::directory(Path::new("/"), Some(0))?;
-    let Some(directory) =
-        files::optional_directory_relative(&root, Path::new(".snapshots"), Some(0))?
-    else {
-        return Ok(0);
-    };
-    let mut numbers = files::directory_names(&directory, 100_000)?
-        .iter()
-        .filter_map(|name| name.to_str()?.parse::<u32>().ok())
-        .filter(|number| *number > 0)
-        .collect::<Vec<_>>();
-    numbers.sort_unstable();
-    let mut removed = 0;
-    for number in numbers {
-        let info = files::open_relative(&directory, Path::new(&format!("{number}/info.xml")))
-            .and_then(|file| files::read_file(&file, 64 * 1024, Some(0), true))
-            .unwrap_or_default();
-        if enzimos_platform::snapper_info::fallback_owned(&info) {
-            continue;
-        }
-        operation::query(
-            "/usr/bin/snapper",
-            &[
-                "--no-dbus",
-                "-c",
-                "root",
-                "delete",
-                "--sync",
-                &number.to_string(),
-            ],
-            std::time::Duration::from_secs(120),
-            65536,
-            &[0],
-        )?;
-        removed += 1;
-        // Snapper can leave the emptied number directory behind.
-        let _ = std::fs::remove_dir(Path::new("/.snapshots").join(number.to_string()));
-    }
-    Ok(removed)
 }
 
 pub(crate) fn recovery_points() -> Result<Vec<Value>> {
