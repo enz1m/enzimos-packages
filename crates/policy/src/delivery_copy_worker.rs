@@ -152,11 +152,13 @@ fn privileges(uid: u32, gid: u32) -> Result<()> {
     )
 }
 fn group(request: &Request) -> Result<()> {
-    let current = files::read_kernel(
+    // The kernel gives `/proc/PID` itself to the worker's own user.
+    let current = files::read_kernel_owned(
         &Path::new("/proc")
             .join(std::process::id().to_string())
             .join("cgroup"),
         4096,
+        request.recipient_uid,
     )?;
     require(
         std::str::from_utf8(&current)
