@@ -363,7 +363,7 @@ impl Runtime {
         ))
     }
 }
-fn probe_failure(probe: &Probe) -> Error {
+pub(super) fn probe_failure(probe: &Probe) -> Error {
     match probe {
         Probe::PasswordRefused => refuse(
             "remote-repository-password-refused",

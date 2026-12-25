@@ -3,7 +3,8 @@
 use enzimos_platform::{Result, require};
 use enzimos_policy::{
     backup_configuration::Configuration, backup_destination::Destination,
-    backup_selective_context::Context, backup_selective_export::Staging, backup_selective_review,
+    backup_restic_runtime::share_reader::Selected, backup_selective_context::Context,
+    backup_selective_export::Staging, backup_selective_review, backup_share_destination,
     storage_runtime::Guard,
 };
 use serde_json::Value;
@@ -49,6 +50,22 @@ fn run_kind(
         guard.recheck()?;
         lock.recheck()
     };
+    if backup_share_destination::without_drive() {
+        let mut permission = || attached();
+        progress("validating")?;
+        let selected = Selected::observe(guard, &lock, selection, tree)?;
+        require(
+            selected.measure(&mut permission)? == *expected,
+            "job-plan-changed",
+        )?;
+        let stage = Staging::enter(&selected, &mut permission)?;
+        progress("transferring")?;
+        let fetched = selected.fetch(expected.get("tree"), &mut permission)?;
+        progress("finishing")?;
+        return stage
+            .publish(fetched, &mut permission)?
+            .system_result(&mut permission);
+    }
     enzimos_policy::backup_destination_attach::with_destination(guard, &lock, &attached, || {
         let configuration = Configuration::open()?;
         let destination = Destination::open(&configuration, guard)?;

@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: MIT
 //! Original current recipient for one caller-owned export/grant/delivery chain.
-use crate::{delivery_account::Recipient, delivery_grant::Registry, storage_runtime::Guard};
+use crate::{
+    backup_selective_export::{Completed, Origin, Reading},
+    delivery_account::Recipient,
+    delivery_grant::Registry,
+    storage_runtime::Guard,
+};
 use enzimos_platform::{Result, json, require};
 use serde_json::{Value, json as value};
 /// Historical System1 filename: canonical SHA256 including job_store's newline.
@@ -92,9 +97,9 @@ impl<'g> Prepared<'g> {
     /// # Errors
     ///
     /// Fails when the export or recipient changed, the registry is full, or `authorize` fails.
-    pub fn grant(
+    pub fn grant<O: Origin<'g>, R: Reading<O>>(
         mut self,
-        completed: &crate::backup_selective_export::Completed<'_, '_, 'g>,
+        completed: &Completed<'_, O, R>,
         lock: &enzimos_platform::files::Lock,
         authorize: &mut dyn FnMut() -> Result<()>,
     ) -> Result<crate::delivery_control::Owned<'g>> {

@@ -253,6 +253,8 @@ pub enum Task {
     RemoteSelected,
     /// List share repository snapshots.
     RemoteInventory,
+    /// Read one selected home file or folder; only [`selective`] runs it.
+    RemoteFile,
     /// Check share repository metadata.
     RemoteCheck,
     /// Look up one snapshot in the local repository.
@@ -330,6 +332,13 @@ impl Invocation {
             None
         }
     }
+    pub(crate) fn output_limit(&self) -> usize {
+        if self.task == Task::RemoteFile {
+            16 * 1024 * 1024
+        } else {
+            OUTPUT_LIMIT
+        }
+    }
     pub(crate) fn timeout(&self) -> Duration {
         if self.task == Task::Backup {
             crate::local_restic::BACKUP_TIMEOUT
@@ -339,6 +348,8 @@ impl Invocation {
             crate::local_restic::CHECK_TIMEOUT
         } else if self.long_running {
             PRUNE_TIMEOUT
+        } else if self.task == Task::RemoteFile {
+            Duration::from_secs(300)
         } else if self.read_only {
             Duration::from_secs(120)
         } else {
@@ -395,7 +406,7 @@ fn arguments(endpoint: &Endpoint, task: Task, snapshot: &str) -> Result<Vec<Stri
         args.push("--quiet".into());
     }
     match task {
-        Task::RemoteInitialize | Task::Backup => {
+        Task::RemoteInitialize | Task::RemoteFile | Task::Backup => {
             return Err(crate::Error(
                 "exclusive remote initialization or backup factory required".into(),
             ));
@@ -703,6 +714,52 @@ pub fn rotation_read(
         invocation, image, scratch, credential, credential, scratch, boundary,
     )
 }
+fn selective_arguments(
+    endpoint: &Endpoint,
+    selection: &crate::local_restic::SelectedFile,
+    task: crate::local_restic::SelectiveTask,
+) -> Result<Vec<String>> {
+    let mut args = initialization_arguments(endpoint);
+    require(
+        args.pop().as_deref() == Some("init"),
+        "closed remote-only argument prefix required",
+    )?;
+    args.push("--no-lock".into());
+    args.extend(selection.query(task).into_iter().map(String::from));
+    Ok(args)
+}
+/// Read one selected home file or folder of a snapshot in the share repository.
+///
+/// # Errors
+///
+/// Fails when an input is unprotected or changed, or the command fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Each descriptor fills a distinct, closed Restic role."
+)]
+pub fn selective(
+    attachment: &Arc<crate::remote_mount_child::Prepared>,
+    endpoint: &Endpoint,
+    selection: &crate::local_restic::SelectedFile,
+    task: crate::local_restic::SelectiveTask,
+    image: &File,
+    credential: &File,
+    scratch: &File,
+    boundary: &mut dyn FnMut() -> Result<()>,
+) -> Result<process::Output> {
+    let invocation = Invocation {
+        attachment: Arc::clone(attachment),
+        sources: None,
+        task: Task::RemoteFile,
+        read_only: true,
+        standalone_check: false,
+        long_running: false,
+        args: selective_arguments(endpoint, selection, task)?,
+    };
+    execute_invocation(
+        invocation, image, scratch, credential, credential, scratch, boundary,
+    )
+}
 #[allow(
     unsafe_code,
     reason = "Linux syscall ABI (fstatfs, fstatvfs and others)."
@@ -936,6 +993,19 @@ mod tests {
                     && !args.contains(&"forget".into())
             );
         }
+    }
+    #[test]
+    fn a_selected_file_is_read_from_the_share_without_locking_it() {
+        use crate::local_restic::{SelectedFile, SelectiveTask};
+        let endpoint =
+            Endpoint::new("nas.local", "backups", "enzimos/laptop", "ann", None).unwrap();
+        let id = "a".repeat(64);
+        let path = "/backup-source/home/ann/Documents/report.txt";
+        let selection = SelectedFile::new(&id, path).unwrap();
+        let args = selective_arguments(&endpoint, &selection, SelectiveTask::Dump).unwrap();
+        assert_eq!(args[..2], ["--repo".to_owned(), endpoint.repository()]);
+        assert_eq!(args[2..4], ["--password-file", "@fd:0"]);
+        assert_eq!(args[args.len() - 4..], ["--no-lock", "dump", &id, path]);
     }
     #[test]
     fn a_server_endpoint_reaches_only_the_relay_socket() {

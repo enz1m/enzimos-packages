@@ -41,6 +41,13 @@ pub fn primary() -> Option<&'static str> {
     )
 }
 
+/// Whether the backups are on a share or server and no drive is set up. True
+/// for an unfinished setup too: that must refuse a list, not look empty.
+#[must_use]
+pub fn without_drive() -> bool {
+    !Path::new(crate::backup_configuration::PATH).exists() && Path::new(CONFIGURATION).exists()
+}
+
 /// The NAS share configuration as the capture scope of a share backup.
 pub struct ShareScope {
     original: settings_file::Config,

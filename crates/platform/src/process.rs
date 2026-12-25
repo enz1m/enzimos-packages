@@ -720,8 +720,10 @@ pub(crate) fn remote_restic(
         matches!(task, crate::local_restic::Consumer::Remote(_)),
         "closed remote Restic invocation required",
     )?;
-    let timeout = match &task {
-        crate::local_restic::Consumer::Remote(invocation) => invocation.timeout(),
+    let (timeout, limit) = match &task {
+        crate::local_restic::Consumer::Remote(invocation) => {
+            (invocation.timeout(), invocation.output_limit())
+        }
         _ => unreachable!(),
     };
     run_pinned_observed(
@@ -730,7 +732,7 @@ pub(crate) fn remote_restic(
         args,
         &[],
         timeout,
-        crate::remote_restic::OUTPUT_LIMIT,
+        limit,
         descriptors,
         None,
         // Restic reads the share through the child's kernel CIFS mount,
