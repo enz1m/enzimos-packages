@@ -29,6 +29,15 @@ pub fn resume_at_boot() -> Result<Value> {
     if !storage_runtime::live_preview() {
         // The last receipt may already be terminal when power was lost.
         crate::pacman_lock::PacmanLock::retire_reconcile(&lock)?;
+        if super::lock_present()?
+            && let Some(state) = State::optional()?
+            && let Some(record) = state.read(CURRENT, LIMIT)?
+            && record["phase"] == "applied"
+            && record["boot_id"] != operation::boot_id()?
+        {
+            lock.recheck()?;
+            super::release_interrupted_lock(&storage_runtime::Guard::observe()?)?;
+        }
     }
     let Some(state) = State::optional()? else {
         return Ok(Value::Null);
