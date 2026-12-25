@@ -24,6 +24,53 @@ fn cache_member(name: &str) -> bool {
         .any(|suffix| name.ends_with(suffix))
 }
 
+/// Remove an interrupted download directory if it holds only package downloads
+/// and no package manager can still be writing to it.
+fn remove_download(path: &Path) -> Result<bool> {
+    if !std::fs::symlink_metadata(path)?.is_dir() || super::lock_present()? {
+        return Ok(false);
+    }
+    let mut members = Vec::new();
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() || !entry.file_name().to_str().is_some_and(cache_member) {
+            return Ok(false);
+        }
+        members.push(entry.path());
+    }
+    for member in members {
+        std::fs::remove_file(member)?;
+    }
+    std::fs::remove_dir(path)?;
+    Ok(true)
+}
+
+/// The reviewed package whose archive has this file name.
+fn reviewed_package<'a>(filename: &str, packages: &'a [Value]) -> Option<&'a Value> {
+    packages.iter().find(|row| {
+        row["name"]
+            .as_str()
+            .zip(row["version"].as_str())
+            .is_some_and(|(name, version)| {
+                crate::package_archive::filename_matches(filename, name, version)
+            })
+    })
+}
+
+/// Free the space of superseded downloads before fetching the current ones.
+fn reclaim_outdated(packages: &[Value]) -> Result<u64> {
+    let cache = files::directory(Path::new(CACHE), Some(0))?;
+    let keep = files::directory_names(&cache, 131_072)?
+        .iter()
+        .filter_map(|name| name.to_str())
+        .map(|name| name.strip_suffix(".part").unwrap_or(name))
+        .map(|name| name.strip_suffix(".sig").unwrap_or(name))
+        .filter(|name| reviewed_package(name, packages).is_some())
+        .map(str::to_owned)
+        .collect();
+    prune_cache(&keep)
+}
+
 /// Delete downloaded packages from the cache, except the archives in `keep`
 /// (and their signatures). Restore points are snapshots, so a finished update
 /// needs none of them.
@@ -35,17 +82,15 @@ pub(super) fn prune_cache(keep: &std::collections::BTreeSet<String>) -> Result<u
         let Some(name) = name.to_str() else {
             continue;
         };
-        // Pacman leaves its empty per-download directories behind.
+        // Pacman never resumes the per-download directories it leaves behind.
         if name.starts_with("download-") {
-            let path = Path::new(CACHE).join(name);
-            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
-                && std::fs::remove_dir(&path).is_ok()
-            {
+            if remove_download(&Path::new(CACHE).join(name)).unwrap_or(false) {
                 removed += 1;
             }
             continue;
         }
-        let archive = name.strip_suffix(".sig").unwrap_or(name);
+        let archive = name.strip_suffix(".part").unwrap_or(name);
+        let archive = archive.strip_suffix(".sig").unwrap_or(archive);
         if !cache_member(name) || keep.contains(archive) {
             continue;
         }
@@ -177,6 +222,9 @@ fn predict(check: &rolling_update::Check, root: &std::fs::File) -> Result<Value>
     let mut reviewed = std::collections::BTreeSet::new();
     if !packages.is_empty() {
         let cache = files::directory(Path::new(CACHE), Some(0))?;
+        if let Err(error) = reclaim_outdated(packages) {
+            eprintln!("managed live update: outdated downloads retained: {error}");
+        }
         let mut binding = tempfile::NamedTempFile::new_in(&check.db)?;
         binding.write_all(&json::canonical(&check.review)?)?;
         let output = check.transaction("download", Path::new(CACHE), binding.path())?;
@@ -191,14 +239,7 @@ fn predict(check: &rolling_update::Check, root: &std::fs::File) -> Result<Value>
             let Some(filename) = filename.to_str() else {
                 continue;
             };
-            let Some(row) = packages.iter().find(|row| {
-                row["name"]
-                    .as_str()
-                    .zip(row["version"].as_str())
-                    .is_some_and(|(name, version)| {
-                        crate::package_archive::filename_matches(filename, name, version)
-                    })
-            }) else {
+            let Some(row) = reviewed_package(filename, packages) else {
                 continue;
             };
             let file = files::open_relative(&cache, Path::new(filename))?;
@@ -618,6 +659,20 @@ mod tests {
         ] {
             assert!(!cache_member(name), "{name}");
         }
+    }
+
+    #[test]
+    fn only_interrupted_package_downloads_are_removed() {
+        let base = tempfile::tempdir().unwrap();
+        let path = base.path().join("download-a1B2c3");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("linux-6.18-1-x86_64.pkg.tar.zst.part"), b"x").unwrap();
+        std::fs::write(path.join("notes.txt"), b"x").unwrap();
+        assert!(!remove_download(&path).unwrap());
+        assert_eq!(std::fs::read_dir(&path).unwrap().count(), 2);
+        std::fs::remove_file(path.join("notes.txt")).unwrap();
+        assert!(remove_download(&path).unwrap());
+        assert!(!path.exists());
     }
 
     #[test]
