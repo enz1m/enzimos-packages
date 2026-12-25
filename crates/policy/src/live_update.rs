@@ -1978,14 +1978,14 @@ pub(crate) fn recovery_points() -> Result<Vec<Value>> {
         let row = state
             .read(&format!("{id}.json"), LIMIT)?
             .ok_or_else(|| Error("restore point receipt changed".into()))?;
-        if row["bootable"] == true {
-            result.push(value!({"birth":id,"generation":id,"snapshot":id,
+        if row["bootable"] == true && retention::optional_directory(&state.dir, id)?.is_some() {
+            result.push((retention::point_order(&row), value!({"birth":id,"generation":id,"snapshot":id,
                 "kernels":row["publication"]["kernels"],"created_seconds":row["utc_seconds"],
-                "available":true,"reason":"","receipt_sha256":json::fingerprint(&row)?}));
+                "available":true,"reason":"","receipt_sha256":json::fingerprint(&row)?})));
         }
     }
-    result.sort_by_key(|row| std::cmp::Reverse(row["created_seconds"].as_u64()));
-    Ok(result)
+    result.sort_by_key(|(order, _)| std::cmp::Reverse(*order));
+    Ok(result.into_iter().map(|(_, row)| row).collect())
 }
 
 pub(crate) fn recovery_point_inventory(id: &str) -> Result<String> {
