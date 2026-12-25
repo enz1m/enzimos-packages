@@ -198,7 +198,11 @@ fn copy(
 #[allow(unsafe_code, reason = "Linux syscall ABI (openat).")]
 fn create(parent: &File, name: &str, owner: u32) -> Result<File> {
     require(
-        name.ends_with(".sqlite") && crate::delivery_cancel::filename(name),
+        name.ends_with(".sqlite")
+            && name.len() <= 255
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)),
         "fixed safe SQLite output leaf required",
     )?;
     shape(parent, owner)?;

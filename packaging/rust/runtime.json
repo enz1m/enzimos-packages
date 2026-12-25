@@ -79,10 +79,6 @@
       "target": "usr/lib/enzimos-native/restic-selective.conf",
       "mode": 420
     },
-    "packaging/rust/root/usr/lib/enzimos-native/restic-selective-plan.conf": {
-      "target": "usr/lib/enzimos-native/restic-selective-plan.conf",
-      "mode": 420
-    },
     "packaging/rust/root/usr/lib/enzimos-native/restic-rotation-read.conf": {
       "target": "usr/lib/enzimos-native/restic-rotation-read.conf",
       "mode": 420

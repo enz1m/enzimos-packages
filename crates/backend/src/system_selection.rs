@@ -30,24 +30,6 @@ fn safe(v: &Value, max: usize) -> bool {
 fn sha(v: &Value) -> bool {
     v.as_str().is_some_and(|s| hex(s, 64))
 }
-fn restore_path(v: &Value) -> bool {
-    let Some(s) = v.as_str() else {
-        return false;
-    };
-    let Some(tail) = s.strip_prefix("/backup-source/home/") else {
-        return false;
-    };
-    let rows = tail.split('/').collect::<Vec<_>>();
-    s.chars().count() <= 1024
-        && rows.len() >= 2
-        && rows.iter().enumerate().all(|(i, part)| {
-            !part.is_empty()
-                && !matches!(*part, "." | ".." | ".snapshots")
-                && part.bytes().all(|b| {
-                    b.is_ascii_alphanumeric() || b"_.-".contains(&b) || (i > 0 && b == b' ')
-                })
-        })
-}
 /// A dated live restore point: `pre-update-<seconds>-<uuid>`.
 fn restore_point(v: &Value) -> bool {
     v.as_str()
@@ -144,7 +126,12 @@ pub(crate) fn validate(schema: u64, v: &Value) -> Result<()> {
                                 .is_some_and(|n| (1000..(1 << 31)).contains(&n))
                     }
                     21 => sha(&v["grant_sha256"]),
-                    _ => sha(&v["snapshot"]) && restore_path(&v["path"]),
+                    _ => {
+                        sha(&v["snapshot"])
+                            && v["path"].as_str().is_some_and(|path| {
+                                enzimos_platform::home_path::selected(path).is_ok()
+                            })
+                    }
                 }
         }
         22 | 23 => {

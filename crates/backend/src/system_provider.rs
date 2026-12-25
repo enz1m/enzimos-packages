@@ -114,7 +114,8 @@ pub trait Provider: Send + Sync + 'static {
         commit: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Value> {
         references.recheck()?;
-        let result = self.run_owned(plan, owner, progress, &mut || {
+        let live = super::system_jobs::Live::default();
+        let result = self.run_owned(plan, owner, &live, progress, &mut || {
             references.recheck()?;
             commit()
         })?;
@@ -134,10 +135,11 @@ pub trait Provider: Send + Sync + 'static {
         &self,
         plan: &Value,
         owner: u32,
+        live: &super::system_jobs::Live,
         progress: &mut dyn FnMut(&str) -> Result<()>,
         commit: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Value> {
-        let _ = owner;
+        let _ = (owner, live);
         self.run(plan, progress, commit)
     }
     fn history(&self, commit: &mut dyn FnMut() -> Result<()>) -> Result<u64>;
@@ -347,6 +349,12 @@ impl Native {
             _ => Err(Error("operation-unavailable".into())),
         }
     }
+    /// Remove what an interrupted restore left behind.
+    pub(crate) fn settle_restores(&self) {
+        if let Err(error) = enzimos_policy::own_file_restore::settle(&self.guard) {
+            eprintln!("enzimos-system-backend: interrupted restore: {error}");
+        }
+    }
     pub(crate) fn recheck(&self) -> Result<()> {
         self.process.recheck()?;
         self.guard.recheck()?;
@@ -376,12 +384,6 @@ impl Native {
             }
             "rotation-review" => {
                 enzimos_policy::backup_rotation_review::observe(&self.guard, selection)?
-            }
-            "tree-restore-export" => {
-                enzimos_policy::backup_selective_review::observe_tree(&self.guard, selection)?
-            }
-            "file-restore-export" => {
-                enzimos_policy::backup_selective_review::observe(&self.guard, selection)?
             }
             "credential-review" | "credential-complete" => {
                 enzimos_policy::backup_credential_review::observe(
@@ -484,9 +486,6 @@ impl Native {
                 value!({"adoption":enzimos_policy::live_update::adoption()?["state"]})
             }
             "recovery-prepare" => enzimos_policy::recovery_prepare::observation(selection)?,
-            "file-restore-deliver" => enzimos_policy::delivery_control::observation(selection)?,
-            "file-restore-grant" => enzimos_policy::delivery_grant::observation(selection)?,
-            "delivery-cancel" => enzimos_policy::delivery_cancel::observation(selection)?,
             "network-trust-set" => enzimos_policy::network_trust::plan(
                 selection["connection"]
                     .as_str()
@@ -624,8 +623,6 @@ impl Provider for Native {
             "remote-rotation-review",
             "rotation-review",
             "rotation-advance",
-            "file-restore-export",
-            "tree-restore-export",
             "own-file-restore",
             "credential-review",
             "credential-complete",
@@ -643,9 +640,6 @@ impl Provider for Native {
             "hardware-driver-change",
             "hardware-driver-rebuild",
             "mesh-provider-change",
-            "file-restore-deliver",
-            "file-restore-grant",
-            "delivery-cancel",
             "network-trust-set",
             "home-history-set",
             "memory-policy-set",
@@ -755,7 +749,8 @@ impl Provider for Native {
             )
         ) {
             references.recheck()?;
-            let result = self.run_owned(plan, _owner, progress, &mut || {
+            let live = super::system_jobs::Live::default();
+            let result = self.run_owned(plan, _owner, &live, progress, &mut || {
                 references.recheck()?;
                 commit()
             })?;
@@ -827,13 +822,11 @@ impl Provider for Native {
             + 3;
         super::system_selection::validate(schema, selection)?;
         if operation == "own-file-restore" {
-            let observed =
-                super::own_file_restore_coordinator::observe(&self.guard, selection, uid)?;
+            let observed = enzimos_policy::own_file_restore::plan(&self.guard, selection, uid)?;
             return Ok(
                 value!({"schema":1,"operation":operation,"selection":selection,"request_id":request_id,
                 "boot_id":enzimos_policy::operation::boot_id()?,"implementation_sha256":self.sha,
-                "record_sha256":json::fingerprint(&observed)?,"observation":observed,
-                "uid":uid,"account":observed["account"],"filename":observed["filename"]}),
+                "record_sha256":json::fingerprint(&observed)?,"observation":observed,"uid":uid}),
             );
         }
         let observed = self.observe(operation, selection)?;
@@ -847,7 +840,7 @@ impl Provider for Native {
         json::fields(
             plan,
             if plan["operation"] == "own-file-restore" {
-                "schema operation selection request_id boot_id implementation_sha256 record_sha256 observation uid account filename"
+                "schema operation selection request_id boot_id implementation_sha256 record_sha256 observation uid"
             } else {
                 "schema operation selection request_id boot_id implementation_sha256 record_sha256 observation"
             },
@@ -865,6 +858,7 @@ impl Provider for Native {
                 | "hardware-driver-change"
                 | "hardware-driver-rebuild"
                 | "mesh-provider-change"
+                | "own-file-restore"
         ) {
             let schema = super::system_wire::OPERATIONS
                 .iter()
@@ -885,7 +879,8 @@ impl Provider for Native {
                     &plan["selection"],
                     &plan["observation"],
                 ),
-                "hardware-driver-rebuild" => Ok(()),
+                // A restore looks its item up again before it writes anything.
+                "hardware-driver-rebuild" | "own-file-restore" => Ok(()),
                 "mesh-provider-change" => enzimos_policy::mesh_providers::recheck(
                     &plan["selection"],
                     &plan["observation"],
@@ -896,19 +891,7 @@ impl Provider for Native {
             };
         }
         require(
-            self.plan(
-                role,
-                &plan["selection"],
-                id,
-                if role == "own-file-restore" {
-                    plan["uid"]
-                        .as_u64()
-                        .filter(|n| (1000..i32::MAX as u64).contains(n))
-                        .ok_or_else(|| Error("job-plan-invalid".into()))? as u32
-                } else {
-                    0
-                },
-            )? == *plan,
+            self.plan(role, &plan["selection"], id, 0)? == *plan,
             "job-plan-changed",
         )
     }
@@ -916,6 +899,7 @@ impl Provider for Native {
         &self,
         plan: &Value,
         owner: u32,
+        live: &super::system_jobs::Live,
         progress: &mut dyn FnMut(&str) -> Result<()>,
         commit: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Value> {
@@ -923,10 +907,7 @@ impl Provider for Native {
             return self.run(plan, progress, commit);
         }
         self.verify(plan)?;
-        require(
-            plan["uid"] == owner && plan["account"]["uid"] == owner,
-            "own-file execution differs from original ledger owner",
-        )?;
+        require(plan["uid"] == owner, "job-owner-mismatch")?;
         let permission = std::cell::RefCell::new(commit);
         let authorize = || {
             self.recheck()?;
@@ -935,12 +916,11 @@ impl Provider for Native {
                 .map_err(|_| Error("own-file authorization reentered".into()))?;
             callback()
         };
-        super::own_file_restore_coordinator::run(
+        enzimos_policy::own_file_restore::run(
             &self.guard,
-            enzimos_platform::json::string(&plan["request_id"])?,
             &plan["selection"],
-            &plan["observation"],
             owner,
+            live,
             &authorize,
             progress,
         )
@@ -1042,32 +1022,6 @@ impl Provider for Native {
             return super::backup_credential_coordinator::run(
                 &self.guard,
                 enzimos_platform::json::string(&plan["operation"])?,
-                enzimos_platform::json::string(&plan["request_id"])?,
-                &plan["selection"],
-                &plan["observation"],
-                &authorize,
-                progress,
-            );
-        }
-        if matches!(
-            plan["operation"].as_str(),
-            Some("file-restore-export" | "tree-restore-export")
-        ) {
-            let permission = std::cell::RefCell::new(commit);
-            let authorize = || {
-                self.recheck()?;
-                let mut callback = permission
-                    .try_borrow_mut()
-                    .map_err(|_| Error("selective export authorization reentered".into()))?;
-                callback()
-            };
-            let runner = if plan["operation"] == "tree-restore-export" {
-                super::backup_selective_coordinator::run_tree
-            } else {
-                super::backup_selective_coordinator::run
-            };
-            return runner(
-                &self.guard,
                 enzimos_platform::json::string(&plan["request_id"])?,
                 &plan["selection"],
                 &plan["observation"],
@@ -1211,15 +1165,6 @@ impl Provider for Native {
                 expected,
                 &mut preflight,
             )?,
-            Some("file-restore-deliver") => {
-                enzimos_policy::delivery_control::deliver(selection, expected, &mut preflight)?
-            }
-            Some("file-restore-grant") => {
-                enzimos_policy::delivery_grant::grant(selection, expected, &mut preflight)?
-            }
-            Some("delivery-cancel") => {
-                enzimos_policy::delivery_cancel::cancel(selection, expected, &mut preflight)?
-            }
             Some("network-trust-set") => enzimos_policy::network_trust::set(
                 enzimos_platform::json::string(&selection["connection"])?,
                 enzimos_platform::json::boolean(&selection["trusted"])?,

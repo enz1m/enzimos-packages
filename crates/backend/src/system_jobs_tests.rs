@@ -49,6 +49,7 @@ impl Provider for Fake {
         &self,
         plan: &Value,
         owner: u32,
+        _: &Live,
         progress: &mut dyn FnMut(&str) -> Result<()>,
         commit: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Value> {

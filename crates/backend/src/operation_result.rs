@@ -156,7 +156,23 @@ pub(crate) fn validate(record: &Value) -> Result<()> {
                 && r["filename"]
                     == format!("enzimos-restored-{}.bin", s["id"].as_str().unwrap_or(""))
         }
-        Some(role @ ("file-restore-deliver" | "own-file-restore")) => {
+        Some("own-file-restore") if r["status"] == "failed" => {
+            fields(r, "status code")?;
+            r["code"].as_str().is_some_and(|code| {
+                (1..=64).contains(&code.len())
+                    && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+            })
+        }
+        Some("own-file-restore") if r["status"] == "restored" => {
+            fields(r, "status folder original name bytes entries")?;
+            r["folder"].is_string()
+                && r["original"].is_string()
+                && r["name"].as_str().is_some_and(|name| !name.is_empty())
+                && number(&r["bytes"])
+                && number(&r["entries"])
+        }
+        // Records of the private copy an earlier version delivered.
+        Some("file-restore-deliver" | "own-file-restore") => {
             fields(
                 r,
                 "id status recipient_uid filename bytes sha256 overwritten metadata_restored",
@@ -164,19 +180,9 @@ pub(crate) fn validate(record: &Value) -> Result<()> {
             r["id"] == s["id"]
                 && r["status"] == "delivered-new-private-file"
                 && number(&r["recipient_uid"])
+                && r["filename"].is_string()
                 && number(&r["bytes"])
                 && sha(&r["sha256"])
-                && r["overwritten"] == false
-                && r["metadata_restored"] == false
-                && if role == "own-file-restore" {
-                    r["recipient_uid"] == record["owner_uid"]
-                        && r["recipient_uid"] == p["uid"]
-                        && r["filename"] == p["filename"]
-                        && r["bytes"].as_u64().is_some_and(|n| n <= 16 * 1024 * 1024)
-                } else {
-                    r["filename"]
-                        == format!("enzimos-restored-{}.bin", s["id"].as_str().unwrap_or(""))
-                }
         }
         Some("tmp-storage-set") => {
             fields(r, "configured applied_live reboot_required")?;

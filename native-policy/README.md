@@ -55,9 +55,10 @@ reset at most three times. A reset that still fails fails the unit.
 
 Resource identities, journals and locks remain authoritative. Unknown or partial
 state blocks automatic replay or deletion. A completed operation deduplicates;
-cancellation does not claim rollback after entry. Restore delivery creates a new
-private file without overwriting existing user data or restoring historical owner
-metadata. Root generation retirement and independent recovery have separate
+cancellation does not claim rollback after entry, except for a restore from a
+backup. There Root pipes the chosen file or folder to a helper that runs as the
+person and unpacks it into a hidden folder next to its place. It gets its real
+name only once it is complete, and never replaces anything. Root generation retirement and independent recovery have separate
 versioned review/coordinator contracts.
 
 ## Live updates

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 //! Bounded execution of fixed-path programs, with captured output and an owned process group.
 use crate::{Error, Result, require};
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
-use std::os::unix::process::CommandExt;
+use std::os::unix::{ffi::OsStringExt, process::CommandExt};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
@@ -87,6 +88,15 @@ fn family_ticks(pid: u32) -> u64 {
     total
 }
 
+/// Where a command's standard output goes instead of only into [`Output::stdout`].
+pub enum Stdout<'a> {
+    /// Kept, and shown to the observer as it arrives.
+    Watched(&'a mut dyn FnMut(&[u8]) -> Result<()>),
+    /// Handed to the observer piece by piece and not kept, so it has no bound.
+    Passed(&'a mut dyn FnMut(&[u8]) -> Result<()>),
+    /// Written by the command itself into this pipe, which closes when the command ends.
+    Pipe(std::fs::File),
+}
 struct OwnedChild(Child, bool);
 impl Drop for OwnedChild {
     #[allow(unsafe_code, reason = "Linux syscall ABI (kill).")]
@@ -137,6 +147,10 @@ impl Watchdog {
         }
         Ok(())
     }
+}
+/// Whether a command was ended because it took too long or stopped making progress.
+pub fn timed_out(error: &Error) -> bool {
+    error.0.starts_with("command stalled") || error.0.starts_with("command deadline")
 }
 #[allow(unsafe_code, reason = "Linux syscall ABI (fcntl).")]
 fn nonblocking(fd: i32) -> Result<()> {
@@ -451,7 +465,7 @@ pub fn run_pinned_stream(
         timeout,
         limit,
         descriptors,
-        Some(observer),
+        Some(Stdout::Watched(observer)),
         false,
         None,
         None,
@@ -634,7 +648,7 @@ fn run_pinned_observed(
     timeout: Duration,
     limit: usize,
     descriptors: &[BorrowedFd<'_>],
-    observer: Option<execution::Observer<'_>>,
+    stdout: Option<Stdout<'_>>,
     isolated_network: bool,
     local_restic: Option<crate::local_restic::Consumer>,
     boundary: Option<&mut dyn FnMut() -> Result<()>>,
@@ -677,7 +691,7 @@ fn run_pinned_observed(
         descriptors,
         false,
         Some(image),
-        observer,
+        stdout,
         isolated_network,
         local_restic,
         boundary,
@@ -685,6 +699,10 @@ fn run_pinned_observed(
         stall_limit,
     )
 }
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shares the parameter list of the other pinned `run_*` entry points."
+)]
 pub(crate) fn local_restic(
     image: &std::fs::File,
     args: &[&str],
@@ -692,6 +710,7 @@ pub(crate) fn local_restic(
     limit: usize,
     descriptors: &[BorrowedFd<'_>],
     task: crate::local_restic::Consumer,
+    stdout: Option<Stdout<'_>>,
     boundary: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Output> {
     run_pinned_observed(
@@ -702,7 +721,7 @@ pub(crate) fn local_restic(
         timeout,
         limit,
         descriptors,
-        None,
+        stdout,
         true,
         Some(task),
         Some(boundary),
@@ -714,6 +733,7 @@ pub(crate) fn remote_restic(
     args: &[&str],
     descriptors: &[BorrowedFd<'_>],
     task: crate::local_restic::Consumer,
+    stdout: Option<Stdout<'_>>,
     boundary: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Output> {
     require(
@@ -734,7 +754,7 @@ pub(crate) fn remote_restic(
         timeout,
         limit,
         descriptors,
-        None,
+        stdout,
         // Restic reads the share through the child's kernel CIFS mount,
         // made before the child leaves the network namespace.
         true,

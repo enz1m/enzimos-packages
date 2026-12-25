@@ -19,14 +19,6 @@ pub enum Command {
     /// `--provision-apply`: provision the reviewed drive whose plan has the given digest, reading
     /// the password from an inherited descriptor.
     ProvisionApply(Value, String, i32),
-    /// `--file-export-review` or `--tree-export-review` (`true`): review a selected-file export.
-    ExportReview(bool, Value),
-    /// `--file-export` or `--tree-export`: run the reviewed export with the given digest.
-    Export(bool, Value, String),
-    /// `--delivery-review`: review a delivery for a granted selection.
-    DeliveryReview(Value),
-    /// `--delivery-deliver`: run the reviewed delivery with the given digest.
-    Delivery(Value, String),
     /// `--credential-review`: review a backup credential change.
     CredentialReview(String),
     /// `--credential-complete`: complete the reviewed credential change with the given digest.
@@ -81,12 +73,6 @@ pub fn parse(args: &[OsString]) -> Result<Option<Command>> {
         first,
         "--provision-plan"
             | "--provision-apply"
-            | "--file-export-review"
-            | "--tree-export-review"
-            | "--file-export"
-            | "--tree-export"
-            | "--delivery-review"
-            | "--delivery-deliver"
             | "--credential-review"
             | "--credential-complete"
             | "--remote-replicate"
@@ -127,32 +113,6 @@ pub fn parse(args: &[OsString]) -> Result<Option<Command>> {
             sha(digest)?,
             inherited_descriptor(input)?,
         ),
-        [
-            role @ ("--file-export-review" | "--tree-export-review"),
-            selected,
-            snapshot,
-            path,
-        ] => Command::ExportReview(
-            *role == "--tree-export-review",
-            export_selection(selected, snapshot, path)?,
-        ),
-        [
-            role @ ("--file-export" | "--tree-export"),
-            selected,
-            snapshot,
-            path,
-            digest,
-        ] => Command::Export(
-            *role == "--tree-export",
-            export_selection(selected, snapshot, path)?,
-            sha(digest)?,
-        ),
-        ["--delivery-review", selected, grant] => {
-            Command::DeliveryReview(delivery_selection(selected, grant)?)
-        }
-        ["--delivery-deliver", selected, grant, digest] => {
-            Command::Delivery(delivery_selection(selected, grant)?, sha(digest)?)
-        }
         ["--credential-review", selected] => Command::CredentialReview(id(selected)?),
         ["--credential-complete", selected, digest] => {
             Command::CredentialComplete(id(selected)?, sha(digest)?)
@@ -202,40 +162,6 @@ pub fn execute(command: Command) -> Result<Value> {
         Command::ProvisionPlan(selection) => provision(&selection, None, &permission),
         Command::ProvisionApply(selection, digest, input) => {
             provision(&selection, Some((&digest, input)), &permission)
-        }
-        Command::ExportReview(tree, selection) => {
-            let expected = export_observation(&guard, tree, &selection)?;
-            permission()?;
-            review_result(expected)
-        }
-        Command::Export(tree, selection, digest) => {
-            let expected = export_observation(&guard, tree, &selection)?;
-            require_review(&expected, &digest)?;
-            permission()?;
-            let runner = if tree {
-                crate::backup_selective_coordinator::run_tree
-            } else {
-                crate::backup_selective_coordinator::run
-            };
-            runner(
-                &guard,
-                &files::random_hex(16)?,
-                &selection,
-                &expected,
-                &permission,
-                &mut progress,
-            )
-        }
-        Command::DeliveryReview(selection) => {
-            let expected = enzimos_policy::delivery_control::observation(&selection)?;
-            permission()?;
-            review_result(expected)
-        }
-        Command::Delivery(selection, digest) => {
-            let expected = enzimos_policy::delivery_control::observation(&selection)?;
-            require_review(&expected, &digest)?;
-            permission()?;
-            enzimos_policy::delivery_control::deliver(&selection, &expected, &mut || permission())
         }
         Command::CredentialReview(id) => {
             credential(&guard, "credential-review", &id, None, &permission)
@@ -468,35 +394,6 @@ fn provision(
 // These are selection data only. Every execution constructs fresh original
 // descriptor-backed observations, then the coordinator checks them again under
 // its operation lock. A digest never reconstructs a grant or worker witness.
-fn export_selection(selected: &str, snapshot: &str, path: &str) -> Result<Value> {
-    let selection = value!({"id":id(selected)?,"snapshot":sha(snapshot)?,"path":path});
-    enzimos_policy::backup_selective_request::selection(&selection)?;
-    Ok(selection)
-}
-fn delivery_selection(selected: &str, grant: &str) -> Result<Value> {
-    Ok(value!({"id":id(selected)?,"grant_sha256":sha(grant)?}))
-}
-fn export_observation(guard: &Guard, tree: bool, selection: &Value) -> Result<Value> {
-    if tree {
-        enzimos_policy::backup_selective_review::observe_tree(guard, selection)
-    } else {
-        enzimos_policy::backup_selective_review::observe(guard, selection)
-    }
-}
-fn review_result(observation: Value) -> Result<Value> {
-    Ok(
-        value!({"schema":1,"review_sha256":enzimos_platform::json::fingerprint(&observation)?,
-               "observation":observation}),
-    )
-}
-fn require_review(observation: &Value, digest: &str) -> Result<()> {
-    sha(digest)?;
-    enzimos_platform::require(
-        enzimos_platform::json::fingerprint(observation)? == digest,
-        "standalone review changed; fresh review required",
-    )
-}
-
 fn remote_advance_selection(digest: &str, next: &str) -> Result<Value> {
     let selection = value!({"rotation":"remote","review_sha256":digest,"action":next});
     enzimos_policy::backup_remote_rotation_review::advance_selection(&selection)?;

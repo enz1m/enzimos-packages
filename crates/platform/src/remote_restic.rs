@@ -280,6 +280,8 @@ pub(crate) struct Invocation {
     standalone_check: bool,
     /// Remote `forget --prune` may rewrite many packs on the share.
     long_running: bool,
+    /// What a [`Task::RemoteFile`] reads.
+    selective: Option<crate::local_restic::SelectiveTask>,
     args: Vec<String>,
 }
 impl Invocation {
@@ -297,6 +299,7 @@ impl Invocation {
             read_only: false,
             standalone_check: false,
             long_running: false,
+            selective: None,
             args,
         })
     }
@@ -329,15 +332,11 @@ impl Invocation {
                 TIMEOUT
             })
         } else {
-            None
+            self.selective.and_then(crate::local_restic::SelectiveTask::stall_limit)
         }
     }
     pub(crate) fn output_limit(&self) -> usize {
-        if self.task == Task::RemoteFile {
-            16 * 1024 * 1024
-        } else {
-            OUTPUT_LIMIT
-        }
+        OUTPUT_LIMIT
     }
     pub(crate) fn timeout(&self) -> Duration {
         if self.task == Task::Backup {
@@ -348,8 +347,8 @@ impl Invocation {
             crate::local_restic::CHECK_TIMEOUT
         } else if self.long_running {
             PRUNE_TIMEOUT
-        } else if self.task == Task::RemoteFile {
-            Duration::from_secs(300)
+        } else if let Some(task) = self.selective {
+            task.timeout()
         } else if self.read_only {
             Duration::from_secs(120)
         } else {
@@ -531,6 +530,7 @@ pub fn initialize(
         read_only: true,
         standalone_check: false,
         long_running: false,
+        selective: None,
         args,
     };
     execute_invocation(
@@ -571,6 +571,7 @@ pub fn check(
         read_only: true,
         standalone_check: true,
         long_running: false,
+        selective: None,
         args,
     };
     execute_invocation(
@@ -617,6 +618,7 @@ pub fn backup(
         read_only: true,
         standalone_check: false,
         long_running: false,
+        selective: None,
         args,
     };
     let mut check = || {
@@ -679,6 +681,7 @@ pub fn prune(
         read_only: true,
         standalone_check: true,
         long_running: true,
+        selective: None,
         args,
     };
     execute_invocation(
@@ -728,7 +731,8 @@ fn selective_arguments(
     args.extend(selection.query(task).into_iter().map(String::from));
     Ok(args)
 }
-/// Read one selected home file or folder of a snapshot in the share repository.
+/// Read one selected home file or folder of a snapshot in the share repository;
+/// `stdout` receives what restic writes.
 ///
 /// # Errors
 ///
@@ -745,6 +749,7 @@ pub fn selective(
     image: &File,
     credential: &File,
     scratch: &File,
+    stdout: Option<process::Stdout<'_>>,
     boundary: &mut dyn FnMut() -> Result<()>,
 ) -> Result<process::Output> {
     let invocation = Invocation {
@@ -754,16 +759,13 @@ pub fn selective(
         read_only: true,
         standalone_check: false,
         long_running: false,
+        selective: Some(task),
         args: selective_arguments(endpoint, selection, task)?,
     };
-    execute_invocation(
-        invocation, image, scratch, credential, credential, scratch, boundary,
+    execute_invocation_into(
+        invocation, image, scratch, credential, credential, scratch, stdout, boundary,
     )
 }
-#[allow(
-    unsafe_code,
-    reason = "Linux syscall ABI (fstatfs, fstatvfs and others)."
-)]
 fn execute_invocation(
     invocation: Invocation,
     image: &File,
@@ -771,6 +773,35 @@ fn execute_invocation(
     local_password: &File,
     remote_password: &File,
     scratch: &File,
+    boundary: &mut dyn FnMut() -> Result<()>,
+) -> Result<process::Output> {
+    execute_invocation_into(
+        invocation,
+        image,
+        repository,
+        local_password,
+        remote_password,
+        scratch,
+        None,
+        boundary,
+    )
+}
+#[allow(
+    unsafe_code,
+    reason = "Linux syscall ABI (fstatfs, fstatvfs and others)."
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Each descriptor fills a distinct, closed Restic role."
+)]
+fn execute_invocation_into(
+    invocation: Invocation,
+    image: &File,
+    repository: &File,
+    local_password: &File,
+    remote_password: &File,
+    scratch: &File,
+    stdout: Option<process::Stdout<'_>>,
     boundary: &mut dyn FnMut() -> Result<()>,
 ) -> Result<process::Output> {
     require(
@@ -913,7 +944,14 @@ fn execute_invocation(
             scratch.as_fd(),
         ]
     };
-    let output = process::remote_restic(image, &args, &descriptors, consumer.clone(), &mut check)?;
+    let output = process::remote_restic(
+        image,
+        &args,
+        &descriptors,
+        consumer.clone(),
+        stdout,
+        &mut check,
+    )?;
     check()?;
     Ok(output)
 }
@@ -1005,7 +1043,10 @@ mod tests {
         let args = selective_arguments(&endpoint, &selection, SelectiveTask::Dump).unwrap();
         assert_eq!(args[..2], ["--repo".to_owned(), endpoint.repository()]);
         assert_eq!(args[2..4], ["--password-file", "@fd:0"]);
-        assert_eq!(args[args.len() - 4..], ["--no-lock", "dump", &id, path]);
+        assert_eq!(
+            args[args.len() - 4..],
+            ["--no-lock", "dump", &id, &format!("@path:{path}")]
+        );
     }
     #[test]
     fn a_server_endpoint_reaches_only_the_relay_socket() {

@@ -547,8 +547,7 @@ fn a_rejected_owner_field_never_discloses_a_record() {
     // the caller; the sealed plan still names the real account.
     let (path, id) = ("/backup-source/home/other/notes.txt", "snap-1");
     let plan = value!({"selection":{"id":id,"snapshot":"a".repeat(64),"path":path},
-        "uid":USER + 1,"account":{"uid":USER + 1},
-        "filename":record::destination_name(path, id).unwrap()});
+        "uid":USER + 1});
     let mut row = record::initial(OLD, USER + 1, "own-file-restore", plan).unwrap();
     row["owner_uid"] = value!(USER);
     plant_row(&ledger, &format!("{OLD}.json"), &row);

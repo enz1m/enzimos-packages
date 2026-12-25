@@ -6,7 +6,10 @@ use super::{
 };
 use enzimos_platform::{Error, Result, require};
 use serde_json::Value;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 type Guard = Box<dyn Fn() -> Result<()> + Send + Sync>;
 type Ledger = Arc<Mutex<Store<Guard>>>;
@@ -85,14 +88,37 @@ impl enzimos_policy::boot_retirement_context::runtime::References for ReferenceV
         ReferenceView::require_unmentioned(self, generation)
     }
 }
+/// What a running job shares with the requests about it.
+#[derive(Default)]
+pub struct Live {
+    stop: AtomicBool,
+    progress: Mutex<Option<Value>>,
+}
+impl enzimos_policy::own_file_restore::Live for Live {
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+    fn report(&self, progress: Value) {
+        if let Ok(mut current) = self.progress.lock() {
+            *current = Some(progress);
+        }
+    }
+}
+/// Jobs that can be stopped while they run, and then leave nothing behind.
+fn stoppable(body: &Value) -> bool {
+    body["operation"] == "own-file-restore"
+}
 pub(crate) struct Jobs<P> {
     provider: Arc<P>,
     ledger: Ledger,
+    /// Of the one job that is running.
+    live: Arc<Mutex<Arc<Live>>>,
     worker: Arc<Semaphore>,
 }
 pub(crate) struct Ticket<P> {
     provider: Arc<P>,
     ledger: Ledger,
+    live: Arc<Live>,
     _permit: OwnedSemaphorePermit,
     id: String,
     uid: u32,
@@ -129,6 +155,7 @@ impl<P: Provider> Jobs<P> {
         Self {
             provider,
             ledger: Arc::new(Mutex::new(store)),
+            live: Arc::default(),
             worker: Arc::new(Semaphore::new(1)),
         }
     }
@@ -153,7 +180,22 @@ impl<P: Provider> Jobs<P> {
             uid,
         )?;
         matches_request(&body, request, uid)?;
-        record::public(&body)
+        let mut result = record::public(&body)?;
+        if body["state"] == "running"
+            && stoppable(&body)
+            && let Ok(progress) = self.live()?.progress.lock()
+        {
+            result["live"] = progress.clone().unwrap_or_default();
+        }
+        Ok(result)
+    }
+    fn live(&self) -> Result<Arc<Live>> {
+        Ok(Arc::clone(
+            &*self
+                .live
+                .lock()
+                .map_err(|_| Error("job-store-needs-review".into()))?,
+        ))
     }
     pub(crate) fn plan(
         &self,
@@ -225,6 +267,10 @@ impl<P: Provider> Jobs<P> {
         if body["state"] == "cancelled" {
             return record::public(&body);
         }
+        if body["state"] == "running" && stoppable(&body) {
+            self.live()?.stop.store(true, Ordering::Release);
+            return record::public(&body);
+        }
         require(
             matches!(body["state"].as_str(), Some("planned" | "queued")),
             "job-transition-refused",
@@ -281,7 +327,13 @@ impl<P: Provider> Jobs<P> {
         let digest = enzimos_platform::json::string(&body["plan_sha256"])?.to_owned();
         let queued =
             lock(&self.ledger)?.advance(id, uid, &digest, "queued", "queued", Value::Null)?;
+        let live = Arc::new(Live::default());
+        *self
+            .live
+            .lock()
+            .map_err(|_| Error("job-store-needs-review".into()))? = Arc::clone(&live);
         let ticket = Ticket {
+            live,
             provider: std::sync::Arc::clone(&self.provider),
             ledger: std::sync::Arc::clone(&self.ledger),
             _permit: permit,
@@ -342,7 +394,7 @@ impl<P: Provider> Ticket<P> {
             result
         } else {
             self.provider
-                .run_owned(&body["plan"], self.uid, &mut progress, commit)?
+                .run_owned(&body["plan"], self.uid, &self.live, &mut progress, commit)?
         };
         let next = lock(&self.ledger)?.advance(
             &self.id,
@@ -366,13 +418,19 @@ impl<P> Drop for Ticket<P> {
             && matches!(body["state"].as_str(), Some("queued" | "running"))
             && let Ok(progress) = enzimos_platform::json::string(&body["progress"])
         {
+            // A restore that never ran did nothing.
+            let state = if body["state"] == "queued" && stoppable(&body) {
+                "cancelled"
+            } else {
+                "uncertain"
+            };
             // Failure to persist is never interpreted as permission to
             // replay. Startup retires surviving active rows as uncertain.
             let _ = store.advance(
                 &self.id,
                 self.uid,
                 &self.digest,
-                "uncertain",
+                state,
                 progress,
                 Value::Null,
             );

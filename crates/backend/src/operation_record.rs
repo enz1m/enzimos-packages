@@ -6,7 +6,7 @@ use super::{
 };
 use enzimos_platform::{Error, Result, json, require};
 use serde_json::{Value, json as value};
-pub(crate) const MAX_DOCUMENT: usize = 8192;
+pub(crate) const MAX_DOCUMENT: usize = 32 * 1024;
 pub(crate) const PROGRESS: [&str; 7] = [
     "planned",
     "queued",
@@ -28,10 +28,6 @@ pub(crate) fn canonical(body: &Value) -> Result<Vec<u8>> {
 pub(crate) fn seal(body: &Value) -> Result<String> {
     Ok(json::sha256(&canonical(body)?))
 }
-pub(crate) fn destination_name(path: &str, id: &str) -> Result<String> {
-    enzimos_platform::delivery_name::restored(path, id)
-}
-
 pub(crate) fn validate(body: &Value) -> Result<()> {
     json::fields(
         body,
@@ -80,20 +76,11 @@ pub(crate) fn validate(body: &Value) -> Result<()> {
         system_selection::validate(schema, selection)?;
     }
     if operation == "own-file-restore" {
-        let plan = &body["plan"];
-        let selection = &plan["selection"];
-        let name = destination_name(
-            selection["path"].as_str().ok_or_else(invalid)?,
-            selection["id"].as_str().ok_or_else(invalid)?,
-        )?;
         require(
-            plan["uid"] == body["owner_uid"]
-                && plan["uid"]
+            body["plan"]["uid"] == body["owner_uid"]
+                && body["owner_uid"]
                     .as_u64()
-                    .is_some_and(|n| (1000..(1 << 31)).contains(&n))
-                && plan["account"].is_object()
-                && plan["account"]["uid"] == body["owner_uid"]
-                && plan["filename"] == name,
+                    .is_some_and(|n| (1000..(1 << 31)).contains(&n)),
             "job-plan-invalid",
         )?;
     }
@@ -190,6 +177,9 @@ pub(crate) fn public(body: &Value) -> Result<Value> {
                 observation,
             )?),
         );
+    }
+    if body["operation"] == "own-file-restore" {
+        result.insert("review".into(), observation.clone());
     }
     if matches!(
         body["operation"].as_str(),

@@ -170,22 +170,34 @@ impl RotationTask {
         args
     }
 }
-/// Read-only queries about one selected home file.
+/// Read-only queries about one selected home file or folder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectiveTask {
-    /// Resolve the selected snapshot.
-    Snapshot,
-    /// List the selected path.
+    /// List the selected item, and what is directly in it.
+    Item,
+    /// List the selected item and everything in it.
     Listing,
-    /// List the selected directory tree.
-    TreeListing,
-    /// Stream the selected file's content.
+    /// Write the selected file's content, or the selected folder as a tar archive.
     Dump,
 }
-/// A full snapshot ID and a canonical path below `/backup-source/home/`.
+impl SelectiveTask {
+    /// A big folder over a slow network takes long; only a stop in the output,
+    /// or in what the reader receives, ends a query early.
+    pub(crate) fn timeout(self) -> Duration {
+        match self {
+            Self::Item => Duration::from_secs(120),
+            Self::Listing | Self::Dump => Duration::from_secs(7 * 86400),
+        }
+    }
+    pub(crate) fn stall_limit(self) -> Option<Duration> {
+        (self == Self::Listing).then_some(Duration::from_secs(300))
+    }
+}
+/// A full snapshot ID and an item inside a home folder.
 #[derive(Clone, Debug)]
 pub struct SelectedFile {
     snapshot: String,
+    /// The path argument, which restic gets as bytes.
     path: String,
 }
 impl SelectedFile {
@@ -193,8 +205,8 @@ impl SelectedFile {
     ///
     /// # Errors
     ///
-    /// Fails unless `snapshot` is a 64-digit lowercase hex ID and `path` is a canonical path below
-    /// `/backup-source/home/` with allowed characters.
+    /// Fails unless `snapshot` is a 64-digit lowercase hex ID and `path` is the text form of an
+    /// item below `/backup-source/home/<person>/`.
     pub fn new(snapshot: &str, path: &str) -> Result<Self> {
         require(
             snapshot.len() == 64
@@ -203,25 +215,10 @@ impl SelectedFile {
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
             "full selected snapshot required",
         )?;
-        let tail = path
-            .strip_prefix("/backup-source/home/")
-            .ok_or_else(|| crate::Error("qualified selected home path required".into()))?;
-        let parts = tail.split('/').collect::<Vec<_>>();
-        require(
-            path.len() <= 1024
-                && parts.len() >= 2
-                && parts.iter().enumerate().all(|(i, p)| {
-                    !p.is_empty()
-                        && !matches!(*p, "." | ".." | ".snapshots")
-                        && p.bytes().all(|b| {
-                            b.is_ascii_alphanumeric() || b"_.-".contains(&b) || (i > 0 && b == b' ')
-                        })
-                }),
-            "canonical selected file path required",
-        )?;
+        crate::home_path::selected(path)?;
         Ok(Self {
             snapshot: snapshot.into(),
-            path: path.into(),
+            path: format!("@path:{path}"),
         })
     }
     fn arguments(&self, task: SelectiveTask) -> Vec<&str> {
@@ -240,9 +237,8 @@ impl SelectedFile {
     pub(crate) fn query(&self, task: SelectiveTask) -> Vec<&str> {
         let (snapshot, path) = (self.snapshot.as_str(), self.path.as_str());
         match task {
-            SelectiveTask::Snapshot => vec!["snapshots", snapshot, "--json"],
-            SelectiveTask::Listing => vec!["ls", "--json", snapshot, path],
-            SelectiveTask::TreeListing => vec!["ls", "--json", "--recursive", snapshot, path],
+            SelectiveTask::Item => vec!["ls", "--json", snapshot, path],
+            SelectiveTask::Listing => vec!["ls", "--json", "--recursive", snapshot, path],
             SelectiveTask::Dump => vec!["dump", snapshot, path],
         }
     }
@@ -459,7 +455,6 @@ pub(crate) enum Consumer {
     RestoreComplete(RestoreComplete),
     Points,
     Selective(SelectedFile, SelectiveTask),
-    SelectivePlan(SelectedFile, SelectiveTask),
     RotationRead(RotationTask),
     RotationPrepare(RotationPrepare),
     Backup(std::sync::Arc<crate::backup_mount_child::Prepared>),
@@ -476,7 +471,6 @@ impl Consumer {
             Self::RestoreComplete(_) => "enzimos-restic-restore-complete",
             Self::Points => "enzimos-restic-points",
             Self::Selective(..) => "enzimos-restic-selective",
-            Self::SelectivePlan(..) => "enzimos-restic-selective-plan",
             Self::RotationRead(..) => "enzimos-restic-rotation-read",
             Self::RotationPrepare(..) => "enzimos-restic-native-rotation-prepare",
             Self::Backup(_) => "enzimos-restic-native-backup",
@@ -488,9 +482,7 @@ impl Consumer {
             Self::Workflow(task) => task.arguments(),
             Self::RotationRead(task) => task.arguments(),
             Self::RotationPrepare(task) => task.arguments(),
-            Self::Selective(selection, task) | Self::SelectivePlan(selection, task) => {
-                selection.arguments(*task)
-            }
+            Self::Selective(selection, task) => selection.arguments(*task),
             Self::CredentialReview(task) => task.task().arguments(),
             Self::Retain(retention) => retention.arguments(),
             Self::Rewrite(rewrite) => rewrite.arguments(),
@@ -536,7 +528,7 @@ impl Consumer {
             Self::Workflow(task) => task.timeout(),
             // Just past the minute a list request waits, so the caller answers first.
             Self::Points => Duration::from_secs(70),
-            Self::RotationRead(..) | Self::SelectivePlan(..) => Duration::from_secs(120),
+            Self::RotationRead(..) => Duration::from_secs(120),
             Self::RotationPrepare(RotationPrepare::Copy | RotationPrepare::ReadData) => {
                 BACKUP_TIMEOUT
             }
@@ -545,11 +537,7 @@ impl Consumer {
             Self::CredentialEnroll => Duration::from_secs(120),
             Self::Retain(_) | Self::Rewrite(_) => Duration::from_secs(86400),
             Self::RestoreSystem(_) | Self::RestoreComplete(_) => Duration::from_secs(86400),
-            Self::Selective(_, task) => Duration::from_secs(if *task == SelectiveTask::Dump {
-                300
-            } else {
-                120
-            }),
+            Self::Selective(_, task) => task.timeout(),
             Self::Backup(_) => BACKUP_TIMEOUT,
         }
     }
@@ -562,6 +550,7 @@ impl Consumer {
                 Some(BACKUP_STALL)
             }
             Self::Remote(invocation) => invocation.stall_limit(),
+            Self::Selective(_, task) => task.stall_limit(),
             _ if self.metadata_check() => Some(CHECK_STALL),
             _ => None,
         }
@@ -593,15 +582,8 @@ impl Consumer {
             Self::CredentialEnroll => 512 * 1024,
             Self::Retain(_) | Self::Rewrite(_) => 2 * 1024 * 1024,
             Self::RestoreSystem(_) | Self::RestoreComplete(_) => 2 * 1024 * 1024,
-            Self::SelectivePlan(..) => 1024 * 1024,
             Self::Points => 512 * 1024,
-            Self::Selective(_, task) => {
-                if *task == SelectiveTask::Dump {
-                    16 * 1024 * 1024
-                } else {
-                    1024 * 1024
-                }
-            }
+            Self::Selective(..) => 1024 * 1024,
             Self::Backup(_) => 2 * 1024 * 1024,
         }
     }
@@ -736,13 +718,17 @@ pub fn credential_review(
         boundary,
     )
 }
-/// Selected read-only queries retain fixed arguments and a separate mandatory profile.
+/// Read one selected home file or folder; `stdout` receives what restic writes.
 ///
 /// # Errors
 ///
 /// Fails when a descriptor is not the expected protected Root file, the confining AppArmor profile
-/// is not enforced, `boundary` fails, or the process exceeds its time or output bound. A nonzero
-/// Restic exit is returned in the output.
+/// is not enforced, `boundary` or `stdout` fails, or the process exceeds its time or output bound.
+/// A nonzero Restic exit is returned in the output.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Each descriptor fills a distinct, closed Restic role."
+)]
 pub fn selective(
     selection: &SelectedFile,
     task: SelectiveTask,
@@ -750,42 +736,18 @@ pub fn selective(
     repository: &File,
     credential: &File,
     scratch: &File,
+    stdout: Option<process::Stdout<'_>>,
     boundary: &mut dyn FnMut() -> Result<()>,
 ) -> Result<process::Output> {
-    execute_role(
+    execute_role_into(
         Consumer::Selective(selection.clone(), task),
         image,
         repository,
         credential,
+        None,
+        None,
         scratch,
-        boundary,
-    )
-}
-/// Read-only plan queries are separately confined and bounded. A dump cannot
-/// enter this role, and it never creates a scratch directory or receipt.
-///
-/// # Errors
-///
-/// Fails unless `task` is `Snapshot` or `TreeListing`, or as for [`execute`].
-pub fn selective_plan(
-    selection: &SelectedFile,
-    task: SelectiveTask,
-    image: &File,
-    repository: &File,
-    credential: &File,
-    scratch: &File,
-    boundary: &mut dyn FnMut() -> Result<()>,
-) -> Result<process::Output> {
-    require(
-        matches!(task, SelectiveTask::Snapshot | SelectiveTask::TreeListing),
-        "closed selected metadata plan task required",
-    )?;
-    execute_role(
-        Consumer::SelectivePlan(selection.clone(), task),
-        image,
-        repository,
-        credential,
-        scratch,
+        stdout,
         boundary,
     )
 }
@@ -1048,6 +1010,7 @@ pub fn rotation_prepare(
         task.output_limit(),
         &descriptors,
         task.clone(),
+        None,
         &mut checkpoint,
     )?;
     checkpoint()?;
@@ -1059,6 +1022,7 @@ pub(crate) use execution::confine_child;
 pub(crate) use execution::environment;
 use execution::execute_role;
 use execution::execute_role_extended;
+use execution::execute_role_into;
 pub(crate) use execution::progress_line;
 
 /// Total bound for a plain `restic check` (metadata only).

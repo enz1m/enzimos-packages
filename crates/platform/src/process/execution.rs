@@ -1,5 +1,4 @@
 use super::*;
-pub(super) type Observer<'a> = &'a mut dyn FnMut(&[u8]) -> Result<()>;
 
 #[expect(
     clippy::too_many_arguments,
@@ -46,7 +45,7 @@ pub(super) fn run_observed_context(
     descriptors: &[BorrowedFd<'_>],
     offline_cryptsetup: bool,
     image: Option<&std::fs::File>,
-    mut observer: Option<Observer<'_>>,
+    mut output: Option<Stdout<'_>>,
     isolated_network: bool,
     local_restic: Option<crate::local_restic::Consumer>,
     mut boundary: Option<&mut dyn FnMut() -> Result<()>>,
@@ -90,6 +89,9 @@ pub(super) fn run_observed_context(
     let arguments = args
         .iter()
         .map(|arg| {
+            if let Some(path) = arg.strip_prefix("@path:") {
+                return Ok(OsString::from_vec(crate::home_path::decode(path)?));
+            }
             if let Some(index) = arg
                 .strip_prefix("@fd:")
                 .or_else(|| arg.strip_prefix("@fd-dir:"))
@@ -102,7 +104,7 @@ pub(super) fn run_observed_context(
                     .get(index)
                     .ok_or_else(|| Error("descriptor argument unavailable".into()))?;
                 if arg.starts_with("@fd-number:") {
-                    return Ok(fd.to_string());
+                    return Ok(fd.to_string().into());
                 }
                 if arg.starts_with("@fd-dir:") {
                     require(
@@ -119,9 +121,10 @@ pub(super) fn run_observed_context(
                     } else {
                         ""
                     }
-                ))
+                )
+                .into())
             } else {
-                Ok((*arg).to_owned())
+                Ok((*arg).into())
             }
         })
         .collect::<Result<Vec<_>>>()?;
@@ -137,6 +140,14 @@ pub(super) fn run_observed_context(
     let image_path = image_alias
         .as_ref()
         .map(|file| format!("/proc/self/fd/{}", file.as_raw_fd()));
+    let pipe = match output.take() {
+        Some(Stdout::Pipe(pipe)) => Some(pipe),
+        other => {
+            output = other;
+            None
+        }
+    };
+    let captured = pipe.is_none();
     let mut command = Command::new(image_path.as_deref().unwrap_or(program));
     command.arg0(program);
     command
@@ -146,7 +157,7 @@ pub(super) fn run_observed_context(
         .env("LC_ALL", "C")
         .env("LANG", "C")
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdout(pipe.map_or_else(Stdio::piped, Stdio::from))
         .stderr(Stdio::piped());
     if program == "/usr/bin/blkid" {
         command
@@ -349,24 +360,26 @@ pub(super) fn run_observed_context(
         false,
     );
     let mut stdin = child.0.stdin.take();
-    let mut stdout = child
-        .0
-        .stdout
-        .take()
-        .ok_or_else(|| Error("stdout unavailable".into()))?;
+    // Closing our copy is what lets the pipe's reader see the command end.
+    drop(command);
+    let mut stdout = child.0.stdout.take();
+    require(stdout.is_some() == captured, "stdout unavailable")?;
     let mut stderr = child
         .0
         .stderr
         .take()
         .ok_or_else(|| Error("stderr unavailable".into()))?;
-    nonblocking(stdout.as_raw_fd())?;
+    if let Some(pipe) = &stdout {
+        nonblocking(pipe.as_raw_fd())?;
+    }
     nonblocking(stderr.as_raw_fd())?;
     if let Some(s) = &stdin {
         nonblocking(s.as_raw_fd())?;
     }
     let mut watchdog = Watchdog::new(Instant::now(), timeout, stall);
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let (mut out_done, mut err_done, mut sent) = (false, false, 0);
+    let (mut out_done, mut err_done, mut sent) = (stdout.is_none(), false, 0);
+    let mut passed = 0usize;
     let mut exited = false;
     let mut exited_at: Option<std::time::Instant> = None;
     let mut group_killed = false;
@@ -411,12 +424,19 @@ pub(super) fn run_observed_context(
                 stdin = None;
             }
         }
-        let produced = out.len() + err.len();
-        if !out_done {
+        let produced = passed + out.len() + err.len();
+        if !out_done && let Some(stdout) = &mut stdout {
             let before = out.len();
-            out_done = drain(&mut stdout, &mut out, limit, program, "stdout")?;
+            if let Some(Stdout::Passed(callback)) = output.as_mut() {
+                let mut chunk = Vec::new();
+                out_done = drain(stdout, &mut chunk, usize::MAX, program, "stdout")?;
+                passed = passed.wrapping_add(chunk.len());
+                callback(&chunk)?;
+            } else {
+                out_done = drain(stdout, &mut out, limit, program, "stdout")?;
+            }
             if out.len() > before {
-                if let Some(callback) = observer.as_mut() {
+                if let Some(Stdout::Watched(callback)) = output.as_mut() {
                     callback(&out[before..])?;
                 }
                 if journal_progress
@@ -442,7 +462,7 @@ pub(super) fn run_observed_context(
             )?;
             echo(program, &err[before..]);
         }
-        if out.len() + err.len() > produced {
+        if passed + out.len() + err.len() > produced {
             watchdog.activity(Instant::now());
         }
         // Drain output before testing inactivity after a scheduling delay.

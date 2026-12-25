@@ -20,9 +20,7 @@ mod backup_recovery_coordinator;
 #[cfg(feature = "update-worker")]
 mod backup_remote_share_coordinator;
 #[cfg(feature = "update-worker")]
-mod backup_selective_client;
 #[cfg(feature = "update-worker")]
-mod backup_selective_coordinator;
 #[cfg(feature = "update-worker")]
 mod backup_setup_coordinator;
 #[cfg(feature = "update-worker")]
@@ -91,8 +89,6 @@ pub use update_worker_contract as native_worker_contract;
 pub use update_worker_manager as native_worker_manager;
 
 #[cfg(feature = "update-worker")]
-mod own_file_restore_coordinator;
-
 #[cfg(feature = "update-worker")]
 mod backup_remote_rotation_coordinator;
 #[cfg(feature = "update-worker")]

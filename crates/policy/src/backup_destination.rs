@@ -84,20 +84,11 @@ pub(crate) fn stable(uuid: &str, repository_sha256: &Value, topology: &Value) ->
     value!({"schema":1,"filesystem_uuid":uuid,"fsroot":"/","repository":crate::backup_configuration::REPOSITORY,
         "repository_sha256":repository_sha256,"topology":topology})
 }
-/// Review-document form of a worker context: the fields that name one mount
-/// epoch (mount IDs, device numbers, descriptor identities on the destination)
-/// are replaced by the same filesystem/header/topology they stand for. Worker
-/// handoffs keep comparing the full context within one mount.
-pub(crate) fn stable_context(context: &mut Value) -> Result<()> {
-    stable_fields(
-        context,
-        ["root_directory", "repository_directory"],
-        "header",
-    )
-}
-/// [`stable_context`] for a remote copy context, whose destination fields
-/// are named `local_*`: a standalone copy or retrieval reviews under one
-/// temporary mount of the backup drive and runs under another.
+/// Review-document form of a remote copy context: the fields that name one
+/// mount epoch (mount IDs, device numbers, descriptor identities on the
+/// destination) are replaced by the same filesystem/header/topology they stand
+/// for. A standalone copy or retrieval reviews under one temporary mount of the
+/// backup drive and runs under another.
 ///
 /// # Errors
 ///

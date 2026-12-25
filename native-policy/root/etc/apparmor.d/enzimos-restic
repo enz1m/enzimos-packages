@@ -165,25 +165,6 @@ profile enzimos-restic-selective flags=(attach_disconnected) {
   owner @{PROC}/@{pid}/{cgroup,mountinfo} r,
   /backup-repository/ r,
   /backup-repository/** r,
-  /run/enzimos/backup-native/jobs/*/scratch/ rw,
-  /run/enzimos/backup-native/jobs/*/scratch/** rwk,
-  /etc/enzimos/backup.password r,
-  /sys/kernel/mm/transparent_hugepage/hpage_pmd_size r,
-  capability dac_override,
-  audit deny network,
-  audit deny /etc/shadow r,
-  deny /backup-source/** rwklx,
-  deny /restore-target/** rwklx,
-  deny /root/** rwklx,
-}
-
-profile enzimos-restic-selective-plan flags=(attach_disconnected) {
-  include <abstractions/base>
-  /usr/bin/restic mrix,
-  /etc/{passwd,group,nsswitch.conf,machine-id} r,
-  owner @{PROC}/@{pid}/{cgroup,mountinfo} r,
-  /backup-repository/ r,
-  /backup-repository/** r,
   deny /backup-repository/** wklx,
   /run/enzimos/ r,
   deny /run/enzimos/** wklx,

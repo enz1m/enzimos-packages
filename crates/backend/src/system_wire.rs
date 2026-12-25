@@ -6,7 +6,7 @@ use serde_json::Value;
 pub const BUS: &str = "dev.enzim.System1";
 /// Object path of the system service.
 pub const PATH: &str = "/dev/enzim/System1";
-pub(crate) const MAX_REQUEST: usize = 4096;
+pub(crate) const MAX_REQUEST: usize = 8192;
 /// Operation names in their stable wire order.
 pub const OPERATIONS: [&str; 45] = enzimos_platform::system_contract::OPERATIONS;
 pub(crate) const QUERIES: [&str; 17] = [
@@ -445,6 +445,7 @@ pub fn public_failure(e: &Error) -> &'static str {
         use enzimos_policy::backup_restic_runtime::remote_share;
         codes
             .chain(remote_share::CODES.iter())
+            .chain(enzimos_policy::own_file_restore::CODES.iter())
             .chain(std::iter::once(&remote_share::ROTATION_UNFINISHED))
     };
     codes

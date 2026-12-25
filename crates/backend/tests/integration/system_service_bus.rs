@@ -162,7 +162,7 @@ async fn exact_frames_descriptor_lifetime_redaction_and_owned_work_idle_gate() {
     let _: String = proxy.call("Query", &"{}").await.unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     for (member, body) in [
-        ("Operation", "x".repeat(4097)),
+        ("Operation", "x".repeat(8193)),
         ("Query", "x".repeat(65536)),
         ("Unknown", "{}".into()),
     ] {

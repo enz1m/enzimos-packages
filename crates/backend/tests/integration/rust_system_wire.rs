@@ -126,7 +126,7 @@ fn malformed_wire_and_restore_or_risk_boundary_inputs_never_become_operations() 
     }
     for path in [
         "/backup-source/home/admin/../a",
-        "/backup-source/home/admin/.snapshots/a",
+        "/backup-source/home/.snapshots/a",
         "/backup-source/home/admin",
         "/home/admin/a",
         "/backup-source/home/admin/a//b",
