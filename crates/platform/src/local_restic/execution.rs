@@ -12,7 +12,6 @@ pub(super) fn execute_role(
         task, image, repository, credential, None, None, scratch, boundary,
     )
 }
-#[allow(unsafe_code, reason = "Linux syscall ABI (fstatfs).")]
 #[expect(
     clippy::too_many_arguments,
     reason = "Each descriptor fills a distinct, closed Restic role."
@@ -25,6 +24,26 @@ pub(super) fn execute_role_extended(
     next: Option<&File>,
     target: Option<&File>,
     scratch: &File,
+    boundary: &mut dyn FnMut() -> Result<()>,
+) -> Result<process::Output> {
+    execute_role_into(
+        task, image, repository, credential, next, target, scratch, None, boundary,
+    )
+}
+#[allow(unsafe_code, reason = "Linux syscall ABI (fstatfs).")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Each descriptor fills a distinct, closed Restic role."
+)]
+pub(super) fn execute_role_into(
+    task: Consumer,
+    image: &File,
+    repository: &File,
+    credential: &File,
+    next: Option<&File>,
+    target: Option<&File>,
+    scratch: &File,
+    stdout: Option<process::Stdout<'_>>,
     boundary: &mut dyn FnMut() -> Result<()>,
 ) -> Result<process::Output> {
     require(
@@ -108,7 +127,6 @@ pub(super) fn execute_role_extended(
                     | Consumer::RestoreSystem(_)
                     | Consumer::RestoreComplete(_)
                     | Consumer::Selective(..)
-                    | Consumer::SelectivePlan(..)
                     | Consumer::RotationRead(..)
             ) {
                 matches!(c.mode() & 0o7777, 0o400 | 0o600)
@@ -225,6 +243,7 @@ pub(super) fn execute_role_extended(
         task.output_limit(),
         &descriptors,
         task.clone(),
+        stdout,
         &mut ongoing,
     )?;
     check()?;
@@ -288,7 +307,6 @@ pub(crate) unsafe fn confine_child(task: &Consumer) -> std::io::Result<()> {
             | Consumer::RestoreSystem(_)
             | Consumer::RestoreComplete(_)
             | Consumer::Selective(..)
-            | Consumer::SelectivePlan(..)
             | Consumer::RotationRead(..)
             | Consumer::RotationPrepare(..)
     ) {
@@ -332,7 +350,6 @@ pub(crate) unsafe fn confine_child(task: &Consumer) -> std::io::Result<()> {
         Consumer::RestoreComplete(_) => b"exec enzimos-restic-restore-complete",
         Consumer::Points => b"exec enzimos-restic-points",
         Consumer::Selective(..) => b"exec enzimos-restic-selective",
-        Consumer::SelectivePlan(..) => b"exec enzimos-restic-selective-plan",
         Consumer::RotationRead(..) => b"exec enzimos-restic-rotation-read",
         Consumer::RotationPrepare(..) => b"exec enzimos-restic-native-rotation-prepare",
         Consumer::Backup(_) => b"exec enzimos-restic-native-backup",

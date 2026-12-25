@@ -68,7 +68,7 @@ pub fn require(value: bool, message: &str) -> Result<()> {
 pub mod backup_command;
 pub mod backup_mount_child;
 
-pub mod delivery_name;
+pub mod home_path;
 
 pub mod remote_mount_child;
 

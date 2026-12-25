@@ -106,21 +106,6 @@ pub fn serve(id: &str) -> Result<()> {
             message,
         );
     }
-    if matches!(
-        frame["kind"].as_str(),
-        Some("selective-file-export" | "selective-tree-export")
-    ) {
-        return selective_file(
-            &runtime,
-            &manager,
-            &definition,
-            &owner,
-            id,
-            channel,
-            &scope,
-            message,
-        );
-    }
     if frame["kind"] == "credential-review" {
         return credential_review(
             &runtime,
@@ -287,47 +272,6 @@ fn credential_review(
     checkpoint.report(&handoff, &observed)?;
     // Retain original inputs and scratch through the report. No key mutation,
     // credential export, journal completion or cleanup is authorized here.
-    observed.recheck()?;
-    Ok(())
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Each argument is a distinct retained input of this worker role."
-)]
-fn selective_file(
-    runtime: &tokio::runtime::Runtime,
-    manager: &Manager,
-    definition: &Definition,
-    owner: &native_worker_manager::Owner,
-    id: &str,
-    channel: enzimos_platform::fd_packet::Packet,
-    scope: &enzimos_platform::backup_worker_scope::Scope,
-    message: enzimos_platform::fd_packet::Message,
-) -> Result<()> {
-    use enzimos_policy::{backup_selective_checkpoint, backup_selective_handoff};
-    let handoff = backup_selective_handoff::Handoff::receive(message, scope)?;
-    require(
-        handoff.request()?["id"] == id,
-        "selective export differs from original PID1 registration",
-    )?;
-    let mut checkpoint = backup_selective_checkpoint::Checkpoint::new(channel);
-    let mut boundary = || {
-        runtime.block_on(native_worker_manager::recheck_for(
-            manager, definition, owner,
-        ))?;
-        checkpoint.recheck(&handoff)?;
-        runtime.block_on(native_worker_manager::recheck_for(
-            manager, definition, owner,
-        ))
-    };
-    boundary()?;
-    let scratch = Runtime::create(id, &mut boundary)?;
-    let observed = scratch.selective_export(&handoff, &mut boundary)?;
-    boundary()?;
-    checkpoint.report(&handoff, &observed)?;
-    // Retain actual inputs and private sealed data through the report. Parent
-    // observes original pidfd and empty cgroup before any export publication.
     observed.recheck()?;
     Ok(())
 }

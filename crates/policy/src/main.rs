@@ -38,21 +38,6 @@ fn run(args: &[String]) -> Result<Value> {
         args.len() >= 2 && args.len() <= 16,
         "native policy command required",
     )?;
-    if args == ["delivery-copy-worker", "--fd3"] {
-        use std::os::fd::FromRawFd;
-        require(
-            // SAFETY: F_GETFD takes no pointers; it only checks that descriptor 3 is open.
-            unsafe { libc::fcntl(3, libc::F_GETFD) } >= 0,
-            "delivery worker channel unavailable",
-        )?;
-        // SAFETY: The parent passed descriptor 3 to this worker alone, checked open above, and it
-        // is adopted once.
-        let file = unsafe { std::fs::File::from_raw_fd(3) };
-        enzimos_policy::delivery_copy_worker::entry(
-            enzimos_platform::fd_packet::Packet::from_file(file)?,
-        )?;
-        return Ok(Value::Null);
-    }
     let scope = args[0].as_str();
     let action = args[1].as_str();
     let rest = &args[2..];
@@ -83,9 +68,6 @@ fn run(args: &[String]) -> Result<Value> {
         ("deferred", "status" | "resume") => &[],
         ("maintenance", "trim" | "scrub" | "balance") => &[],
         ("deferred", "clear") => &["action"],
-        ("delivery", "grant") => &["id", "export", "uid"],
-        ("delivery", "cancel") => &["id", "grant-sha256"],
-        ("delivery", "status") => &["id"],
         ("fallback", "create") => &["id"],
         (
             "update",
@@ -281,43 +263,6 @@ fn run(args: &[String]) -> Result<Value> {
             enzimos_policy::boot_inventory::collect()
         } else {
             enzimos_policy::boot_inventory_legacy::collect()
-        };
-    }
-    if scope == "delivery" {
-        operation::root_only()?;
-        return match action {
-            "grant" => {
-                let uid = options["uid"]
-                    .parse::<u32>()
-                    .map_err(|_| Error("ordinary delivery UID required".into()))?;
-                require(
-                    uid.to_string() == options["uid"],
-                    "canonical delivery UID required",
-                )?;
-                let selection = value!({"id":options["id"],"export":options["export"],"uid":uid});
-                let observed = enzimos_policy::delivery_grant::observation(&selection)?;
-                let mut result = enzimos_policy::delivery_grant::grant(
-                    &selection,
-                    &observed,
-                    &mut operation::root_only,
-                )?;
-                result["status"] = value!("explicit-admin-delivery-granted");
-                Ok(result)
-            }
-            "cancel" => {
-                let selection = value!({"id":options["id"],"grant_sha256":options["grant-sha256"]});
-                let observed = enzimos_policy::delivery_cancel::observation(&selection)?;
-                let mut result = enzimos_policy::delivery_cancel::cancel(
-                    &selection,
-                    &observed,
-                    &mut operation::root_only,
-                )?;
-                enzimos_platform::json::object_mut(&mut result)?.remove("grant_id");
-                result["id"] = value!(options["id"]);
-                Ok(result)
-            }
-            "status" => enzimos_policy::delivery_cancel::status(&options["id"]),
-            _ => unreachable!(),
         };
     }
     if scope == "update"
@@ -887,6 +832,9 @@ fn exit_code(result: &Result<Value>, recovery: bool) -> i32 {
 )]
 fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args == [enzimos_policy::restore_helper::COMMAND] {
+        std::process::exit(enzimos_policy::restore_helper::entry());
+    }
     let recovery_action = if args.first().is_some_and(|s| s == "backup-recovery") {
         args.get(1)
             .map(String::as_str)

@@ -54,6 +54,7 @@ pub(crate) fn continues_without_session(operation: &str) -> bool {
             | "hardware-driver-change"
             | "hardware-driver-rebuild"
             | "mesh-provider-change"
+            | "own-file-restore"
     )
 }
 /// Session boundary of one admitted job. Returns `Ok(true)` exactly once, on
@@ -120,6 +121,8 @@ impl Api<Native> {
         if let Err(error) = store.settle_interrupted_updates() {
             eprintln!("enzimos-system-backend: interrupted update reconciliation: {error}");
         }
+        let restores = Arc::clone(&provider);
+        std::thread::spawn(move || restores.settle_restores());
         let original = std::sync::Arc::clone(&provider);
         let history_guard: super::history_jobs::Guard = Box::new(move || original.recheck());
         let history = super::jobs::JobStore::open(

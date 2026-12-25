@@ -258,64 +258,6 @@ impl Runtime {
         )?;
         Ok(output)
     }
-    /// Selected repository output only; original whole-worker closure and private
-    /// filesystem publication remain with the caller. No historical metadata is applied.
-    ///
-    /// # Errors
-    ///
-    /// Fails when an input or the consumer image differs from the original handoff, `boundary`
-    /// fails, or a Restic command fails or is uncertain. Commands are never replayed.
-    pub fn selective_export(
-        &self,
-        handoff: &crate::backup_selective_handoff::Handoff,
-        boundary: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<crate::backup_selective_observation::Observed> {
-        use local_restic::SelectedFile;
-        self.recheck()?;
-        self.empty()?;
-        handoff.recheck()?;
-        let request = handoff.request()?.clone();
-        let selected = &request["context"]["selection"];
-        let snapshot = enzimos_platform::json::string(&selected["snapshot"])?;
-        let path = enzimos_platform::json::string(&selected["path"])?;
-        let selection = SelectedFile::new(snapshot, path)?;
-        require(
-            self.image_evidence()? == request["context"]["restic"],
-            "original selective consumer image differs",
-        )?;
-        let mut ongoing = || {
-            self.recheck()?;
-            handoff.recheck()?;
-            boundary()
-        };
-        let mut run = |task| {
-            ongoing()?;
-            let output = local_restic::selective(
-                &selection,
-                task,
-                handoff.consumer_descriptor()?,
-                handoff.repository_descriptor()?,
-                handoff.current_descriptor()?,
-                &self.scratch,
-                &mut ongoing,
-            )?;
-            ongoing()?;
-            self.empty()?;
-            require(
-                output.status.code() == Some(0),
-                "selected query failed or uncertain; no replay",
-            )?;
-            Ok::<_, enzimos_platform::Error>(output.stdout)
-        };
-        let kind = crate::backup_selective_request::Kind::parse(&request["kind"])?;
-        let (details, data) = selected_bytes(&mut run, snapshot, path, kind)?;
-        ongoing()?;
-        let observed =
-            crate::backup_selective_observation::Observed::seal(&request, &details, &data)?;
-        observed.recheck()?;
-        ongoing()?;
-        Ok(observed)
-    }
     /// Five fixed commands, admitted original handoff and fresh checkpoints.
     /// This observes keys and metadata without completing the enrollment.
     ///
@@ -813,49 +755,6 @@ impl Runtime {
         }
         Ok(result)
     }
-}
-/// The metadata and bytes of one selected file or folder, listed before and
-/// after the dump.
-fn selected_bytes(
-    run: &mut dyn FnMut(local_restic::SelectiveTask) -> Result<Vec<u8>>,
-    snapshot: &str,
-    path: &str,
-    kind: crate::backup_selective_request::Kind,
-) -> Result<(Value, Vec<u8>)> {
-    use local_restic::SelectiveTask;
-    let snapshots = run(SelectiveTask::Snapshot)?;
-    crate::backup_selective_result::snapshot_scope(Some(0), &snapshots, snapshot)?;
-    let tree = kind == crate::backup_selective_request::Kind::Tree;
-    let task = if tree {
-        SelectiveTask::TreeListing
-    } else {
-        SelectiveTask::Listing
-    };
-    let before = run(task)?;
-    let data = run(SelectiveTask::Dump)?;
-    let after = run(task)?;
-    let details = if tree {
-        let before = crate::backup_tree_result::metadata(Some(0), &before, snapshot, path)?;
-        let after = crate::backup_tree_result::metadata(Some(0), &after, snapshot, path)?;
-        require(
-            before.details == after.details,
-            "selected tree changed across dump",
-        )?;
-        crate::backup_tree_result::verify_tar(&data, path, &before)?;
-        let mut details = before.details;
-        details["content_bytes"] = details["size"].clone();
-        details["size"] = serde_json::json!(data.len());
-        details
-    } else {
-        let before = crate::backup_selective_result::metadata(Some(0), &before, snapshot, path)?;
-        let after = crate::backup_selective_result::metadata(Some(0), &after, snapshot, path)?;
-        require(
-            before == after && before["size"].as_u64() == Some(data.len() as u64),
-            "selected file metadata or authenticated dump length changed",
-        )?;
-        before
-    };
-    Ok((details, data))
 }
 pub(crate) struct RemoteInitialized<'a> {
     entered: &'a crate::backup_remote_initialize::Entered<'a>,

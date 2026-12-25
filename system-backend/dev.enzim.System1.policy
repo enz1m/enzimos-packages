@@ -103,17 +103,6 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
-  <action id="dev.enzim.system.delivery-cancel">
-    <description>Cancel an unused administrator-approved file delivery grant</description>
-    <description xml:lang="es">Cancelar una autorización de entrega de archivos aprobada y sin usar</description>
-    <message>Administrator authentication is required to manage this lifecycle receipt.</message>
-    <message xml:lang="es">Se requiere autenticación de administrador para gestionar este registro de operación.</message>
-    <defaults>
-      <allow_any>no</allow_any>
-      <allow_inactive>no</allow_inactive>
-      <allow_active>auth_admin</allow_active>
-    </defaults>
-  </action>
   <action id="dev.enzim.system.credential-review">
     <description>Review an interrupted recovery-password enrollment</description>
     <description xml:lang="es">Revisar un registro interrumpido de contraseña de recuperación</description>
@@ -246,39 +235,6 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
-  <action id="dev.enzim.system.file-restore-export">
-    <description>Export one backed-up home file to private administrator staging</description>
-    <description xml:lang="es">Exportar un archivo personal de una copia a un área privada de administrador</description>
-    <message>Administrator authentication is required to restore files from backups.</message>
-    <message xml:lang="es">Se requiere autenticación de administrador para restaurar archivos de las copias de seguridad.</message>
-    <defaults>
-      <allow_any>no</allow_any>
-      <allow_inactive>no</allow_inactive>
-      <allow_active>auth_admin</allow_active>
-    </defaults>
-  </action>
-  <action id="dev.enzim.system.file-restore-grant">
-    <description>Grant a privately exported backup file to a current local account</description>
-    <description xml:lang="es">Autorizar la entrega de un archivo exportado de una copia a una cuenta local actual</description>
-    <message>Administrator authentication is required to restore files from backups.</message>
-    <message xml:lang="es">Se requiere autenticación de administrador para restaurar archivos de las copias de seguridad.</message>
-    <defaults>
-      <allow_any>no</allow_any>
-      <allow_inactive>no</allow_inactive>
-      <allow_active>auth_admin</allow_active>
-    </defaults>
-  </action>
-  <action id="dev.enzim.system.file-restore-deliver">
-    <description>Deliver a granted backup file as a new private file in the recipient home</description>
-    <description xml:lang="es">Entregar el archivo autorizado como una copia privada nueva en la carpeta del destinatario</description>
-    <message>Administrator authentication is required to restore files from backups.</message>
-    <message xml:lang="es">Se requiere autenticación de administrador para restaurar archivos de las copias de seguridad.</message>
-    <defaults>
-      <allow_any>no</allow_any>
-      <allow_inactive>no</allow_inactive>
-      <allow_active>auth_admin</allow_active>
-    </defaults>
-  </action>
   <action id="dev.enzim.system.remote-replicate">
     <description>Copy a local recovery point to the pinned remote backup destination</description>
     <description xml:lang="es">Copiar un punto de recuperación local al destino remoto de copias fijado</description>
@@ -293,17 +249,6 @@
   <action id="dev.enzim.system.remote-retrieve">
     <description>Retrieve a recovery point from the pinned remote backup destination</description>
     <description xml:lang="es">Obtener un punto de recuperación del destino remoto de copias fijado</description>
-    <message>Administrator authentication is required to restore files from backups.</message>
-    <message xml:lang="es">Se requiere autenticación de administrador para restaurar archivos de las copias de seguridad.</message>
-    <defaults>
-      <allow_any>no</allow_any>
-      <allow_inactive>no</allow_inactive>
-      <allow_active>auth_admin</allow_active>
-    </defaults>
-  </action>
-  <action id="dev.enzim.system.tree-restore-export">
-    <description>Export one backed-up home directory tree as a private archive</description>
-    <description xml:lang="es">Exportar un árbol de carpetas personales de una copia como archivo privado</description>
     <message>Administrator authentication is required to restore files from backups.</message>
     <message xml:lang="es">Se requiere autenticación de administrador para restaurar archivos de las copias de seguridad.</message>
     <defaults>
@@ -368,10 +313,10 @@
     </defaults>
   </action>
   <action id="dev.enzim.system.own-file-restore">
-    <description>Restore one backed-up file to your current home</description>
-    <description xml:lang="es">Restaurar un archivo de una copia en tu carpeta personal actual</description>
-    <message>Administrator authentication is required to restore this file as a new private copy.</message>
-    <message xml:lang="es">Se requiere autenticación de administrador para restaurar este archivo como una copia privada nueva.</message>
+    <description>Restore a backed-up file or folder to your home folder</description>
+    <description xml:lang="es">Restaurar un archivo o una carpeta de una copia en tu carpeta personal</description>
+    <message>Administrator authentication is required to restore this from a backup to your home folder.</message>
+    <message xml:lang="es">Se requiere autenticación de administrador para restaurar esto de una copia en tu carpeta personal.</message>
     <defaults>
       <allow_any>no</allow_any>
       <allow_inactive>no</allow_inactive>

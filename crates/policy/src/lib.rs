@@ -299,38 +299,7 @@ mod backup_points;
 mod backup_removals;
 pub mod backup_run_status;
 pub mod backup_running;
-pub mod backup_selective_checkpoint;
-pub mod backup_selective_context;
-pub mod backup_selective_control;
-mod backup_selective_copy;
-pub mod backup_selective_export;
-pub mod backup_selective_handoff;
-mod backup_selective_observation;
-pub mod backup_selective_report;
-pub mod backup_selective_request;
-pub mod backup_selective_reservation;
-mod backup_selective_result;
-pub mod backup_selective_review;
 pub mod backup_share_destination;
-mod backup_tree_result;
-
-pub mod delivery_cancel;
-
-mod delivery_account;
-mod delivery_export;
-pub mod delivery_grant;
-
-pub mod delivery_copy;
-
-mod delivery_copy_request;
-
-pub mod delivery_copy_worker;
-
-pub mod delivery_worker_group;
-
-mod delivery_child;
-pub mod delivery_control;
-mod delivery_handoff;
 
 pub mod backup_source_receiver;
 
@@ -354,6 +323,9 @@ pub mod backup_completion;
 pub mod backup_create_review;
 
 pub mod own_file_restore;
+pub mod restore_helper;
+mod restore_source;
+mod restore_unpack;
 
 mod backup_rotation_record;
 
