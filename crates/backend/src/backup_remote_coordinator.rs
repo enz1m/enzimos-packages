@@ -112,17 +112,26 @@ pub(crate) fn run(
         guard.recheck()?;
         lock.recheck()
     };
-    enzimos_policy::backup_destination_attach::with_destination(guard, &lock, &attached, || {
-        copy_locked(
-            guard,
-            &lock,
-            role,
-            selected,
-            Some(expected),
-            authorize,
-            progress,
-        )
-    })
+    let result = enzimos_policy::backup_destination_attach::with_destination(
+        guard,
+        &lock,
+        &attached,
+        || {
+            copy_locked(
+                guard,
+                &lock,
+                role,
+                selected,
+                Some(expected),
+                authorize,
+                progress,
+            )
+        },
+    )?;
+    if role == "remote-replicate" {
+        let _ = enzimos_policy::backup_run_status::record_remote_copy("ok", None);
+    }
+    Ok(result)
 }
 /// Copy the snapshot a local backup just created to the NAS share, with the
 /// configured destination attached, and record the outcome as backup status.
