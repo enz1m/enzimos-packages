@@ -4,3 +4,8 @@
 deny capability dac_override,
 deny capability setuid,
 deny mount options=(rw, rprivate) -> /,
+
+# Network and cloud locations are mounted in /run/media/<user>/<name>, which
+# the profile leaves out.
+mount fstype=@{fuse_types} options=(nosuid,nodev) options in (ro,rw,noatime,dirsync,nodiratime,noexec,sync) -> @{run}/media/*/*/,
+umount @{run}/media/*/*/,

@@ -80,11 +80,12 @@ class BootPolicy(unittest.TestCase):
 
 
 class ShippedLocalOverrides(unittest.TestCase):
-    def test_fusermount3_override_only_silences_denials(self):
-        # Granting these would widen a setuid-root helper; the override may only deny.
+    def test_fusermount3_override_only_adds_the_media_folder(self):
+        # The helper is setuid root, so nothing else may be granted.
         path = SCRIPT.parents[3] / 'etc/apparmor.d/local/fusermount3'
         rules = [line.strip() for line in path.read_text().splitlines()
                  if line.strip() and not line.lstrip().startswith('#')]
-        self.assertTrue(rules)
-        for rule in rules:
-            self.assertTrue(rule.startswith('deny '), rule)
+        granted = [rule for rule in rules if not rule.startswith('deny ')]
+        self.assertEqual([rule.split()[0] for rule in granted], ['mount', 'umount'])
+        for rule in granted:
+            self.assertTrue(rule.endswith(' @{run}/media/*/*/,'), rule)
