@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Release the package lock of an interrupted backup
+DefaultDependencies=no
+After=local-fs.target enzimos-live-adopt-lock.service enzimos-live-resume.service
+Before=basic.target
+ConditionKernelCommandLine=!enzimos.live-preview=1
+ConditionPathExists=/var/lib/pacman/db.lck
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/enzimos-native/enzimos-live-gate release-backup-lock
+TimeoutStartSec=30s
+RestartForceExitStatus=75
+RestartSec=15s

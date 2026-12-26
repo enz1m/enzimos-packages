@@ -17,6 +17,28 @@ pub(crate) struct PacmanLock {
     retain_on_drop: bool,
     reconcile: bool,
 }
+const LIMIT: usize = 8 * 1024 * 1024;
+/// Names the lock the last backup took, so that a backup stopped at any point can be
+/// told apart from another package manager.
+const BACKUP: &str = "backup-package-lock.json";
+/// Record the lock file a backup just took.
+pub(crate) fn record_backup(lock: files::FileIdentity) -> Result<()> {
+    files::atomic_bounded(
+        &Path::new(crate::operation::CONTROL).join(BACKUP),
+        &enzimos_platform::json::canonical(&serde_json::json!({"schema": 1, "lock": lock}))?,
+        0o600,
+        Some(0),
+        true,
+        LIMIT,
+    )
+}
+/// A recorded file identity without its device number, which changes between boots.
+fn identity_across_boots(identity: &serde_json::Value) -> Option<&[serde_json::Value]> {
+    identity
+        .as_array()
+        .filter(|fields| fields.len() == 11)?
+        .get(1..)
+}
 impl PacmanLock {
     pub(crate) fn acquire() -> Result<Self> {
         crate::storage_runtime::initial_namespace()?;
@@ -29,6 +51,7 @@ impl PacmanLock {
     pub(crate) fn reconcile(lock: &files::Lock) -> Result<Self> {
         crate::storage_runtime::initial_namespace()?;
         lock.recheck()?;
+        Self::retire_backup(lock)?;
         Self::recover(lock)?;
         Self::linked(Path::new("/var/lib/pacman"), 0, true)?
             .ok_or_else(|| enzimos_platform::Error("missing reconciliation lock".into()))
@@ -37,8 +60,54 @@ impl PacmanLock {
     pub(crate) fn retire_reconcile(lock: &files::Lock) -> Result<()> {
         crate::storage_runtime::initial_namespace()?;
         lock.recheck()?;
+        Self::retire_backup(lock)?;
         Self::recover(lock)?;
         Self::linked(Path::new("/var/lib/pacman"), 0, false)?;
+        Ok(())
+    }
+
+    /// Remove the lock of a backup that was interrupted while it read the packages. The
+    /// caller holds the operation lock, as every backup does, so that backup is gone. Only
+    /// the very lock file that backup recorded is removed: in its own note, or in its
+    /// capture receipt when it ran before there was a note.
+    pub(crate) fn retire_backup(lock: &files::Lock) -> Result<()> {
+        lock.recheck()?;
+        let control = Path::new(crate::operation::CONTROL);
+        Self::retire_recorded(Path::new("/var/lib/pacman"), control, 0)
+    }
+
+    #[allow(unsafe_code, reason = "Linux syscall ABI (unlinkat).")]
+    fn retire_recorded(path: &Path, control: &Path, owner: u32) -> Result<()> {
+        let parent = files::directory(path, Some(owner))?;
+        let name = format!("/proc/self/fd/{}/db.lck", parent.as_raw_fd());
+        let held = match std::fs::symlink_metadata(name) {
+            Ok(m) => serde_json::json!(files::identity(&m)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let held = identity_across_boots(&held);
+        let read = |file: &Path| {
+            files::read(file, LIMIT, Some(owner), true)
+                .and_then(|bytes| enzimos_platform::json::decode(&bytes, LIMIT))
+                .unwrap_or_default()
+        };
+        let ours = |lock: &serde_json::Value| held.is_some() && identity_across_boots(lock) == held;
+        let recorded = ours(&read(&control.join(BACKUP))["lock"])
+            || std::fs::read_dir(control.join("backup-source-captures"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|receipt| ours(&read(&receipt.path())["package_capture"]["lock"]));
+        if recorded {
+            require(
+                // SAFETY: The name is a NUL-terminated literal and `parent` keeps the descriptor
+                // open.
+                unsafe { libc::unlinkat(parent.as_raw_fd(), c"db.lck".as_ptr(), 0) } == 0,
+                "interrupted backup's package lock removal failed",
+            )?;
+            parent.sync_all()?;
+            eprintln!("enzimos-backup: released the package lock of an interrupted backup");
+        }
         Ok(())
     }
 
@@ -247,5 +316,31 @@ mod tests {
         drop(other);
         drop(PacmanLock::linked(path, owner, true).unwrap());
         assert!(!db.exists());
+    }
+
+    #[test]
+    fn only_the_lock_a_backup_recorded_is_retired() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o700)).unwrap();
+        let owner = enzimos_platform::process_identity::effective_uid();
+        let (path, db) = (dir.path(), dir.path().join("db.lck"));
+        let captures = path.join("backup-source-captures");
+        std::fs::create_dir(&captures).unwrap();
+        std::fs::set_permissions(&captures, PermissionsExt::from_mode(0o700)).unwrap();
+        let receipt = captures.join("one.json");
+        for record in [&receipt, &path.join(BACKUP)] {
+            std::fs::write(&db, b"").unwrap();
+            let mut lock = serde_json::json!(files::identity(&std::fs::metadata(&db).unwrap()));
+            lock[0] = serde_json::json!(0); // The device of an earlier boot.
+            let mut other = lock.clone();
+            other[6] = serde_json::json!(1); // Another file that reused the inode.
+            for (lock, kept) in [(other, true), (lock, false)] {
+                let value = serde_json::json!({"lock": lock, "package_capture": {"lock": lock}});
+                std::fs::write(record, value.to_string()).unwrap();
+                PacmanLock::retire_recorded(path, path, owner).unwrap();
+                assert_eq!(db.exists(), kept);
+            }
+        }
     }
 }
