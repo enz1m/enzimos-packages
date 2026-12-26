@@ -206,9 +206,7 @@ pub(crate) fn optional_record(path: &str) -> Result<Value> {
 }
 
 pub(crate) fn enabled() -> Result<bool> {
-    Ok(live_update::managed()?
-        && !live_update::adoption_retry_needed()?
-        && !crate::storage_runtime::live_preview())
+    Ok(live_update::managed()? && !crate::storage_runtime::live_preview())
 }
 
 /// Describe detected units, installed components and their recorded origins.

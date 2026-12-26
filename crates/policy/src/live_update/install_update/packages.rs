@@ -118,40 +118,7 @@ fn copy_file(from: &Path, to: &Path) -> Result<()> {
 
 /// Trust the packagers approved by `keyrings` and the enzimOS release key, nobody else.
 fn trust(keyrings: &Path, work: &Path) -> Result<()> {
-    let own = Path::new("/").join(KEYRINGS);
-    let release = files::read(&own.join("enzimos-trusted"), 256, Some(0), true)?;
-    let fingerprint = std::str::from_utf8(&release)
-        .ok()
-        .and_then(|line| line.trim_end().strip_suffix(":5:"))
-        .ok_or_else(|| Error("enzimOS release key trust differs".into()))?;
-    authority::fingerprint(fingerprint)?;
-    files::create_directory(work, 0o700, 0)?;
-    let base = work.join("release");
-    files::create_directory(&base, 0o700, 0)?;
-    for (name, body, mode) in [
-        ("gpg.conf", authority::CONFIG.as_bytes(), 0o644),
-        ("approved.trust", b"".as_slice(), 0o600),
-        ("pubring.gpg", b"".as_slice(), 0o600),
-    ] {
-        files::atomic(&base.join(name), body, mode, Some(0), false)?;
-    }
-    authority_build::gpg(&base, &["--import", utf8(&own.join("enzimos.gpg"))?], &[])?;
-    let listed = authority_build::gpg(
-        &base,
-        &["--with-colons", "--fingerprint", "--list-keys"],
-        &[],
-    )?;
-    let listed = String::from_utf8(listed).map_err(|_| Error("release key listing".into()))?;
-    require(
-        authority::fingerprints(&listed)?.contains(fingerprint),
-        "enzimOS release key differs from its trust record",
-    )?;
-    authority_build::gpg(&base, &["--import-ownertrust"], &release)?;
-    let built = authority_build::build(&base, keyrings, &work.join("build"), 0)?;
-    require(
-        built.local == [fingerprint],
-        "only the enzimOS release key may join the Arch packagers",
-    )?;
+    let built = authority_build::shipped(keyrings, work)?;
     for name in ["pubring.gpg", "trustdb.gpg"] {
         copy_file(&built.directory.join(name), &Path::new(GPG).join(name))?;
     }

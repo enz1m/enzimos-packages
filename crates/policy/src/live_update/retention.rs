@@ -25,15 +25,6 @@ const IMAGES: [&str; 4] = [
     "initramfs-linux-lts.img",
 ];
 
-pub(super) fn idle(state: &State) -> Result<()> {
-    require(
-        state
-            .read(RECEIPT, LIMIT)?
-            .is_none_or(|record| record["phase"] == "complete"),
-        "interrupted dated restore point retirement requires review",
-    )
-}
-
 pub(super) fn remove_artifact(
     volume: &Volume,
     name: &str,
@@ -536,7 +527,7 @@ fn bootable_points(state: &State) -> Result<Vec<Value>> {
         else {
             continue;
         };
-        let Some(candidate) = state.read(&format!("{id}.json"), LIMIT)? else {
+        let Ok(Some(candidate)) = state.read(&format!("{id}.json"), LIMIT) else {
             continue;
         };
         if candidate["id"] == id
@@ -555,8 +546,20 @@ pub(super) fn make_room(
     lock: &files::Lock,
     needed: u64,
 ) -> Result<bool> {
+    match retire_for_room(state, control, lock, needed) {
+        Err(error)
+            if crate::update_resources::available(&Volume::observe()?.directory)? >= needed =>
+        {
+            super::housekeeping(Err(error));
+            // A part of it may be done, so the caller observes the boot files again.
+            Ok(true)
+        }
+        result => result,
+    }
+}
+
+fn retire_for_room(state: &State, control: &str, lock: &files::Lock, needed: u64) -> Result<bool> {
     reclaim_orphans(state, control, lock)?;
-    idle(state)?;
     let volume = Volume::observe()?;
     let mut points = bootable_points(state)?;
     let enough_space =
@@ -643,7 +646,6 @@ fn retire_older(state: &State, control: &str, lock: &files::Lock) -> Result<u64>
 /// After an update is applied its own point is the newest, so older ones go.
 pub(super) fn trim_after_apply(state: &State, control: &str, lock: &files::Lock) -> Result<u64> {
     resume(state, control, lock)?;
-    idle(state)?;
     retire_older(state, control, lock)
 }
 
@@ -653,7 +655,6 @@ pub(super) fn prune(state: &State, control: &str, lock: &files::Lock) -> Result<
     resume(state, control, lock)?;
     super::cleanup::superseded_roots(state, control, lock)?;
     reclaim_orphans(state, control, lock)?;
-    idle(state)?;
     let removed = retire_older(state, control, lock)?;
     let remaining = bootable_points(state)?.len() as u64;
     Ok(value!({"status":"removed","removed":removed,"remaining":remaining}))

@@ -17,10 +17,9 @@ pub(super) fn idle(state: &State) -> Result<()> {
         return Ok(());
     };
     require(
-        matches!(record["phase"].as_str(), Some("confirmed" | "abandoned"))
-            || (record["phase"] == "boot-ready"
-                && record["returned_boot"] == operation::boot_id()?),
-        "unconfirmed restore transition requires review",
+        !trial_running(state)?
+            && (record["phase"] != "boot-ready" || record["created_boot"] != operation::boot_id()?),
+        "a restored version is waiting: restart into it, or keep it, first",
     )
 }
 
@@ -132,7 +131,6 @@ pub(super) fn prepare(id: &str) -> Result<Value> {
     require(super::enabled()?, "managed live update mode disabled")?;
     crate::recovery_bootstrap::protect_credentials()?;
     let lock = operation::lock_for_live_update()?;
-    crate::update_apply_pending::entry()?;
     crate::signed_entry::enable::pending_entry()?;
     let preview = storage_runtime::live_preview();
     let pacman_lock = if preview {
@@ -142,8 +140,7 @@ pub(super) fn prepare(id: &str) -> Result<Value> {
     };
     let guard = storage_runtime::Guard::observe()?;
     let state = State::open(false)?;
-    abandon_interrupted(&state, &lock)?;
-    super::retention::idle(&state)?;
+    super::housekeeping(abandon_interrupted(&state, &lock));
     let intent = if preview {
         boot::recovery_intent()?
     } else if let Some(record) = state.read(super::CURRENT, LIMIT)?.filter(super::pending) {
@@ -320,7 +317,7 @@ pub(super) fn confirm(id: &str) -> Result<Value> {
     require(super::enabled()?, "managed live update mode disabled")?;
     crate::recovery_bootstrap::protect_credentials()?;
     let lock = operation::lock_for_live_update()?;
-    let mut pacman_lock = crate::pacman_lock::PacmanLock::acquire()?;
+    let mut pacman_lock = crate::pacman_lock::PacmanLock::reconcile(&lock)?;
     let state = State::open(false)?;
     let mut record = state
         .read(RECEIPT, LIMIT)?

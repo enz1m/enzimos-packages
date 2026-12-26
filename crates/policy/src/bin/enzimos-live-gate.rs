@@ -33,9 +33,6 @@ fn run() -> Result<()> {
         }
         [action] if action == "reconcile" => enzimos_policy::live_update::reconcile()?,
         [action] if action == "resume-at-boot" => enzimos_policy::live_update::resume_at_boot()?,
-        [action] if action == "release-backup-lock" => {
-            return enzimos_policy::live_update::release_backup_lock();
-        }
         [action] if action == "status" => enzimos_policy::live_update::status()?,
         [action] if action == "settings" => enzimos_policy::live_update::settings_view()?,
         [action] if action == "recovery-default-root" => {

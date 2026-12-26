@@ -8,9 +8,12 @@ use crate::{
 use enzimos_platform::{Result, files, json, mount_identity, require};
 use serde_json::{Value, json as value};
 use std::{
+    collections::BTreeMap,
     os::fd::AsFd,
     path::{Path, PathBuf},
 };
+const BUILDS: &str = "/run/enzimos/authority-builds";
+
 /// Build and publish a refreshed package authority while `lock` is held.
 ///
 /// # Errors
@@ -24,7 +27,7 @@ pub fn refresh_locked(lock: &files::Lock) -> Result<Value> {
     let mounted = authority_mount::Authority::observe(&snapshot.guard)?;
     let current = mounted.files()?;
     let before = mounted.hashes()?;
-    let workspace = Path::new("/run/enzimos/authority-builds");
+    let workspace = Path::new(BUILDS);
     files::ensure_directory(workspace, 0o700, 0)?;
     let prepared = authority_build::build(
         Path::new(authority_mount::PATH),
@@ -142,25 +145,25 @@ fn previous(id: &str) -> PathBuf {
 }
 
 /// The files in `backup`, checked against the recorded hashes `before`.
-fn saved(backup: &Path, before: &Value, owner: u32) -> Result<Vec<(&'static str, Vec<u8>)>> {
-    let mut saved = Vec::new();
+fn saved(backup: &Path, before: &Value, owner: u32) -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut saved = BTreeMap::new();
     for name in authority::FILES {
         let body = files::read(&backup.join(name), 8 * 1024 * 1024, Some(owner), true)?;
         require(
             before[name] == json::sha256(&body),
             "saved package authority differs from its record",
         )?;
-        saved.push((name, body));
+        saved.insert(name.to_owned(), body);
     }
     Ok(saved)
 }
 
-fn restore(authority: &Path, saved: &[(&str, Vec<u8>)], owner: u32) -> Result<()> {
+fn restore(authority: &Path, saved: &BTreeMap<String, Vec<u8>>, owner: u32) -> Result<()> {
     for (name, body) in saved {
         files::atomic_bounded(
             &authority.join(name),
             body,
-            if *name == "gpg.conf" { 0o644 } else { 0o600 },
+            if name == "gpg.conf" { 0o644 } else { 0o600 },
             Some(owner),
             true,
             8 * 1024 * 1024,
@@ -194,14 +197,63 @@ fn half_written() -> Vec<std::ffi::OsString> {
         .collect()
 }
 
-/// Whether a refresh was cut short. Records that cannot be read are left to the
-/// checks before a package change, which refuse them.
+/// Whether a refresh was cut short, or a record of one cannot be read.
 pub(crate) fn interrupted() -> bool {
     journals().is_dir()
         && (!half_written().is_empty()
-            || storage_runtime::Guard::observe()
-                .and_then(|guard| records(&guard))
-                .is_ok_and(|rows| rows.values().any(|r| r["phase"] != "complete")))
+            || storage_runtime::Guard::observe().is_ok_and(|guard| {
+                records(&guard).map_or(true, |rows| rows.values().any(|r| r["phase"] != "complete"))
+            }))
+}
+
+/// Whether the keys are entirely those before or after the refresh in `record`.
+fn whole(guard: &storage_runtime::Guard, record: &Value) -> Result<bool> {
+    let hashes = authority_mount::Authority::observe(guard)?.hashes()?;
+    Ok(hashes == record["before"] || hashes == record["after"])
+}
+
+/// Refuse to trust packages while only a part of the keys is replaced.
+pub(crate) fn consistent() -> Result<()> {
+    if !journals().is_dir() {
+        return Ok(());
+    }
+    let guard = storage_runtime::Guard::observe()?;
+    for record in records(&guard)?.values() {
+        require(
+            matches!(record["phase"].as_str(), Some("complete" | "intent"))
+                || whole(&guard, record)?,
+            "the trusted package keys are only partly refreshed",
+        )?;
+    }
+    Ok(())
+}
+
+/// Replace the trusted keys by `keys`, or by those of the installed keyring packages.
+fn replace(
+    guard: &storage_runtime::Guard,
+    package_lock: &mut PacmanLock,
+    keys: Result<BTreeMap<String, Vec<u8>>>,
+) -> Result<()> {
+    let authority = Path::new(authority_mount::PATH);
+    let mounted = authority_mount::Authority::observe(guard)?;
+    let keys = keys.or_else(|error| {
+        eprintln!("the saved package keys cannot be used: {error}");
+        crate::live_update::runtime_repair::keyrings()?;
+        let work = Path::new(BUILDS);
+        files::ensure_directory(work, 0o700, 0)?;
+        let work = work.join(format!("repair-{}", files::random_hex(16)?));
+        let keys = authority_build::shipped(Path::new(authority_build::KEYRINGS), &work)?.files();
+        eprintln!("package keys reset to those of enzimOS and Arch; add your own keys again");
+        Ok::<_, enzimos_platform::Error>(keys)
+    })?;
+    mounted.recheck(guard)?;
+    package_lock.retain_on_failure()?;
+    restore(authority, &keys, 0)?;
+    require(
+        mounted.files()? == keys,
+        "restored package authority differs",
+    )?;
+    subvolume::sync(files::directory(authority, Some(0))?.as_fd())
 }
 
 /// Undo an interrupted publication and owe a new refresh. The caller holds the
@@ -212,25 +264,30 @@ pub(crate) fn recover_locked(lock: &files::Lock, package_lock: &mut PacmanLock) 
     for name in half_written() {
         files::remove_tree(&files::directory(&journals(), Some(0))?, &name, 1)?;
     }
-    let records = records(&guard)?;
+    let records = match records(&guard) {
+        Ok(records) => records,
+        // A damaged record may have replaced a part of the keys, and names no earlier
+        // ones. One that cannot be read only fails this attempt.
+        Err(error) => {
+            let directory = files::directory(&journals(), Some(0))?;
+            for name in files::directory_names(&directory, 256)? {
+                files::read(&journals().join(name), 2 * 1024 * 1024, Some(0), true)?;
+            }
+            guard.recheck()?;
+            replace(&guard, package_lock, Err(error))?;
+            files::remove_tree(guard.control(), "authority-refresh".as_ref(), 4096)?;
+            return subvolume::sync(guard.control().as_fd());
+        }
+    };
     let boot = operation::boot_id()?;
     let mut again = false;
     for (id, record) in records.iter().filter(|(_, r)| r["phase"] != "complete") {
         // Nothing was replaced before the publishing phase.
         if record["phase"] != "intent" {
-            let mounted = authority_mount::Authority::observe(&guard)?;
-            require(
-                mounted.identity()["subvolume"]["uuid"] == record["authority"]["subvolume"]["uuid"],
-                "interrupted refresh belongs to another package authority",
-            )?;
-            let saved = saved(&previous(id), &record["before"], 0)?;
-            package_lock.retain_on_failure()?;
-            restore(Path::new(authority_mount::PATH), &saved, 0)?;
-            require(
-                mounted.hashes()? == record["before"],
-                "restored package authority differs",
-            )?;
-            subvolume::sync(files::directory(Path::new(authority_mount::PATH), Some(0))?.as_fd())?;
+            match saved(&previous(id), &record["before"], 0) {
+                Err(_) if whole(&guard, record).unwrap_or(false) => (),
+                keys => replace(&guard, package_lock, keys)?,
+            }
         }
         again |= record["boot"] != boot;
         crate::deferred_runtime::contended("authority")?;

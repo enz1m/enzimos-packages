@@ -107,9 +107,10 @@ fn matches_entry(root: &File, path: &Path, attrs: &BTreeMap<&str, &str>) -> Resu
     Ok(valid && std::fs::symlink_metadata(&member).is_ok_and(|m| files::identity(&m) == initial))
 }
 
-fn damaged(root: &File, manifest: &str) -> Result<bool> {
+/// Whether a member below `usr` differs from the manifest: any of them, or only those in `named`.
+fn damaged(root: &File, manifest: &str, named: &[PathBuf]) -> Result<bool> {
     let mut defaults = BTreeMap::new();
-    let mut checked = false;
+    let mut checked = 0;
     for line in manifest.lines() {
         let mut words = line.split_ascii_whitespace();
         let Some(name) = words.next() else { continue };
@@ -133,7 +134,7 @@ fn damaged(root: &File, manifest: &str) -> Result<bool> {
             continue;
         };
         let path = decode(raw)?;
-        if !path.starts_with("usr") {
+        if !path.starts_with("usr") || !(named.is_empty() || named.contains(&path)) {
             continue;
         }
         require(
@@ -145,17 +146,17 @@ fn damaged(root: &File, manifest: &str) -> Result<bool> {
             if generated(&path) {
                 continue;
             }
-            checked = true;
+            checked += 1;
         }
         if !matches_entry(root, &path, &attrs)? {
             return Ok(true);
         }
     }
-    require(checked, "empty runtime manifest")?;
+    require(checked >= named.len().max(1), "empty runtime manifest")?;
     Ok(false)
 }
 
-fn package(root: &File, name: &str, version: &str) -> Result<bool> {
+fn package(root: &File, name: &str, version: &str, named: &[PathBuf]) -> Result<bool> {
     let path = format!("var/lib/pacman/local/{name}-{version}/mtree");
     let archive = files::open_relative(root, Path::new(&path))?;
     let meta = archive.metadata()?;
@@ -169,7 +170,33 @@ fn package(root: &File, name: &str, version: &str) -> Result<bool> {
         .take(max + 1)
         .read_to_string(&mut manifest)?;
     require(manifest.len() as u64 <= max, "runtime manifest too large")?;
-    damaged(root, &manifest)
+    damaged(root, &manifest, named)
+}
+
+/// Require the installed key files to be exactly those of their packages.
+pub(crate) fn keyrings() -> Result<()> {
+    let root = files::directory(Path::new("/"), Some(0))?;
+    let installed = inventory(&root)?;
+    for (name, members) in [
+        (
+            "archlinux-keyring",
+            ["archlinux.gpg", "archlinux-revoked"].as_slice(),
+        ),
+        ("enzimos-keyring", &["enzimos.gpg", "enzimos-trusted"]),
+    ] {
+        let version = installed
+            .get(name)
+            .ok_or_else(|| Error(format!("{name} is not installed")))?;
+        let members = members
+            .iter()
+            .map(|member| Path::new("usr/share/pacman/keyrings").join(member))
+            .collect::<Vec<_>>();
+        require(
+            !package(&root, name, version, &members)?,
+            "the installed package keys are damaged",
+        )?;
+    }
+    Ok(())
 }
 
 pub(crate) fn authority(root: &File) -> Result<()> {
@@ -224,7 +251,7 @@ fn inspect(root: &File) -> Result<Value> {
     for name in PACKAGES {
         match installed
             .get(name)
-            .map(|version| package(root, name, version))
+            .map(|version| package(root, name, version, &[]))
         {
             Some(Ok(true)) => failed.push(name),
             Some(Ok(false)) => (),
@@ -375,17 +402,17 @@ mod tests {
             &file,
             <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o644),
         )?;
-        assert!(damaged(&root, &manifest)?);
+        assert!(damaged(&root, &manifest, &[])?);
         std::os::unix::fs::symlink("a b", dir.path().join("usr/link"))?;
-        assert!(!damaged(&root, &manifest)?);
-        assert!(damaged(&root, &format!("{manifest}/"))?);
+        assert!(!damaged(&root, &manifest, &[])?);
+        assert!(damaged(&root, &format!("{manifest}/"), &[])?);
         for bytes in [b"ELG".as_slice(), b"", b"#!/bin/sh"] {
             std::fs::write(&file, bytes)?;
-            assert!(damaged(&root, &manifest)?);
+            assert!(damaged(&root, &manifest, &[])?);
         }
         std::fs::remove_file(file)?;
-        assert!(damaged(&root, &manifest)?);
-        assert!(damaged(&root, "./usr/file type=file").is_err());
+        assert!(damaged(&root, &manifest, &[])?);
+        assert!(damaged(&root, "./usr/file type=file", &[]).is_err());
         Ok(())
     }
 }
@@ -409,14 +436,17 @@ fn runtime_repair_metadata_is_part_of_integrity() -> Result<()> {
         m.mode() & 0o7777,
         json::sha256(b"same")
     );
-    assert!(!damaged(&root, &manifest)?);
+    assert!(!damaged(&root, &manifest, &[])?);
     for change in [
         format!("uid={}", m.uid() ^ 1),
         format!("gid={}", m.gid() ^ 1),
         "mode=755".into(),
         "mode=4755".into(),
     ] {
-        assert!(damaged(&root, &format!("{manifest} {change}"))?, "{change}");
+        assert!(
+            damaged(&root, &format!("{manifest} {change}"), &[])?,
+            "{change}"
+        );
     }
     Ok(())
 }

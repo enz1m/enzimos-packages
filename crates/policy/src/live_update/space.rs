@@ -37,10 +37,19 @@ pub(super) fn republishes(package: &str) -> bool {
     )
 }
 
+/// Space for a refreshed recovery environment. One that cannot be measured
+/// reserves nothing: it never stops an update.
 pub(super) fn recovery_reserve<'a>(
     esp: &Volume,
     packages: impl IntoIterator<Item = &'a str>,
-) -> Result<u64> {
+) -> u64 {
+    measured_recovery(esp, packages).unwrap_or_else(|error| {
+        super::housekeeping(Err(error));
+        0
+    })
+}
+
+fn measured_recovery<'a>(esp: &Volume, packages: impl IntoIterator<Item = &'a str>) -> Result<u64> {
     let mut scheduled = false;
     let mut installs_publisher = false;
     for name in packages {
@@ -103,7 +112,7 @@ pub(super) fn preflight(
     clean_uki_staging(&esp, lock)?;
     clean_recovery_staging(&esp, lock)?;
     let packages = enzimos_platform::json::array(&review["packages"])?;
-    let recovery = recovery_reserve(&esp, packages.iter().filter_map(|row| row["name"].as_str()))?;
+    let recovery = recovery_reserve(&esp, packages.iter().filter_map(|row| row["name"].as_str()));
     let stage = boot::Stage::build(guard.root_descriptor()?, true, &mut || lock.recheck())?;
     let core = required(
         stage.required_space(&esp)?,
@@ -111,7 +120,7 @@ pub(super) fn preflight(
         review["predicted"]["action"] == "restart",
     )?;
     if update_resources::available(&esp.directory)? < add(core, recovery)? {
-        retire_legacy(guard, lock)?;
+        super::housekeeping(retire_legacy(guard, lock));
         if update_resources::available(&esp.directory)? < add(core, recovery)? {
             room(
                 state,
@@ -185,7 +194,7 @@ pub(super) fn early_legacy_retention(
     let esp = Volume::observe()?;
     clean_uki_staging(&esp, lock)?;
     clean_recovery_staging(&esp, lock)?;
-    let reserve = recovery_reserve(&esp, packages.iter().filter_map(|row| row["name"].as_str()))?;
+    let reserve = recovery_reserve(&esp, packages.iter().filter_map(|row| row["name"].as_str()));
     // The precise admission check uses freshly built images. At this point
     // only the reviewed activation and installed recovery image are known.
     let boot_estimate = if review["predicted"]["action"] == "restart" {

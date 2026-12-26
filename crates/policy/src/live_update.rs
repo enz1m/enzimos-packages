@@ -194,16 +194,6 @@ fn receipt_owner_active(record: &Value) -> bool {
         if holds_lock(pid, dev, ino))
 }
 
-/// Remove the package lock a backup left when it was stopped, before anything at
-/// start-up needs the lock.
-///
-/// # Errors
-/// Returns busy while another operation runs, or an error if the lock cannot be removed.
-pub fn release_backup_lock() -> Result<()> {
-    let lock = operation::lock_for_live_publication()?;
-    crate::pacman_lock::PacmanLock::retire_backup(&lock)
-}
-
 /// Remove a package lock of our own whose holder is gone, and finish what it left: every
 /// holder also has the operation lock, which the caller has now.
 fn retire_interrupted_lock(lock: &files::Lock) -> Result<()> {
@@ -215,40 +205,38 @@ fn retire_interrupted_lock(lock: &files::Lock) -> Result<()> {
     crate::pacman_lock::PacmanLock::retire_reconcile(lock)
 }
 
+/// What an earlier operation left behind never stops the current one.
+fn housekeeping(result: Result<()>) {
+    if let Err(error) = result {
+        eprintln!("managed live update: an earlier leftover was kept: {error}");
+    }
+}
+
 pub(crate) fn external_writer_idle(lock: &files::Lock) -> Result<()> {
     if !enabled()? {
         return retire_interrupted_lock(lock);
     }
+    require(
+        !storage_runtime::live_preview(),
+        "this is unavailable in restore point previews",
+    )?;
     if let Some(state) = State::optional()? {
+        let current = state.read(CURRENT, LIMIT)?.filter(pending);
+        require(
+            !current.as_ref().is_some_and(receipt_owner_active),
+            operation::BUSY,
+        )?;
+        release_interrupted_lock(current.as_ref())?;
         if !restore::trial_running(&state)? {
-            restore::abandon_interrupted(&state, lock)?;
-            restore::idle(&state)?;
-        }
-        if !storage_runtime::live_preview() && !restore::trial_running(&state)? {
-            retention::resume_interrupted(&state, lock)?;
-        }
-        retention::idle(&state)?;
-        let current = state.read(CURRENT, LIMIT)?;
-        if let Some(record) = current.as_ref().filter(|r| pending(r)) {
-            require(!receipt_owner_active(record), operation::BUSY)?;
-            if resume::prewrite(record)
-                && !storage_runtime::live_preview()
-                && (component_prewrite(record) || !lock_present()?)
-                && !restore::trial_running(&state)?
-            {
-                reconcile_locked(lock)?;
-            } else {
-                return Err(Error(
-                    "unfinished managed live update requires review".into(),
-                ));
+            housekeeping(restore::abandon_interrupted(&state, lock));
+            housekeeping(retention::resume_interrupted(&state, lock));
+            if current.as_ref().is_some_and(resume::prewrite) {
+                housekeeping(reconcile_locked(lock).map(drop));
             }
         }
     }
     retire_interrupted_lock(lock)?;
-    require(
-        !lock_present()?,
-        "managed Pacman transaction is active or its lock requires review",
-    )
+    require(!lock_present()?, "another package manager is running")
 }
 
 pub(crate) fn component_failure(digest: &str) -> Result<&'static str> {
@@ -762,24 +750,34 @@ fn abandon_admission(t: &Transaction, state: &State, lock: &files::Lock) {
         {
             return Ok(());
         }
-        if r["bootable"] == true {
-            boot::restore_selector(&r, lock, true)?;
-        }
-        r["phase"] = value!("abandoned");
-        r["result"] = value!("failed-before-writes");
-        state.write(&format!("{}.json", field(&r, "id")?), &r)?;
-        state.write(CURRENT, &r)?;
-        if r["bootable"] != true {
-            let control = state_control()?;
-            if let Err(error) = retention::reclaim_orphans(state, &control, lock) {
-                eprintln!("managed live update: unfinished restore point kept: {error}");
-            }
-        }
-        Ok(())
+        abandon_prewrite(state, &mut r, lock)
     })();
     if let Err(error) = result {
         eprintln!("managed live update: the refused update still needs review: {error}");
     }
+}
+
+/// Close an update that stopped before Pacman wrote anything: the phase is stored
+/// before the first write, so only its boot selection has to be taken back.
+fn abandon_prewrite(state: &State, r: &mut Value, lock: &files::Lock) -> Result<()> {
+    if r["bootable"] == true {
+        let volume = crate::boot_volume::Volume::observe()?;
+        if r["publication"]["safe"] == boot::text(&volume, field(&r["boot"], "selector")?)? {
+            boot::restore_selector(r, lock, true)?;
+        }
+    }
+    r["phase"] = value!("abandoned");
+    r["result"] = value!("failed-before-writes");
+    state.write(&format!("{}.json", field(r, "id")?), r)?;
+    state.write(CURRENT, r)?;
+    // A capture or publication cut short leaves a snapshot or partial boot
+    // directory that no loader entry names. The next update retries this.
+    if r["bootable"] != true {
+        housekeeping(
+            state_control().and_then(|control| retention::reclaim_orphans(state, &control, lock)),
+        );
+    }
+    Ok(())
 }
 
 fn state_control() -> Result<String> {
@@ -797,12 +795,12 @@ fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
         RESTART_FIRST,
     )?;
     let control = field(&guard.configuration, "control_subvol")?.to_owned();
-    retention::resume(state, &control, lock)?;
+    housekeeping(retention::resume(state, &control, lock));
     let root = guard.root_descriptor()?;
     let binding = guard.backup_root_binding()?;
-    crate::update_apply_pending::entry()?;
     crate::signed_entry::enable::pending_entry()?;
-    let idle = crate::transition_idle::Snapshot::online()?;
+    install_update::settled(guard.control())?;
+    crate::authority_publish::consistent()?;
     let installed_bytes = t
         .add
         .iter()
@@ -891,7 +889,13 @@ fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
         .trim();
     crate::identity::uuid(nonce)?;
     let point = format!("pre-update-{timestamp}-{nonce}");
-    let before = state.read(CURRENT, LIMIT)?;
+    let mut before = state.read(CURRENT, LIMIT)?;
+    if let Some(earlier) = before
+        .as_mut()
+        .filter(|record| pending(record) && resume::prewrite(record))
+    {
+        abandon_prewrite(state, earlier, lock)?;
+    }
     require(
         !before.as_ref().is_some_and(pending),
         "unfinished managed live update requires review",
@@ -915,7 +919,7 @@ fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
         "packages":additions,"removals":removals,"log":log_identity()?,
         "control":{"device":state.dir.metadata()?.dev(),"inode":state.dir.metadata()?.ino()},
         "pending_activation":stored_action,"bootable":false});
-    cleanup::superseded_roots(state, &control, lock)?;
+    housekeeping(cleanup::superseded_roots(state, &control, lock));
     record["boot"] = boot::intent()?;
     let anchors = boot::live_intent(&record["boot"])?;
     let (members, images) = boot::initramfs_members(&record["boot"], &anchors)?;
@@ -950,7 +954,6 @@ fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
         "restore snapshot differs from the verified live root",
     )?;
     package_owner(t)?;
-    idle.recheck()?;
     guard.recheck()?;
     let captured_lock =
         files::open_relative(&saved, Path::new("var/lib/pacman/db.lck"))?.metadata()?;
@@ -967,7 +970,7 @@ fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
     record["phase"] = value!("snapshot-verified");
     state.write(CURRENT, &record)?;
     let esp = crate::boot_volume::Volume::observe()?;
-    let reserve = space::recovery_reserve(&esp, t.add.iter().map(|row| row.name.as_str()))?;
+    let reserve = space::recovery_reserve(&esp, t.add.iter().map(|row| row.name.as_str()));
     let stage = boot::Stage::build(&saved, true, &mut || lock.recheck())?;
     let (retired, reserve) = space::for_capture(
         state,
@@ -991,7 +994,6 @@ fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
     record["bootable"] = value!(true);
     state.write(CURRENT, &record)?;
     package_owner(t)?;
-    idle.recheck()?;
     guard.recheck()?;
     boot::select_safe(&record, lock)?;
     if boot_guard {
@@ -1526,14 +1528,14 @@ pub fn reconcile() -> Result<Value> {
 
 fn reconcile_locked(operation_lock: &files::Lock) -> Result<Value> {
     let guard = storage_runtime::Guard::observe()?;
-    release_interrupted_lock(&guard)?;
+    let state = State::open(false)?;
+    release_interrupted_lock(state.read(CURRENT, LIMIT)?.filter(pending).as_ref())?;
     // Own the normal Pacman lock while inspecting the previous transaction.
     // Creating it is nonblocking, so the opposite ordering cannot deadlock.
     let mut pacman_lock = crate::pacman_lock::PacmanLock::reconcile(operation_lock)?;
-    let state = State::open(false)?;
     let control = field(&guard.configuration, "control_subvol")?.to_owned();
-    retention::resume(&state, &control, operation_lock)?;
-    cleanup::superseded_roots(&state, &control, operation_lock)?;
+    housekeeping(retention::resume(&state, &control, operation_lock));
+    housekeeping(cleanup::superseded_roots(&state, &control, operation_lock));
     let Some(mut r) = state.read(CURRENT, LIMIT)?.filter(pending) else {
         pacman_lock.close()?;
         return status();
@@ -1571,79 +1573,29 @@ fn reconcile_locked(operation_lock: &files::Lock) -> Result<Value> {
         resume::prewrite(&r),
         "commit may have written packages; retain evidence for repair or restore",
     )?;
-    require(
-        guard.backup_root_binding()?["root"] == r["root"]
-            && inventory_digest(guard.root_descriptor()?)? == r["old_sha256"],
-        "running root or local inventory differs from the original intent",
-    )?;
-    let log = log_observation(&reconciliation_log(&r))?;
-    require(
-        log["started"] == false && log["changed"] == false,
-        "Pacman log contains transaction writes",
-    )?;
     guard.recheck()?;
     pacman_lock.recheck()?;
-    if r["bootable"] == true {
-        boot::restore_selector(&r, operation_lock, true)?;
-    }
-    r["phase"] = value!("abandoned");
-    r["result"] = value!("failed-before-writes");
-    state.write(&format!("{}.json", field(&r, "id")?), &r)?;
-    state.write(CURRENT, &r)?;
-    // A capture or publication cut short leaves a snapshot or partial boot
-    // directory that no loader entry names. The next update retries this.
-    if r["bootable"] != true
-        && let Err(error) = retention::reclaim_orphans(&state, &control, operation_lock)
-    {
-        eprintln!("managed live update: unfinished restore point kept: {error}");
-    }
+    abandon_prewrite(&state, &mut r, operation_lock)?;
     pacman_lock.close()?;
     status()
 }
 
-/// The Pacman lock of a transaction interrupted in an earlier boot. The
-/// record names the lock's inode in this root, and its owner cannot outlive
-/// that boot, so the lock is proven stale rather than merely old. Btrfs
-/// assigns device numbers per boot, so only the root identity and inode count.
-fn release_interrupted_lock(guard: &storage_runtime::Guard) -> Result<()> {
-    if !lock_present()? {
-        return Ok(());
-    }
-    let Some(state) = State::optional()? else {
+/// Remove the Pacman lock of a transaction that was killed in this boot: its record names
+/// the very lock, and its process no longer holds it. A restart removes every lock.
+fn release_interrupted_lock(record: Option<&Value>) -> Result<()> {
+    let Some(record) = record.filter(|record| !receipt_owner_active(record)) else {
         return Ok(());
     };
-    let Some(record) = state.read(CURRENT, LIMIT)? else {
-        return Ok(());
-    };
-    let held = fs::symlink_metadata(LOCK)?;
-    let previous_boot = crate::identity::uuid(field(&record, "boot_id")?)? != operation::boot_id()?;
-    // A terminal receipt outlives its lock. Check the change stamp as well
-    // as the inode so a later lock reusing that number is left alone.
-    if !pending(&record)
-        && !(record["phase"] == "applied"
-            && previous_boot
-            && record["root"] == guard.backup_root_binding()?["root"]
-            && record["lock"]["ctime"] == value!([held.ctime(), held.ctime_nsec()]))
-    {
-        return Ok(());
-    }
-    let interrupted = previous_boot
-        || (component_prewrite(&record)
-            && record["pid"].as_u64().is_some_and(|pid| {
-                pid > 1
-                    && fs::metadata(format!("/proc/{pid}"))
-                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-            }));
-    if interrupted
-        && record["root"]["uuid"] == guard.backup_root_binding()?["root"]["uuid"]
-        && record["lock"]["inode"] == held.ino()
-        && held.is_file()
-        && held.uid() == 0
-        && held.nlink() == 1
-        && held.len() == 0
-    {
-        fs::remove_file(LOCK)?;
-        files::directory(Path::new("/var/lib/pacman"), Some(0))?.sync_all()?;
+    if lock_present()? {
+        let held = fs::symlink_metadata(LOCK)?;
+        if record["boot_id"] == operation::boot_id()?
+            && record["lock"]
+                == value!({"device":held.dev(),"inode":held.ino(),
+                    "ctime":[held.ctime(),held.ctime_nsec()]})
+        {
+            fs::remove_file(LOCK)?;
+            files::directory(Path::new("/var/lib/pacman"), Some(0))?.sync_all()?;
+        }
     }
     Ok(())
 }
@@ -1813,14 +1765,6 @@ pub(crate) fn legacy_retention_ready(generations: &Value) -> Result<bool> {
     Ok(false)
 }
 
-/// Whether Settings can retry an interrupted legacy boot retirement.
-///
-/// # Errors
-/// Fails when the managed storage or its retirement registry cannot be read.
-pub fn adoption_retry_needed() -> Result<bool> {
-    Ok(enabled()? && !storage_runtime::live_preview() && adopt::boot_retirement_pending()?)
-}
-
 /// Coarse progress of a supervised apply, from [`status`].
 #[must_use]
 pub fn stage(status: &Value) -> Option<&'static str> {
@@ -1878,7 +1822,7 @@ pub fn reserve_recovery_publication(needed: u64) -> Result<Value> {
     )?;
     let lock = operation::lock()?;
     let guard = storage_runtime::Guard::observe()?;
-    let mut pacman_lock = crate::pacman_lock::PacmanLock::acquire()?;
+    let mut pacman_lock = crate::pacman_lock::PacmanLock::reconcile(&lock)?;
     let state = State::open(false)?;
     crate::recovery_bootstrap::protect_credentials()?;
     let esp = crate::boot_volume::Volume::observe()?;

@@ -51,7 +51,9 @@ pub fn try_lock() -> Result<Option<files::Lock>> {
     let lock = raw_lock()?;
     if let Some(lock) = &lock {
         crate::live_update::external_writer_idle(lock)?;
-        crate::update_apply_pending::entry()?;
+        if !crate::live_update::enabled()? {
+            crate::update_apply_pending::entry()?;
+        }
         crate::signed_entry::enable::pending_entry()?;
     }
     Ok(lock)
