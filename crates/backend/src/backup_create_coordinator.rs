@@ -362,7 +362,8 @@ fn execute_locked(
     )?;
     enzimos_policy::identity::sha(snapshot)?;
     // Keep every original proof alive until the terminal result has been checked.
-    let result = publication.summary()?;
+    let mut result = publication.summary()?;
+    result["folders_left_out"] = value!(inventory.left_out());
     if let Some(destination) = &retained_destination {
         destination.recheck()?;
     }
@@ -445,7 +446,8 @@ fn execute_share_locked(
         "original terminal full snapshot ID required",
     )?;
     enzimos_policy::identity::sha(snapshot)?;
-    let result = publication.summary()?;
+    let mut result = publication.summary()?;
+    result["folders_left_out"] = value!(inventory.left_out());
     json::canonical(&result)?;
     Ok(result)
 }
