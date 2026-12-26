@@ -54,15 +54,46 @@ pub const DATA_MOUNTS: &[&str] = &[
     "/var/lib/libvirt/images",
     "/var/lib/machines",
     "/var/lib/docker",
+    "/var/lib/containerd",
     "/var/lib/containers",
 ];
+
+/// System folders that must stay part of the root file system. Every other
+/// mount or nested subvolume can be left out of a backup.
+const SYSTEM: &[&str] = &[
+    "/bin",
+    "/boot",
+    "/etc",
+    "/lib",
+    "/lib64",
+    "/sbin",
+    "/usr",
+    "/var/lib/enzimos",
+    "/var/lib/flatpak",
+    "/var/lib/pacman",
+];
+pub(crate) fn system_folder(path: &str) -> bool {
+    matches!(path, "/" | "/var" | "/var/lib")
+        || SYSTEM
+            .iter()
+            .any(|parent| path == *parent || path.starts_with(&format!("{parent}/")))
+}
+/// A data folder this version does not know, set up by another installer version.
+fn other_data_mount(path: &str) -> bool {
+    (path == "/srv" || path.starts_with("/srv/") || path.starts_with("/var/"))
+        && path.len() < 4096
+        && !path.chars().any(char::is_control)
+        && !path[1..].split('/').any(|p| matches!(p, "" | "." | ".."))
+        && !system_folder(path)
+        && !path.starts_with(operation::CONTROL)
+}
 
 /// The configured data subvolumes as (mount point, subvolume) pairs. Older
 /// installations have none.
 ///
 /// # Errors
 ///
-/// Fails on an unknown mount point or an unsafe subvolume name.
+/// Fails on an unsafe mount point or an unsafe subvolume name.
 pub fn data_subvolumes(v: &Value) -> Result<Vec<(&str, &str)>> {
     let Some(map) = v.get("data_subvols") else {
         return Ok(Vec::new());
@@ -73,8 +104,8 @@ pub fn data_subvolumes(v: &Value) -> Result<Vec<(&str, &str)>> {
     let mut rows = Vec::with_capacity(map.len());
     for (target, name) in map {
         require(
-            DATA_MOUNTS.contains(&target.as_str()),
-            "unknown data subvolume mount point",
+            DATA_MOUNTS.contains(&target.as_str()) || other_data_mount(target),
+            "unsafe data subvolume mount point",
         )?;
         let name = name
             .as_str()
@@ -180,7 +211,15 @@ mod tests {
     }
 
     #[test]
-    fn data_subvolumes_are_optional_known_and_independent() {
+    fn restore_point_previews_mount_every_data_folder() {
+        let script = include_str!(
+            "../../../packaging/rust/root/usr/lib/enzimos-live-update/live-preview-initrd"
+        );
+        assert!(script.contains(&format!("            {})\n", DATA_MOUNTS.join("|"))));
+    }
+
+    #[test]
+    fn data_subvolumes_are_optional_safe_and_independent() {
         let mut v = base();
         validate(&v).unwrap();
         assert!(data_subvolumes(&v).unwrap().is_empty());
@@ -191,8 +230,12 @@ mod tests {
         assert!(validate(&v).is_err());
         v["data_subvols"] = json!({"/var/tmp":"enzimos-home"});
         assert!(validate(&v).is_err());
-        v["data_subvols"] = json!({"/srv":"enzimos-srv"});
-        assert!(validate(&v).is_err());
+        v["data_subvols"] = json!({"/var/lib/later":"enzimos-later"});
+        validate(&v).unwrap();
+        for target in ["/etc", "/var/lib", "/var/lib/pacman/local", "/var/../usr"] {
+            v["data_subvols"] = json!({target:"enzimos-other"});
+            assert!(validate(&v).is_err(), "{target}");
+        }
         v["data_subvols"] = json!({"/var/tmp":"../escape"});
         assert!(validate(&v).is_err());
     }

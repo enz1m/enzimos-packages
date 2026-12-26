@@ -33,7 +33,7 @@ if [[ -r /sysroot/etc/fstab ]]; then
                     mount -t btrfs -o "$fs_mntops" "$device" /sysroot/var/lib/enzimos-control || true
                 fi
                 ;;
-            /var/tmp|/var/cache|/var/log|/var/lib/libvirt/images|/var/lib/machines|/var/lib/docker|/var/lib/containers)
+            /var/tmp|/var/cache|/var/log|/var/lib/libvirt/images|/var/lib/machines|/var/lib/docker|/var/lib/containerd|/var/lib/containers)
                 # Data subvolumes are never captured in a restore point; mount them as they are.
                 if [[ $fs_vfstype == btrfs && -d /sysroot$fs_file && ! -L /sysroot$fs_file ]]; then
                     mount -t btrfs -o "$fs_mntops" "$device" "/sysroot$fs_file" || true
