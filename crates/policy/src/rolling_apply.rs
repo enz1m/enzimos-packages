@@ -556,12 +556,14 @@ pub(crate) fn run_worker_with_keyring(
     {
         return Err(Error("job-plan-changed".into()));
     }
-    if !output.status.success()
-        || String::from_utf8_lossy(&output.stderr)
-            .lines()
-            .any(|line| line.starts_with("error:"))
-    {
+    if !output.status.success() {
         return Err(Error(process::refusal(command[0], &output)));
+    }
+    // Like Pacman, report a failed package script and go on.
+    for line in String::from_utf8_lossy(&output.stderr).lines() {
+        if line.starts_with("error:") {
+            eprintln!("package script: {line}");
+        }
     }
     Ok(output.stdout)
 }

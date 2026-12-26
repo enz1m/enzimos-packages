@@ -446,5 +446,5 @@ int _alpm_live_finish(alpm_handle_t *handle, int success)
 		return 0;
 	}
 	trans->live_entered = 0;
-	return gate(trans, success && !trans->live_error ? "complete" : "uncertain");
+	return gate(trans, success ? "complete" : "uncertain");
 }

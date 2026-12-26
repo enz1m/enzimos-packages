@@ -28,33 +28,12 @@ index 9386959c..426c81ef 100644
 +			continue;
 +		}
 +
-@@ -660,2 +670,7 @@ int _alpm_hook_run(alpm_handle_t *handle, alpm_hook_when_t when)
--			if(_alpm_hook_run_hook(handle, hook) != 0 && hook->abort_on_fail) {
--				ret = -1;
-+			if(_alpm_hook_run_hook(handle, hook) != 0) {
-+				if(handle->trans->live_entered) {
-+					handle->trans->live_error = 1;
-+				}
-+				if(hook->abort_on_fail || handle->trans->live_entered) {
-+					ret = -1;
-+				}
 diff --git a/lib/libalpm/meson.build b/lib/libalpm/meson.build
 index c2c605f9..ec7d0446 100644
 --- a/lib/libalpm/meson.build
 +++ b/lib/libalpm/meson.build
 @@ -32,0 +33 @@ libalpm_sources = files('''
 +  enzimos_live.h enzimos_live.c
-diff --git a/lib/libalpm/remove.c b/lib/libalpm/remove.c
-index 1ae7ab1d..17c528c1 100644
---- a/lib/libalpm/remove.c
-+++ b/lib/libalpm/remove.c
-@@ -717,2 +717,4 @@ int _alpm_remove_single_package(alpm_handle_t *handle,
--		/* TODO check returned errors if any */
--		remove_package_files(handle, oldpkg, newpkg, targ_count, pkg_count);
-+		int result = remove_package_files(handle, oldpkg, newpkg, targ_count, pkg_count);
-+		if(handle->trans->live_entered && result != 0) {
-+			handle->trans->live_error = 1;
-+		}
 diff --git a/lib/libalpm/sync.c b/lib/libalpm/sync.c
 index c8db3b15..19c7fb84 100644
 --- a/lib/libalpm/sync.c
@@ -106,19 +85,13 @@ index a545a032..07f313da 100644
 +			_alpm_live_finish(handle, 0);
 @@ -224,0 +238 @@ int SYMEXPORT alpm_trans_commit(alpm_handle_t *handle, alpm_list_t **data)
 +			_alpm_live_finish(handle, 0);
-@@ -238 +252,3 @@ int SYMEXPORT alpm_trans_commit(alpm_handle_t *handle, alpm_list_t **data)
--			_alpm_hook_run(handle, ALPM_HOOK_POST_TRANSACTION);
-+			if(_alpm_hook_run(handle, ALPM_HOOK_POST_TRANSACTION) != 0) {
-+				trans->live_error = 1;
-+			}
-@@ -241,0 +258,6 @@ int SYMEXPORT alpm_trans_commit(alpm_handle_t *handle, alpm_list_t **data)
-+	if(trans->live_entered) {
-+		int failed = trans->live_error || trans->state == STATE_INTERRUPTED;
-+		if(_alpm_live_finish(handle, !failed) != 0 || failed) {
-+			RET_ERR(handle, ALPM_ERR_TRANS_HOOK_FAILED, -1);
-+		}
+@@ -241,0 +256,5 @@ int SYMEXPORT alpm_trans_commit(alpm_handle_t *handle, alpm_list_t **data)
++	if(trans->live_entered
++			&& _alpm_live_finish(handle, trans->state != STATE_INTERRUPTED) != 0) {
++		RET_ERR(handle, ALPM_ERR_TRANS_HOOK_FAILED, -1);
 +	}
-@@ -302,0 +325,7 @@ void _alpm_trans_free(alpm_trans_t *trans)
++
+@@ -302,0 +322,7 @@ void _alpm_trans_free(alpm_trans_t *trans)
 +	_alpm_live_free(trans->live_pins);
 +	if(trans->live_gatefd >= 0) {
 +		close(trans->live_gatefd);
@@ -126,21 +99,6 @@ index a545a032..07f313da 100644
 +	if(trans->live_input) {
 +		fclose(trans->live_input);
 +	}
-@@ -337 +366 @@ static int grep(const char *fn, const char *needle)
--int _alpm_runscriptlet(alpm_handle_t *handle, const char *filepath,
-+static int runscriptlet(alpm_handle_t *handle, const char *filepath,
-@@ -426,0 +456,11 @@ cleanup:
-+int _alpm_runscriptlet(alpm_handle_t *handle, const char *filepath,
-+		const char *script, const char *ver, const char *oldver, int is_archive)
-+{
-+	int result = runscriptlet(handle, filepath, script, ver, oldver, is_archive);
-+
-+	if(handle->trans->live_entered && result != 0) {
-+		handle->trans->live_error = 1;
-+	}
-+	return result;
-+}
-+
 diff --git a/lib/libalpm/trans.h b/lib/libalpm/trans.h
 index 5f110907..51225d94 100644
 --- a/lib/libalpm/trans.h
@@ -148,7 +106,7 @@ index 5f110907..51225d94 100644
 @@ -25,0 +26,2 @@
 +#include <stdio.h>
 +
-@@ -45,0 +48,8 @@ typedef struct _alpm_trans_t {
+@@ -45,0 +48,7 @@ typedef struct _alpm_trans_t {
 +	alpm_list_t *live_pins;
 +	FILE *live_input;
 +	char live_review[65];
@@ -156,7 +114,6 @@ index 5f110907..51225d94 100644
 +	int live_full_upgrade;
 +	int live_gatefd;
 +	int live_entered;
-+	int live_error;
 diff --git a/scripts/pacman-key.sh.in b/scripts/pacman-key.sh.in
 --- a/scripts/pacman-key.sh.in
 +++ b/scripts/pacman-key.sh.in
