@@ -129,16 +129,6 @@ fn observe_selector(volume: &Volume) -> Result<Value> {
     }
     let selector = if uefi { LOADER } else { LIMINE };
     let bios = &texts[LIMINE];
-    let recovery =
-        crate::recovery_journal::Journal::open(crate::recovery_journal::Kind::Images, false)?;
-    require(
-        !recovery.records.is_empty(),
-        "a published recovery image is required",
-    )?;
-    for image in recovery.records.values() {
-        crate::recovery_image::verify_published(image)?;
-    }
-    recovery.unchanged()?;
     Ok(value!({"uuid":volume.uuid,"uefi":uefi,"selector":selector,
         "before":if uefi {loader_default::effective(&texts[LOADER])?} else {bios.clone()},
         "bios_before":bios,"options":options}))

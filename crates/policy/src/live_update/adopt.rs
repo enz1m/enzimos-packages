@@ -77,8 +77,6 @@ fn classify(error: &Error) -> Reason {
         Reason::Wait("busy")
     } else if text == super::install_update::UNSETTLED {
         Reason::Wait("install-update")
-    } else if text.contains("recovery image") {
-        Reason::Wait("recovery-image")
     } else if text.contains("Limine") {
         Reason::Hold("boot-loader")
     } else if text == crate::rolling_boot::DEFAULT_MISMATCH {
@@ -120,9 +118,8 @@ fn eligible(guard: &storage_runtime::Guard) -> Result<std::result::Result<(), (R
         return Ok(Err((Reason::Wait("package-manager-busy"), Value::Null)));
     }
     let checks = (|| {
-        crate::update_apply_pending::entry()?;
         crate::signed_entry::enable::pending_entry()?;
-        crate::transition_idle::Snapshot::online()?;
+        super::install_update::settled(guard.control())?;
         boot::intent()
     })();
     if let Err(error) = checks {
@@ -176,17 +173,6 @@ pub(crate) fn finish_legacy_retirements(
         lock.recheck()?;
         authorize()
     })
-}
-
-pub(super) fn boot_retirement_pending() -> Result<bool> {
-    let guard = storage_runtime::Guard::observe()?;
-    let records = crate::control_registry::read(
-        &guard,
-        "boot-retirements",
-        crate::retirement_journal::MAX_RECORDS,
-        crate::retirement_journal::validate,
-    )?;
-    Ok(records.values().any(|row| row["phase"] != "complete"))
 }
 
 fn retain_legacy(guard: &storage_runtime::Guard, lock: &files::Lock) {
@@ -279,27 +265,15 @@ fn adopt_inner(authorized: bool, authorize: &mut dyn FnMut() -> Result<()>) -> R
     let state = State::open(true)?;
     let fresh = !super::enabled()?;
     if authorized || fresh {
-        if let Err(error) = finish_legacy_retirements(&guard, &lock, authorize) {
-            if fresh {
-                return deferred(
-                    &state,
-                    Reason::Hold("previous-update-unfinished"),
-                    value!(enzimos_platform::diagnostic::bounded(&error.0)),
-                );
-            }
-            return Err(error);
-        }
+        super::housekeeping(finish_legacy_retirements(&guard, &lock, authorize));
+        authorize()?;
     }
     if done["state"] == "complete" && !fresh {
         return Ok(done);
     }
     if fresh {
-        if authorized && let Err(error) = discard_interrupted(&lock) {
-            return deferred(
-                &state,
-                Reason::Hold("previous-update-unfinished"),
-                value!(enzimos_platform::diagnostic::bounded(&error.0)),
-            );
+        if authorized {
+            super::housekeeping(discard_interrupted(&lock));
         }
         if let Err((reason, detail)) = eligible(&guard)? {
             return deferred(&state, reason, detail);
@@ -338,7 +312,6 @@ fn adopt_inner(authorized: bool, authorize: &mut dyn FnMut() -> Result<()>) -> R
     }
     // From here the installation uses live updates. A missing first point
     // only means the next update saves the first one.
-    release_own_stale_lock(&state, &guard)?;
     let mut pacman_lock = match crate::pacman_lock::PacmanLock::acquire() {
         Ok(held) => held,
         Err(error) => {
@@ -350,14 +323,6 @@ fn adopt_inner(authorized: bool, authorize: &mut dyn FnMut() -> Result<()>) -> R
             );
         }
     };
-    // Name the lock this attempt owns before anything else can be cut short.
-    let held = std::fs::symlink_metadata(super::LOCK)?;
-    record(
-        &state,
-        &value!({"schema":1,"state":"capturing","boot_id":operation::boot_id()?,
-            "utc_seconds":clock()?,"root":guard.backup_root_binding()?["root"],
-            "lock":{"device":held.dev(),"inode":held.ino()}}),
-    )?;
     let result = (|| {
         if let Some(previous) = state.read(CURRENT, LIMIT)?.filter(pending) {
             require(
@@ -418,50 +383,18 @@ pub fn close_interrupted_switch() -> Result<Value> {
     let Some(state) = State::optional()? else {
         return Ok(value!({"schema":1,"closed":false}));
     };
-    let held = lock_present()?;
-    release_own_stale_lock(&state, &guard)?;
     let boot = operation::boot_id()?;
-    let mut closed = held && !lock_present()?;
+    let mut closed = false;
     if let Some(previous) = state.read(CURRENT, LIMIT)?.filter(|row| {
         pending(row) && row["reason"] == "before-live-updates" && row["boot_id"] != boot
     }) {
-        let mut pacman_lock = crate::pacman_lock::PacmanLock::acquire()?;
+        let mut pacman_lock = crate::pacman_lock::PacmanLock::reconcile(&lock)?;
         let result = abandon(&state, previous, &guard, &lock);
         pacman_lock.close()?;
         result?;
         closed = true;
     }
     Ok(value!({"schema":1,"closed":closed}))
-}
-
-/// A first capture cut short in an earlier boot leaves the Pacman lock it
-/// created. Its recorded inode proves the owner, which cannot outlive that boot.
-/// Btrfs assigns subvolume device numbers per boot, so the owner is matched by
-/// the root's identity and the lock's inode within it.
-fn release_own_stale_lock(state: &State, guard: &storage_runtime::Guard) -> Result<()> {
-    if !lock_present()? {
-        return Ok(());
-    }
-    let boot_id = operation::boot_id()?;
-    let root = guard.backup_root_binding()?["root"]["uuid"].clone();
-    let owners = [
-        state
-            .read(ADOPTION, 65536)?
-            .filter(|row| row["state"] == "capturing"),
-        state
-            .read(CURRENT, LIMIT)?
-            .filter(|row| pending(row) && row["reason"] == "before-live-updates"),
-    ];
-    let held = std::fs::symlink_metadata(super::LOCK)?;
-    let ours = owners.iter().flatten().any(|owner| {
-        owner["boot_id"] != boot_id
-            && owner["root"]["uuid"] == root
-            && owner["lock"]["inode"] == held.ino()
-    });
-    if ours && held.is_file() && held.uid() == 0 && held.nlink() == 1 && held.len() == 0 {
-        std::fs::remove_file(super::LOCK)?;
-    }
-    Ok(())
 }
 
 /// Close an interrupted first capture. It never changed the default entry or
@@ -501,12 +434,11 @@ fn capture(state: &State, guard: &storage_runtime::Guard, lock: &files::Lock) ->
         RESTART_FIRST,
     )?;
     let control = field(&guard.configuration, "control_subvol")?.to_owned();
-    retention::resume(state, &control, lock)?;
+    super::housekeeping(retention::resume(state, &control, lock));
     let root = guard.root_descriptor()?;
     let binding = guard.backup_root_binding()?;
-    crate::update_apply_pending::entry()?;
     crate::signed_entry::enable::pending_entry()?;
-    let idle = crate::transition_idle::Snapshot::online()?;
+    super::install_update::settled(guard.control())?;
     super::require_layout(guard, 0)?;
     let live = inventory(root)?;
     let held = std::fs::symlink_metadata(super::LOCK)?;
@@ -526,7 +458,7 @@ fn capture(state: &State, guard: &storage_runtime::Guard, lock: &files::Lock) ->
         "log":log_identity()?,
         "control":{"device":state.dir.metadata()?.dev(),"inode":state.dir.metadata()?.ino()},
         "pending_activation":0,"affected":0,"bootable":false});
-    cleanup::superseded_roots(state, &control, lock)?;
+    super::housekeeping(cleanup::superseded_roots(state, &control, lock));
     record["boot"] = boot::intent()?;
     if retention::make_room(state, &control, lock, 0)? {
         record["boot"] = boot::intent()?;
@@ -547,7 +479,6 @@ fn capture(state: &State, guard: &storage_runtime::Guard, lock: &files::Lock) ->
         mount_identity::id(saved.as_fd(), true)? == mount_identity::id(state.dir.as_fd(), true)?,
         "restore snapshot left control storage",
     )?;
-    idle.recheck()?;
     guard.recheck()?;
     let captured_lock =
         files::open_relative(&saved, Path::new("var/lib/pacman/db.lck"))?.metadata()?;

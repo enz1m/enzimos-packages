@@ -518,6 +518,7 @@ impl Check {
             source != Source::Tuf,
             "Pacman update source is not configured",
         )?;
+        crate::authority_publish::consistent()?;
         let local = database()?;
         let epoch = files::identity(&local.metadata()?);
         let installed = inventory()?;

@@ -2,7 +2,7 @@
 [Unit]
 Description=Close an interrupted switch to live updates
 DefaultDependencies=no
-After=local-fs.target
+After=local-fs.target systemd-tmpfiles-setup.service
 Before=basic.target
 ConditionPathExists=/etc/enzimos/storage.json
 

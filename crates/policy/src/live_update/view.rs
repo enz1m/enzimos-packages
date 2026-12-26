@@ -223,10 +223,6 @@ pub(super) fn settings() -> Result<Value> {
         // Waiting for, or refused, the switch from the staged updater.
         return Ok(value!({"schema":1,"mode":"switching","adoption":super::adoption()?}));
     }
-    if super::adoption_retry_needed()? {
-        return Ok(value!({"schema":1,"mode":"switching",
-            "adoption":{"state":"deferred","reason":"previous-update-unfinished"}}));
-    }
     let args = kernel_args();
     let preview = kernel_arguments::values(&args, "enzimos.live-preview").contains(&"1");
     let status = super::status()?;
@@ -244,7 +240,7 @@ pub(super) fn settings() -> Result<Value> {
             .to_str()
             .and_then(|name| name.strip_suffix(".json"))
             .filter(|id| id.starts_with("pre-update-"))
-            && let Some(mut record) = state.read(&format!("{id}.json"), LIMIT)?
+            && let Ok(Some(mut record)) = state.read(&format!("{id}.json"), LIMIT)
             && record["id"] == id
         {
             if super::retention::optional_directory(&state.dir, id)?.is_none() {

@@ -158,7 +158,6 @@ fn check_with(allow_metered: bool) -> Result<Value> {
         "managed live qualification requires the rolling check source",
     )?;
     let state = State::open(true)?;
-    super::restore::idle(&state)?;
     let repairs = super::runtime_repair::observe()?;
     let check = rolling_update::Check::live(repairs)?;
     let metered = check.review["status"] == "available"
@@ -189,7 +188,7 @@ fn check_with(allow_metered: bool) -> Result<Value> {
                 state.write(REVIEW, &review)?;
                 return Err(error);
             }
-            Err(error) => return Err(error),
+            Err(error) => eprintln!("managed live update: boot space not measured: {error}"),
         }
     }
     state.write(REVIEW, &review)?;
@@ -546,7 +545,7 @@ fn apply_reviewed(expected: &str) -> Result<Value> {
             review["inventory_sha256"] == json::sha256(rolling_update::inventory()?.as_bytes()),
             "stale live package inventory",
         )?;
-        super::space::early_legacy_retention(&guard, &lock, &review)?;
+        super::housekeeping(super::space::early_legacy_retention(&guard, &lock, &review));
     }
     let workspace = tempfile::Builder::new()
         .prefix("enzimos-live-review-")

@@ -1651,11 +1651,16 @@ pub fn apply(
         let _own = crate::boot_backend_references::OwnUpdate::enter(request)?;
         crate::generation_retention::before_update_locked(lock, authorize);
     }
-    let snapshot = match Snapshot::online() {
-        Ok(snapshot) => snapshot,
-        Err(error) => return failed_before_publication(id, &error),
+    // The other transition journals only concern EFI generations.
+    let observed = if management == Management::Depthcharge {
+        Guard::observe().map(|guard| (guard, None))
+    } else {
+        Snapshot::online().and_then(|snapshot| Ok((Guard::observe()?, Some(snapshot))))
     };
-    let guard = &snapshot.guard;
+    let (guard, snapshot) = match &observed {
+        Ok((guard, snapshot)) => (guard, snapshot),
+        Err(error) => return failed_before_publication(id, error),
+    };
     // Only a completed stage can reach publication. It adds entries without
     // rebinding the original root, so the original entry stays available.
     if management == Management::Depthcharge {
@@ -1692,7 +1697,10 @@ pub fn apply(
     };
     authorize()?;
     lock.recheck()?;
-    snapshot.recheck()?;
+    guard.recheck()?;
+    if let Some(snapshot) = snapshot {
+        snapshot.recheck()?;
+    }
     require(
         json::sha256(rolling_update::inventory()?.as_bytes()) == check.review["inventory_sha256"],
         "installed inventory changed while downloading the rolling transaction",

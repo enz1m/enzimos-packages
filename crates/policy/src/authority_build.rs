@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 const MAX: usize = 8 * 1024 * 1024;
+pub(crate) const KEYRINGS: &str = "/usr/share/pacman/keyrings";
 struct Input {
     file: File,
     path: PathBuf,
@@ -418,6 +419,45 @@ pub fn build(current: &Path, keyring: &Path, work: &Path, owner: u32) -> Result<
     };
     result.recheck()?;
     Ok(result)
+}
+
+/// Trust the packagers approved by `keyrings` and the enzimOS release key, nobody else.
+pub(crate) fn shipped(keyrings: &Path, work: &Path) -> Result<Prepared> {
+    let own = Path::new(KEYRINGS);
+    let trust = files::read(&own.join("enzimos-trusted"), 256, Some(0), true)?;
+    let key = std::str::from_utf8(&trust)
+        .ok()
+        .and_then(|line| line.trim_end().strip_suffix(":5:"))
+        .ok_or_else(|| Error("enzimOS release key trust differs".into()))?;
+    authority::fingerprint(key)?;
+    files::create_directory(work, 0o700, 0)?;
+    let base = work.join("release");
+    files::create_directory(&base, 0o700, 0)?;
+    for (name, body, mode) in [
+        ("gpg.conf", authority::CONFIG.as_bytes(), 0o644),
+        ("approved.trust", b"".as_slice(), 0o600),
+        ("pubring.gpg", b"".as_slice(), 0o600),
+    ] {
+        files::atomic(&base.join(name), body, mode, Some(0), false)?;
+    }
+    let ring = files::read(&own.join("enzimos.gpg"), MAX, Some(0), true)?;
+    import(&base, &ring)?;
+    let listed = gpg(
+        &base,
+        &["--with-colons", "--fingerprint", "--list-keys"],
+        &[],
+    )?;
+    require(
+        authority::fingerprints(text(&listed)?)?.contains(key),
+        "enzimOS release key differs from its trust record",
+    )?;
+    gpg(&base, &["--import-ownertrust"], &trust)?;
+    let built = build(&base, keyrings, &work.join("build"), 0)?;
+    require(
+        built.local == [key],
+        "only the enzimOS release key may join the Arch packagers",
+    )?;
+    Ok(built)
 }
 
 #[cfg(test)]

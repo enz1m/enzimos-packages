@@ -440,13 +440,11 @@ impl Native {
                     enzimos_policy::live_update::managed()?,
                     "operation-unavailable",
                 )?;
-                self.check_recovery_idle()?;
-                drop(enzimos_policy::operation::lock()?);
                 value!({"mode":"managed"})
             }
             "live-update-apply" => {
-                self.check_recovery_idle()?;
                 if enzimos_policy::boot_management::depthcharge()? {
+                    self.check_recovery_idle()?;
                     let lock = enzimos_policy::operation::lock()?;
                     let review = enzimos_policy::rolling_apply::review_for_job(&lock)?;
                     require(
@@ -457,7 +455,6 @@ impl Native {
                     self.recheck()?;
                     return Ok(review);
                 }
-                drop(enzimos_policy::operation::lock()?);
                 enzimos_policy::live_update::reviewed(enzimos_platform::json::string(
                     &selection["review_sha256"],
                 )?)?
@@ -504,8 +501,7 @@ impl Native {
             }
             "live-adopt" => {
                 require(
-                    !enzimos_policy::live_update::managed()?
-                        || enzimos_policy::live_update::adoption_retry_needed()?,
+                    !enzimos_policy::live_update::managed()?,
                     "operation-unavailable",
                 )?;
                 drop(enzimos_policy::operation::lock()?);
@@ -554,13 +550,6 @@ impl Provider for Native {
             Ok(false) => (),
         }
         match enzimos_policy::live_update::managed() {
-            Ok(true)
-                if enzimos_policy::live_update::adoption_retry_needed()
-                    .is_ok_and(|pending| pending) =>
-            {
-                value!({"schema":1,"provider":"managed","query":"live-updates",
-                    "operations":["live-adopt"]})
-            }
             Ok(true) => {
                 value!({"schema":1,"provider":"managed","query":"live-updates",
                     "operations":["live-update-check","live-update-apply","live-restore-try",

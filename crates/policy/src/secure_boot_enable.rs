@@ -87,16 +87,10 @@ pub(crate) fn pending_entry() -> Result<()> {
     record(&value)?;
     if value["phase"] == "prepared" {
         // The enabling process is gone (it holds this lock for its whole run).
-        // A preparation left for a week that never rewrote a boot entry is
-        // abandoned instead of refusing every operation forever; its staged
-        // images stay until an explicit `secure-boot abandon` or a new enable.
-        let age = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |now| {
-                now.as_secs() as i64 - attempt.metadata().map_or(i64::MAX, |m| m.mtime())
-            });
-        let abandoned = stale(age)
-            && (|| {
+        // A preparation that never rewrote a boot entry is abandoned instead of
+        // refusing every operation; its staged images stay until an explicit
+        // `secure-boot abandon` or a new enable.
+        let abandoned = (|| {
                 let volume = Volume::observe()?;
                 before_no_return(&value, secure_boot::configured()?, &entry_texts(&volume)?)?;
                 secure_boot::abandon_record(
@@ -126,12 +120,6 @@ pub(crate) fn pending_entry() -> Result<()> {
             == value["certificate_sha256"],
         "completed enablement owner certificate changed",
     )
-}
-/// A prepared enablement older than this (seconds) is abandoned automatically
-/// when it is still before its point of no return.
-const STALE: i64 = 7 * 86400;
-fn stale(age: i64) -> bool {
-    age >= STALE
 }
 /// The `.conf` boot entries exactly as enablement fingerprints them.
 fn entry_texts(volume: &Volume) -> Result<BTreeMap<String, String>> {
