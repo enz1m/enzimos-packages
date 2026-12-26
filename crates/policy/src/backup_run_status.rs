@@ -36,6 +36,20 @@ pub fn read() -> Value {
     .unwrap_or_else(|| value!({}))
 }
 
+/// The recorded status of backups to the drive `uuid`. A completed backup keeps
+/// its busy code only while a program still holds the connected drive.
+#[must_use]
+pub(crate) fn observed(uuid: &str) -> Value {
+    let mut status = read();
+    if status["state"] == "ok"
+        && status["code"] == crate::backup_destination_attach::BUSY
+        && !crate::backup_review_mount::in_use(uuid)
+    {
+        status["code"] = Value::Null;
+    }
+    status
+}
+
 /// The next document after a run ended in `state` (pure, for tests).
 #[must_use]
 pub(crate) fn next(previous: &Value, state: &str, code: Option<&str>, at: u64) -> Value {

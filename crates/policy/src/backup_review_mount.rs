@@ -59,6 +59,13 @@ fn absent(uuid: &str) -> Result<bool> {
         Err(e) => Err(e.into()),
     }
 }
+/// Whether the kernel still has the connected drive `uuid` open.
+pub(crate) fn in_use(uuid: &str) -> bool {
+    // A disconnected drive leaves its device link dangling.
+    !absent(uuid).unwrap_or(true)
+        && std::fs::read_dir(Path::new("/sys/fs/btrfs").join(uuid).join("devices"))
+            .is_ok_and(|mut devices| devices.any(|d| d.is_ok_and(|d| d.path().exists())))
+}
 /// How long an unmounted drive may take to close.
 pub(crate) const CLOSE_LIMIT: Duration = Duration::from_secs(5);
 /// Shorter wait for a drive an earlier run left in use; it can be shared.
