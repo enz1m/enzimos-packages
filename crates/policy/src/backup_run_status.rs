@@ -14,6 +14,7 @@ use std::path::Path;
 const NAME: &str = "backup-run-status.json";
 pub(crate) const REMOTE_COPY: &str = "backup-remote-copy-status.json";
 const LIMIT: usize = 4096;
+const RUN_LIMIT: usize = 64 * 1024;
 
 fn now() -> u64 {
     std::time::SystemTime::now()
@@ -26,13 +27,13 @@ fn now() -> u64 {
 pub fn read() -> Value {
     files::read_optional(
         &Path::new(operation::CONTROL).join(NAME),
-        LIMIT,
+        RUN_LIMIT,
         Some(0),
         true,
     )
     .ok()
     .flatten()
-    .and_then(|bytes| json::decode(&bytes, LIMIT).ok())
+    .and_then(|bytes| json::decode(&bytes, RUN_LIMIT).ok())
     .unwrap_or_else(|| value!({}))
 }
 
@@ -72,29 +73,53 @@ pub(crate) fn next(previous: &Value, state: &str, code: Option<&str>, at: u64) -
 ///
 /// # Errors
 /// Fails when the control directory cannot be written.
-pub(crate) fn record(state: &str, code: Option<&str>) -> Result<()> {
-    let document = next(&read(), state, code, now());
+fn record(state: &str, code: Option<&str>, summary: &Value) -> Result<()> {
+    let previous = read();
+    let mut document = next(&previous, state, code, now());
+    let source = if state == "ok" { summary } else { &previous };
+    document["folders_left_out"] = source["folders_left_out"].clone();
+    document["more_left_out"] = source["more_left_out"].clone();
+    // Keep the run outcome readable even for an unusually large inventory.
+    if let Some(paths) = document["folders_left_out"].as_array_mut() {
+        let mut budget = RUN_LIMIT / 2;
+        let count = paths.len();
+        paths.retain(|path| {
+            let size = path.as_str().map_or(0, str::len) * 6 + 3;
+            if size > budget {
+                return false;
+            }
+            budget -= size;
+            true
+        });
+        if paths.len() < count {
+            document["more_left_out"] = value!(true);
+        }
+    }
     files::atomic_bounded(
         &Path::new(operation::CONTROL).join(NAME),
         &json::canonical(&document)?,
         0o600,
         Some(0),
         true,
-        LIMIT,
+        RUN_LIMIT,
     )
 }
 
 /// Record how a backup run ended: `ok`, `waiting-for-drive` when the drive
 /// was not connected, otherwise `failed` with the error as its code.
 pub fn record_outcome(error: Option<&str>) {
-    let _ = record(outcome(error), error);
+    let _ = record(outcome(error), error, &Value::Null);
 }
 
 /// Record a completed backup. When another program still held the drive after
 /// the backup was written and unmounted, the code says so; the state stays `ok`.
 pub fn record_created(summary: &Value) {
     let busy = summary["destination_busy"] == true;
-    let _ = record("ok", busy.then_some(crate::backup_destination_attach::BUSY));
+    let _ = record(
+        "ok",
+        busy.then_some(crate::backup_destination_attach::BUSY),
+        summary,
+    );
 }
 
 /// The run state of a run that ended with `error`, or succeeded without one.
