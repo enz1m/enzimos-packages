@@ -270,9 +270,16 @@ pub(crate) fn recover_locked(lock: &files::Lock, package_lock: &mut PacmanLock) 
         // ones. One that cannot be read only fails this attempt.
         Err(error) => {
             let directory = files::directory(&journals(), Some(0))?;
+            let mut damaged = false;
             for name in files::directory_names(&directory, 256)? {
-                files::read(&journals().join(name), 2 * 1024 * 1024, Some(0), true)?;
+                let path = journals().join(name);
+                let bytes = files::read(&path, 2 * 1024 * 1024, Some(0), true)?;
+                let id = path.file_stem().unwrap_or_default().to_string_lossy();
+                damaged |= json::decode(&bytes, 2 * 1024 * 1024)
+                    .and_then(|record| authority_record::validate(&record, &id))
+                    .is_err();
             }
+            require(damaged, &error.0)?;
             guard.recheck()?;
             replace(&guard, package_lock, Err(error))?;
             files::remove_tree(guard.control(), "authority-refresh".as_ref(), 4096)?;

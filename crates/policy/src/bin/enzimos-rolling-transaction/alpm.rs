@@ -99,6 +99,7 @@ unsafe extern "C" {
     pub(super) fn alpm_trans_get_remove(handle: *mut Handle) -> *mut List;
     pub(super) fn alpm_trans_commit(handle: *mut Handle, diagnostics: *mut *mut List) -> c_int;
     pub(super) fn alpm_trans_release(handle: *mut Handle) -> c_int;
+    pub(super) fn alpm_pkg_get_filename(pkg: *mut Pkg) -> *const c_char;
     pub(super) fn alpm_pkg_get_db(pkg: *mut Pkg) -> *mut Db;
     pub(super) fn alpm_pkg_get_name(pkg: *mut Pkg) -> *const c_char;
     pub(super) fn alpm_pkg_vercmp(left: *const c_char, right: *const c_char) -> c_int;

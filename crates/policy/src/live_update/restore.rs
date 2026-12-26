@@ -249,6 +249,7 @@ pub(super) fn prepare_clone(
     replace_unconfirmed(&state, &top, &intent, lock)?;
     let interrupted = state.read(super::CURRENT, LIMIT)?.filter(super::pending);
     let clone = format!("restored-{}", files::random_hex(12)?);
+    // The restored system confirms with its own release, which may still compare the inventory.
     let mut receipt = value!({"schema":1,"id":clone,"source":id,"created_boot":operation::boot_id()?,
         "phase":"intent","original":configuration["root_subvol"],"boot":intent,"inventory":point["old_sha256"],"interrupted":interrupted.as_ref().map(json::fingerprint).transpose()?});
     state.write(RECEIPT, &receipt)?;
@@ -312,6 +313,17 @@ pub(super) fn prepare_clone(
     Ok(value!({"restore":clone,"source":id,"trial":result}))
 }
 
+/// Keep the restored version that replaced an interrupted update.
+pub(super) fn keep_after_interruption() -> Result<()> {
+    let state = State::open(true)?;
+    match state.read(RECEIPT, LIMIT)? {
+        Some(record) if !record["interrupted"].is_null() && trial_running(&state)? => {
+            confirm(field(&record, "id")?).map(drop)
+        }
+        _ => Ok(()),
+    }
+}
+
 pub(super) fn confirm(id: &str) -> Result<Value> {
     operation::root_only()?;
     require(super::enabled()?, "managed live update mode disabled")?;
@@ -337,7 +349,6 @@ pub(super) fn confirm(id: &str) -> Result<Value> {
         !readonly
             && observed == record["root"]
             && guard.configuration["root_subvol"] == id
-            && inventory_digest(root)? == record["inventory"]
             && kernel_arguments::values(command, "enzimos.live-restored").contains(&id),
         "running root is not the verified restore clone",
     )?;
@@ -349,27 +360,11 @@ pub(super) fn confirm(id: &str) -> Result<Value> {
     guard.recheck()?;
     lock.recheck()?;
     pacman_lock.recheck()?;
-    let transaction = state.read(super::CURRENT, LIMIT)?;
-    let interrupted = transaction.as_ref().filter(|row| super::pending(row));
-    let interrupted_hash = interrupted
-        .map(json::fingerprint)
-        .transpose()?
-        .map_or(Value::Null, |v| value!(v));
-    let already_recorded = transaction.as_ref().is_some_and(|row| {
-        row["phase"] == "restored"
-            && row["restored_as"] == id
-            && row["interrupted_sha256"] == record["interrupted"]
-    });
-    require(
-        interrupted_hash == record["interrupted"] || already_recorded,
-        "interrupted package receipt changed after restore authorization",
-    )?;
     boot::promote_clone(&record, flavor, &lock)?;
-    if let Some(mut transaction) = interrupted.cloned() {
+    if let Some(mut transaction) = state.read(super::CURRENT, LIMIT)?.filter(super::pending) {
         transaction["phase"] = value!("restored");
         transaction["result"] = value!("failed-restored");
         transaction["restored_as"] = value!(id);
-        transaction["interrupted_sha256"] = interrupted_hash;
         state.write(
             &format!("{}.json", field(&transaction, "id")?),
             &transaction,

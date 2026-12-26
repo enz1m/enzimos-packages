@@ -485,9 +485,9 @@ impl Check {
     pub(crate) fn observe() -> Result<Self> {
         if crate::boot_management::depthcharge()? {
             let repairs = crate::live_update::runtime_repair::observe()?;
-            return Self::live(repairs);
+            return Self::live(repairs, None);
         }
-        Self::prepare(true, true, Value::Null)
+        Self::prepare(true, true, Value::Null, None)
     }
 
     /// Resolve the update and, on boards that apply offline, fetch its archives.
@@ -505,14 +505,20 @@ impl Check {
     }
 
     pub(crate) fn ai_component(installing: bool) -> Result<Self> {
-        Self::prepare(installing, false, Value::Null)
+        Self::prepare(installing, false, Value::Null, None)
     }
 
-    pub(crate) fn live(repairs: Value) -> Result<Self> {
-        Self::prepare(true, true, repairs)
+    /// Resolve a full update that also repeats every package of the interrupted `retry`.
+    pub(crate) fn live(repairs: Value, retry: Option<&Value>) -> Result<Self> {
+        Self::prepare(true, true, repairs, retry)
     }
 
-    fn prepare(refresh_sync: bool, rolling: bool, repairs: Value) -> Result<Self> {
+    fn prepare(
+        refresh_sync: bool,
+        rolling: bool,
+        repairs: Value,
+        retry: Option<&Value>,
+    ) -> Result<Self> {
         let source = source()?;
         require(
             source != Source::Tuf,
@@ -572,6 +578,13 @@ impl Check {
                 "runtime repository and boot management disagree",
             )?;
             this.review["runtime_board"] = value!(board);
+        }
+        if let Some(retry) = retry {
+            this.review["retry"] = retry["id"].clone();
+            this.review["retry_packages"] = json::array(&retry["packages"])?
+                .iter()
+                .map(|row| row["name"].clone())
+                .collect();
         }
         if refresh_sync {
             sync_result(this.run(&["-Sy"]))?;
@@ -651,12 +664,13 @@ impl Check {
 
     fn resolve_rolling(&mut self, installed: &str) -> Result<()> {
         let binding = self.db.join("resolve.json");
-        let expected = if self.review["runtime_repair"].is_array() {
-            fs::write(&binding, json::canonical(&self.review)?)?;
-            binding.as_path()
-        } else {
-            Path::new("/dev/null")
-        };
+        let expected =
+            if self.review["runtime_repair"].is_array() || self.review["retry"].is_string() {
+                fs::write(&binding, json::canonical(&self.review)?)?;
+                binding.as_path()
+            } else {
+                Path::new("/dev/null")
+            };
         let output = self.transaction("resolve", Path::new(CACHE), expected)?;
         match output.status.code() {
             Some(0) => {

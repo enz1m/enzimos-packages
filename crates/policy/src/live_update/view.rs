@@ -41,7 +41,11 @@ fn review(state: &State, records: &[Value]) -> Result<Value> {
     let Some(review) = state.read("review.json", LIMIT)? else {
         return Ok(Value::Null);
     };
-    if !super::runtime_repair::current(&review) {
+    // An interrupted update needs its own check first.
+    let unfinished = state.read(CURRENT, LIMIT)?.filter(super::interrupted);
+    if !super::runtime_repair::current(&review)
+        || unfinished.is_some_and(|record| review["retry"] != record["id"])
+    {
         return Ok(Value::Null);
     }
     let digest = json::sha256(&json::canonical(&review)?);
@@ -301,7 +305,6 @@ pub(super) fn settings() -> Result<Value> {
             "id":restore.as_ref().map(|r| r["id"].clone()),"source":restore.as_ref().map(|r| r["source"].clone())})),
         "repair":match status["result"].as_str() {
             Some("boot-publication-failed") => value!("boot-files"),
-            Some("failed-hook-changed-root") => value!("hook-changed-root"),
             _ => Value::Null,
         },
         "activation":activation(&records, &boot_id),

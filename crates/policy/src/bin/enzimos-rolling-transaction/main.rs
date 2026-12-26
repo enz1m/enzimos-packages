@@ -390,6 +390,9 @@ fn run() -> Result<ExitCode> {
     // Private service umasks otherwise prevent Pacman's configured download user from traversing its output directory.
     unsafe { libc::umask(0o022) };
     let configuration = fs::read_to_string(conf)?;
+    if live_review.is_some() {
+        enzimos_policy::live_update::detach_running_view()?;
+    }
     let session = Session::setup(
         &configuration,
         db,
@@ -429,7 +432,10 @@ fn run() -> Result<ExitCode> {
         session.check(alpm_sync_sysupgrade(handle, 0))?;
         let repairs = if !migration && expected != "/dev/null" {
             let review = json::decode(&fs::read(expected)?, MAX)?;
-            runtime_repair::prepare(&session, &review)?
+            let repairs = runtime_repair::prepare(&session, &review)?;
+            let cache = live_review.map(|_| std::path::Path::new(cache));
+            runtime_repair::repeat(&session, &review, cache)?;
+            repairs
         } else {
             Vec::new()
         };

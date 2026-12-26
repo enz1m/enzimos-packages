@@ -25,7 +25,10 @@ impl Read for Pread<'_> {
     }
 }
 /// Visit the payload entries of a verified package without extracting them.
-pub(crate) fn visit(
+///
+/// # Errors
+/// Refuses an unreadable or changing archive and unsafe member paths.
+pub fn visit(
     file: &File,
     mut observe: impl FnMut(&str, &mut tar::Entry<'_, std::io::Take<Box<dyn Read + '_>>>) -> Result<()>,
 ) -> Result<()> {

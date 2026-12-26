@@ -16,6 +16,4 @@ CPUWeight=10
 RestartForceExitStatus=75
 RestartSec=30s
 TimeoutStartSec=30min
-ProtectHome=yes
-PrivateTmp=yes
 NoNewPrivileges=yes

@@ -2,6 +2,11 @@
 use super::{Session, ai_component, alpm::*, alpm_text, c_string};
 use enzimos_platform::{Error, Result, json, require};
 use serde_json::Value;
+use std::{
+    collections::HashSet,
+    fs::{self, File},
+    path::Path,
+};
 
 fn runtime(name: &str) -> bool {
     matches!(name, "enzimos-desktop-runtime" | "enzimos-native-runtime")
@@ -83,6 +88,59 @@ pub(super) fn prepare(session: &Session, review: &Value) -> Result<Vec<Candidate
         }
     }
     Ok(installed)
+}
+
+/// Add every package of an interrupted update again, also at the installed version. When
+/// committing, they may replace files that no installed package lists. Reinstall Pacman
+/// when none of them is available, since only a complete transaction ends the update.
+pub(super) fn repeat(session: &Session, review: &Value, cache: Option<&Path>) -> Result<()> {
+    let handle = session.0.as_ptr();
+    let mut listed = HashSet::new();
+    let mut added = false;
+    let Some(names) = review["retry_packages"].as_array() else {
+        return Ok(());
+    };
+    if cache.is_some() {
+        for entry in fs::read_dir("/var/lib/pacman/local")? {
+            if let Ok(files) = fs::read_to_string(entry?.path().join("files")) {
+                listed.extend(files.lines().map(str::to_owned));
+            }
+        }
+    }
+    for name in names.iter().chain([&Value::from("pacman")]) {
+        if added && name == "pacman" && !names.contains(name) {
+            break;
+        }
+        let key = c_string(json::string(name)?)?;
+        // SAFETY: All package and database pointers belong to the live session.
+        let archive = unsafe {
+            let candidate = ai_component::sync_package(handle, &key, &|_| true)?;
+            if candidate.is_null() {
+                continue;
+            }
+            session.check(alpm_add_pkg(handle, candidate))?;
+            added = true;
+            alpm_text(alpm_pkg_get_filename(candidate))?
+        };
+        let Some(cache) = cache else { continue };
+        enzimos_policy::package_archive::visit(&File::open(cache.join(archive))?, |path, _| {
+            if listed.contains(path) || Path::new("/").join(path).symlink_metadata().is_err() {
+                return Ok(());
+            }
+            let mut pattern = String::new();
+            for c in path.chars() {
+                if "\\*?[]!".contains(c) {
+                    pattern.push('\\');
+                }
+                pattern.push(c);
+            }
+            // SAFETY: The live handle copies the pattern.
+            session.check(unsafe {
+                alpm_option_add_overwrite_file(handle, c_string(&pattern)?.as_ptr())
+            })
+        })?;
+    }
+    Ok(())
 }
 
 pub(super) fn action(installed: &[Candidate], plan: &Value) -> Result<&'static str> {

@@ -282,8 +282,8 @@ pub(super) fn observed(
     paths.extend(installed_paths(live, &inventory(live)?, names)?);
     if boot_guard {
         for tree in GENERATED_TREES {
-            let old = super::tree_listing(saved, tree, &BTreeSet::new())?;
-            let new = super::tree_listing(live, tree, &BTreeSet::new())?;
+            let old = super::tree_listing(saved, tree)?;
+            let new = super::tree_listing(live, tree)?;
             for (path, entry) in old.iter().chain(&new) {
                 if entry.0 & libc::S_IFMT != libc::S_IFDIR && old.get(path) != new.get(path) {
                     paths.insert(format!("{tree}/{path}"));
