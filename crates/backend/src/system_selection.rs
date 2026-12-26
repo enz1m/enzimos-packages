@@ -114,6 +114,7 @@ pub(crate) fn validate(schema: u64, v: &Value) -> Result<()> {
                 match schema {
                     20 => "id export uid",
                     21 => "id grant_sha256",
+                    29 if v.get("source").is_some() => "id snapshot path source",
                     _ => "id snapshot path",
                 },
             )?;
@@ -128,6 +129,7 @@ pub(crate) fn validate(schema: u64, v: &Value) -> Result<()> {
                     21 => sha(&v["grant_sha256"]),
                     _ => {
                         sha(&v["snapshot"])
+                            && v.get("source").is_none_or(sha)
                             && v["path"].as_str().is_some_and(|path| {
                                 enzimos_platform::home_path::selected(path).is_ok()
                             })
@@ -260,6 +262,20 @@ pub(crate) fn validate(schema: u64, v: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_file_restore_accepts_an_earlier_source() {
+        let mut selection = serde_json::json!({
+            "id": "restore", "snapshot": "a".repeat(64),
+            "path": "/backup-source/home/test/report", "source": "b".repeat(64)
+        });
+        assert!(validate(29, &selection).is_ok());
+        assert!(validate(19, &selection).is_err());
+        selection["source"] = serde_json::Value::Null;
+        assert!(validate(29, &selection).is_err());
+        selection.as_object_mut().unwrap().remove("source");
+        assert!(validate(29, &selection).is_ok());
+    }
 
     #[test]
     fn live_restore_selections_name_only_dated_points() {

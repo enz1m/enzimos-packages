@@ -105,7 +105,12 @@ impl Selection {
     fn open(selection: &Value, uid: u32) -> Result<Self> {
         operation::root_only()?;
         crate::namespaces::initial()?;
-        json::fields(selection, "id snapshot path")?;
+        if let Some(token) = selection.get("source") {
+            json::fields(selection, "id snapshot path source")?;
+            crate::identity::sha(json::string(token)?)?;
+        } else {
+            json::fields(selection, "id snapshot path")?;
+        }
         let account = accounts::lookup_uid(uid)?;
         require(
             uid >= 1000
@@ -255,9 +260,14 @@ fn look(guard: &Guard, selection: &Value, uid: u32) -> Result<Value> {
     let selected = Selection::open(selection, uid)?;
     let lock = operation::lock_wait(LOCK_WAIT)?;
     clear(guard, &lock);
-    let mut item = restore_source::read(guard, &lock, &selected.source, &|| Ok(()), |query| {
-        selected.list(SelectiveTask::Item, query)
-    })?;
+    let mut item = restore_source::read(
+        guard,
+        &lock,
+        selection["source"].as_str().map(|token| (uid, token)),
+        &selected.source,
+        &|| Ok(()),
+        |query| selected.list(SelectiveTask::Item, query),
+    )?;
     item.path.clone_from(&selected.path);
     if item.folder {
         // Only a full listing knows the size; the restore makes one first.
@@ -422,65 +432,72 @@ fn attempt(
         authorize()?;
         watch.tick()
     };
-    let result = restore_source::read(guard, &lock, &selected.source, &tick, |query| {
-        let mut item = selected.list(SelectiveTask::Listing, query)?;
-        item.path.clone_from(&selected.path);
-        watch.total.set((item.bytes, item.entries));
-        let stage = format!(".enzimos-restore-{}", files::random_hex(16)?);
-        let (reader, writer) = data_pipe()?;
-        *watch.pipe.borrow_mut() = Some(reader.try_clone()?);
-        let mut helper = selected.start(&item, &stage, Some(reader))?;
-        let place = place(&mut helper)?;
-        record(guard, uid, json::string(&place["folder"])?, &stage)?;
-        helper.tell("go")?;
-        *watch.helper.borrow_mut() = Some(helper);
-        watch.moved.set(Instant::now());
-        progress("transferring")?;
-        let sent = query(SelectiveTask::Dump, Stdout::Pipe(writer));
-        *watch.pipe.borrow_mut() = None;
-        if let Err(error) = sent {
-            // The helper may have ended first, for example on a full disk.
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !(watch.cut_short.get() || watch.failed.get()) && Instant::now() < deadline {
-                watch.check()?;
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            return Err(error);
-        }
-        progress("finishing")?;
-        let deadline = Instant::now() + SETTLE;
-        while !watch.unpacked.get() {
-            watch.check()?;
-            require(!watch.cut_short.get(), unpack::DAMAGED)?;
-            require(Instant::now() < deadline, unpack::WRITE_FAILED)?;
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        authorize()?;
-        let mut helper = watch.helper.borrow_mut();
-        let helper = helper
-            .as_mut()
-            .ok_or_else(|| Error(restore_helper::LOST.into()))?;
-        *committed = true;
-        helper.tell("commit")?;
-        let done = match helper.reply(Duration::from_secs(600)) {
-            Ok(done) => done,
-            // The helper says itself that the item didn't get its name.
-            Err(error) if error.0 != restore_helper::LOST => {
-                *committed = false;
+    let result = restore_source::read(
+        guard,
+        &lock,
+        selection["source"].as_str().map(|token| (uid, token)),
+        &selected.source,
+        &tick,
+        |query| {
+            let mut item = selected.list(SelectiveTask::Listing, query)?;
+            item.path.clone_from(&selected.path);
+            watch.total.set((item.bytes, item.entries));
+            let stage = format!(".enzimos-restore-{}", files::random_hex(16)?);
+            let (reader, writer) = data_pipe()?;
+            *watch.pipe.borrow_mut() = Some(reader.try_clone()?);
+            let mut helper = selected.start(&item, &stage, Some(reader))?;
+            let place = place(&mut helper)?;
+            record(guard, uid, json::string(&place["folder"])?, &stage)?;
+            helper.tell("go")?;
+            *watch.helper.borrow_mut() = Some(helper);
+            watch.moved.set(Instant::now());
+            progress("transferring")?;
+            let sent = query(SelectiveTask::Dump, Stdout::Pipe(writer));
+            *watch.pipe.borrow_mut() = None;
+            if let Err(error) = sent {
+                // The helper may have ended first, for example on a full disk.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !(watch.cut_short.get() || watch.failed.get()) && Instant::now() < deadline {
+                    watch.check()?;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
                 return Err(error);
             }
-            Err(error) => return Err(error),
-        };
-        let name = done
-            .as_ref()
-            .and_then(|done| done["done"].as_str())
-            .ok_or_else(|| Error(restore_helper::LOST.into()))?;
-        Ok(
-            value!({"status":"restored","folder":place["folder"],"name":name,
+            progress("finishing")?;
+            let deadline = Instant::now() + SETTLE;
+            while !watch.unpacked.get() {
+                watch.check()?;
+                require(!watch.cut_short.get(), unpack::DAMAGED)?;
+                require(Instant::now() < deadline, unpack::WRITE_FAILED)?;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            authorize()?;
+            let mut helper = watch.helper.borrow_mut();
+            let helper = helper
+                .as_mut()
+                .ok_or_else(|| Error(restore_helper::LOST.into()))?;
+            *committed = true;
+            helper.tell("commit")?;
+            let done = match helper.reply(Duration::from_secs(600)) {
+                Ok(done) => done,
+                // The helper says itself that the item didn't get its name.
+                Err(error) if error.0 != restore_helper::LOST => {
+                    *committed = false;
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            };
+            let name = done
+                .as_ref()
+                .and_then(|done| done["done"].as_str())
+                .ok_or_else(|| Error(restore_helper::LOST.into()))?;
+            Ok(
+                value!({"status":"restored","folder":place["folder"],"name":name,
             "original":home_path::encode(&selected.folder),
             "bytes":item.bytes,"entries":item.entries}),
-        )
-    });
+            )
+        },
+    );
     let tidy = watch.helper.into_inner().is_none_or(Helper::finish);
     if tidy {
         forget(guard);
