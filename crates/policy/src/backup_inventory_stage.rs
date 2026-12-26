@@ -455,6 +455,7 @@ fn inventory_scope(
         "authority_restore":"current control/keyring state must be preserved; never replay from backup",
         "native_package_capture":"libalpm transaction lock plus coordinator operation lock",
         "application_consistency":"sequential crash-consistent datasets, not atomic app or user Flatpak transactions",
+        "folders_left_out":capture.left_out(),
         "shared_system_flatpak_excluded":capture.shared_flatpak()?,
         "system_flatpak_capture":evidence["receipt"]["flatpak_capture"],"sqlite_exports":sqlite,
         "inactive_swap_excluded":true,"backup_worker_activation_restored":false,

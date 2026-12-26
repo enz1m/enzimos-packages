@@ -182,6 +182,9 @@ impl<'s, 'cfg, 'g> Released<'s, 'cfg, 'g> {
     pub(crate) fn lock(&self) -> &'s files::Lock {
         self.lock
     }
+    pub(crate) fn left_out(&self) -> &[String] {
+        self.inventory.left_out()
+    }
     pub(crate) fn shared_flatpak(&self) -> Result<bool> {
         self.inventory.shared_flatpak()
     }

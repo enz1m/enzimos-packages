@@ -28,13 +28,61 @@ const EXCLUDED: &[&str] = &[
 fn beneath(path: &str, parent: &str) -> bool {
     path == parent || path.starts_with(&format!("{parent}/"))
 }
-fn persistent_mounts(rows: Vec<mountinfo::Row>) -> Vec<mountinfo::Row> {
+fn persistent_mounts(rows: Vec<mountinfo::Row>, left_out: &[String]) -> Vec<mountinfo::Row> {
     // These runtime trees are excluded from the archive. New service sandboxes,
     // device mounts and desktop sockets below them cannot change captured data.
     // Keep their top-level mounts and every persistent mount identity unchanged.
     rows.into_iter()
-        .filter(|row| !crate::backup_source_layout::runtime_mount(&row.target))
+        .filter(|row| {
+            !crate::backup_source_layout::runtime_mount(&row.target)
+                && !left_out
+                    .iter()
+                    .any(|p| row.target != *p && beneath(&row.target, p))
+        })
         .collect()
+}
+/// The absolute path of a nested subvolume that no dataset or known exclusion
+/// covers. A snapshot never contains it, so the backup leaves it out.
+fn unknown_nested(
+    path: &str,
+    physical: &str,
+    source: &Dataset,
+    all: &[Dataset],
+) -> Result<Option<String>> {
+    if path == physical {
+        return Ok(None);
+    }
+    let relative = path
+        .strip_prefix(&format!("{physical}/"))
+        .ok_or_else(|| enzimos_platform::Error("nested source inventory escaped dataset".into()))?;
+    let absolute = format!("{}/{}", source.path.trim_end_matches('/'), relative);
+    let known = all
+        .iter()
+        .any(|s| s.path != "/" && s.path != source.path && beneath(&absolute, &s.path))
+        || EXCLUDED.iter().any(|p| beneath(relative, p));
+    if known {
+        return Ok(None);
+    }
+    require(
+        !crate::storage::system_folder(&absolute),
+        "nested subvolume in a system folder refused",
+    )?;
+    Ok(Some(absolute))
+}
+/// The outermost folders, without those below a known data folder.
+fn outermost(mut paths: Vec<String>) -> Vec<String> {
+    paths.sort();
+    let mut result: Vec<String> = Vec::new();
+    for path in paths {
+        if !crate::storage::DATA_MOUNTS
+            .iter()
+            .any(|p| beneath(&path, p))
+            && !result.iter().any(|p| beneath(&path, p))
+        {
+            result.push(path);
+        }
+    }
+    result
 }
 fn qualify_nested(body: &str, physical: &str, source: &Dataset, all: &[Dataset]) -> Result<Value> {
     let mut rows = parse_inventory(body)?;
@@ -48,20 +96,7 @@ fn qualify_nested(body: &str, physical: &str, source: &Dataset, all: &[Dataset])
     // recursive descendants while never treating a sibling/prefix alias as data.
     rows.retain(|path, _| beneath(path, physical));
     for path in rows.keys() {
-        if path == physical {
-            continue;
-        }
-        let relative = path.strip_prefix(&format!("{physical}/")).ok_or_else(|| {
-            enzimos_platform::Error("nested source inventory escaped dataset".into())
-        })?;
-        let absolute = format!("{}/{}", source.path.trim_end_matches('/'), relative);
-        let separately_captured = all
-            .iter()
-            .any(|s| s.path != "/" && s.path != source.path && beneath(&absolute, &s.path));
-        require(
-            separately_captured || EXCLUDED.iter().any(|p| beneath(relative, p)),
-            "unconfigured nested backup subvolume refused",
-        )?;
+        unknown_nested(path, physical, source, all)?;
     }
     Ok(json!(rows))
 }
@@ -90,7 +125,14 @@ fn shared_flatpak(rows: &[mountinfo::Row]) -> Result<bool> {
     Ok(true)
 }
 
-fn qualify_mounts(rows: &[mountinfo::Row], datasets: &[Dataset], filesystem: &str) -> Result<()> {
+/// Refuse mounts that would change the captured system, and return the mounted
+/// folders the backup leaves out.
+fn qualify_mounts(
+    rows: &[mountinfo::Row],
+    datasets: &[Dataset],
+    filesystem: &str,
+) -> Result<Vec<String>> {
+    let mut left_out = Vec::new();
     let shared = shared_flatpak(rows)?;
     for row in rows {
         if shared && row.target == "/var/lib/flatpak" {
@@ -129,9 +171,15 @@ fn qualify_mounts(rows: &[mountinfo::Row], datasets: &[Dataset], filesystem: &st
             .iter()
             .chain(crate::storage::DATA_MOUNTS)
             .any(|p| beneath(&row.target, p));
-        require(known, "unconfigured persistent backup mount refused")?;
+        if !known {
+            require(
+                !crate::storage::system_folder(&row.target),
+                "mount in a system folder refused",
+            )?;
+            left_out.push(row.target.clone());
+        }
     }
-    Ok(())
+    Ok(left_out)
 }
 /// Whether `path` is a Snapper snapshot of the source at `parent`
 /// (`<parent>/.snapshots/<number>/snapshot`). Snapper timeline and cleanup and
@@ -217,6 +265,7 @@ pub struct Inventory<'a, 'g> {
     mounts: Vec<mountinfo::Row>,
     nested: Mutex<Vec<Value>>,
     reviewed: BTreeSet<String>,
+    left_out: Vec<String>,
 }
 impl<'a, 'g> Inventory<'a, 'g> {
     /// Observe the source inventory.
@@ -244,7 +293,7 @@ impl<'a, 'g> Inventory<'a, 'g> {
             )?;
         }
         let mounts = storage_runtime::rows()?;
-        qualify_mounts(
+        let mut left_out = qualify_mounts(
             &mounts,
             &datasets,
             enzimos_platform::json::string(&guard.configuration["filesystem_uuid"])?,
@@ -255,14 +304,21 @@ impl<'a, 'g> Inventory<'a, 'g> {
             .iter()
             .map(Source::filesystem_path)
             .collect::<Vec<_>>();
+        for ((rows, parent), dataset) in full.iter().zip(&physical).zip(&datasets) {
+            for path in rows.as_object().into_iter().flat_map(|rows| rows.keys()) {
+                left_out.extend(unknown_nested(path, parent, dataset, &datasets)?);
+            }
+        }
+        let left_out = outermost(left_out);
         let this = Self {
             configuration,
             guard,
             sources,
             vendor,
-            mounts: persistent_mounts(mounts),
+            mounts: persistent_mounts(mounts, &left_out),
             nested: Mutex::new(stable(&full, &physical)?),
             reviewed: subvolume_uuids(&full),
+            left_out,
         };
         this.recheck()?;
         Ok(this)
@@ -310,7 +366,7 @@ impl<'a, 'g> Inventory<'a, 'g> {
         self.vendor.recheck()?;
         let datasets = self.configuration.datasets()?;
         require(
-            persistent_mounts(storage_runtime::rows()?) == self.mounts
+            persistent_mounts(storage_runtime::rows()?, &self.left_out) == self.mounts
                 && stable(
                     &Self::sample(&self.sources, &datasets, &self.vendor)?,
                     &self.physical(),
@@ -320,7 +376,7 @@ impl<'a, 'g> Inventory<'a, 'g> {
         self.configuration.recheck()?;
         self.guard.recheck()?;
         require(
-            persistent_mounts(storage_runtime::rows()?) == self.mounts,
+            persistent_mounts(storage_runtime::rows()?, &self.left_out) == self.mounts,
             "backup mounts changed during source inventory",
         )
     }
@@ -350,7 +406,7 @@ impl<'a, 'g> Inventory<'a, 'g> {
             "created snapshot is not from an original inventory source actor",
         )?;
         require(
-            persistent_mounts(storage_runtime::rows()?) == self.mounts,
+            persistent_mounts(storage_runtime::rows()?, &self.left_out) == self.mounts,
             "backup mounts changed during snapshot creation",
         )?;
         let datasets = self.configuration.datasets()?;
@@ -370,7 +426,7 @@ impl<'a, 'g> Inventory<'a, 'g> {
         self.guard.recheck()?;
         self.vendor.recheck()?;
         require(
-            persistent_mounts(storage_runtime::rows()?) == self.mounts,
+            persistent_mounts(storage_runtime::rows()?, &self.left_out) == self.mounts,
             "backup mount closure changed",
         )?;
         drop(original);
@@ -386,6 +442,11 @@ impl<'a, 'g> Inventory<'a, 'g> {
             "review requires original source configuration and storage actors",
         )?;
         self.recheck()
+    }
+    /// Mounted folders and nested subvolumes that this backup does not contain
+    /// and no list of data folders names.
+    pub fn left_out(&self) -> &[String] {
+        &self.left_out
     }
     pub(crate) fn shared_flatpak(&self) -> Result<bool> {
         shared_flatpak(&self.mounts)
@@ -430,6 +491,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_unknown_data_folder_is_left_out_and_named() {
+        let mounts = |target: &str| {
+            mountinfo::parse(&format!(
+                "8 1 0:37 /enzimos-later {target} rw - btrfs root rw\n9 8 0:42 / {target}/run/a rw - overlay overlay rw\n"
+            ))
+            .unwrap()
+        };
+        let rows = mounts("/var/lib/later");
+        let left_out = outermost(qualify_mounts(&rows, &[], "").unwrap());
+        assert_eq!(left_out, ["/var/lib/later"]);
+        assert_eq!(persistent_mounts(rows.clone(), &left_out), rows[..1]);
+        assert!(qualify_mounts(&mounts("/usr/lib"), &[], "").is_err());
+
+        let all = crate::backup_source_layout::base();
+        let nested = |path| unknown_nested(path, "enzimos-root", &all[0], &all);
+        assert_eq!(
+            nested("enzimos-root/var/lib/later").unwrap().as_deref(),
+            Some("/var/lib/later")
+        );
+        assert_eq!(nested("enzimos-root/.snapshots").unwrap(), None);
+        assert!(nested("enzimos-root/etc/later").is_err());
+    }
+
     fn row(path: &str, id: u64) -> Value {
         json!({"path":path,"id":id,"uuid":format!("00000000-0000-4000-8000-{id:012}"),"parent_uuid":null})
     }
@@ -452,7 +537,7 @@ mod tests {
                 .iter()
                 .zip(1..)
                 .map(|(t, id)| format!("{id} 9 0:42 / {t} rw,relatime - overlay overlay rw\n"));
-            persistent_mounts(mountinfo::parse(&rows.collect::<String>()).unwrap())
+            persistent_mounts(mountinfo::parse(&rows.collect::<String>()).unwrap(), &[])
         };
         let before = kept(&["/", "/var/lib/docker"]);
         let container = "/var/lib/docker/rootfs/overlayfs/a1";

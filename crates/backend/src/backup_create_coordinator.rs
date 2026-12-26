@@ -231,6 +231,11 @@ pub(crate) fn attached(
         }
     })
 }
+fn log_left_out(inventory: &Inventory<'_, '_>) {
+    for folder in inventory.left_out() {
+        eprintln!("enzimos-backup: {folder:?} is a separate volume and not part of this backup");
+    }
+}
 /// Fresh review of the current borrowed or owned destination (standalone use).
 fn measure(guard: &Guard, lock: &files::Lock) -> Result<Value> {
     let configuration = Configuration::open()?;
@@ -292,6 +297,7 @@ fn execute_locked(
         Ok(())
     };
     progress("capturing")?;
+    log_left_out(&inventory);
     let capture = backup_source_capture::capture(&inventory, &attempt, lock, id, &mut boundary)?;
     let stage = backup_inventory_stage::stage(&capture, lock, id, &mut boundary)?;
     progress("transferring")?;
@@ -402,6 +408,7 @@ fn execute_share_locked(
         SourceScope::recheck(&scope)
     };
     progress("capturing")?;
+    log_left_out(&inventory);
     let capture = backup_source_capture::capture(&inventory, &attempt, lock, id, &mut boundary)?;
     let stage = backup_inventory_stage::stage(&capture, lock, id, &mut boundary)?;
     progress("transferring")?;
