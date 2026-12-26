@@ -588,6 +588,50 @@ impl Consumer {
         }
     }
 }
+const PROFILES: &str = "/sys/kernel/security/apparmor/profiles";
+/// Typed refusal: the kernel started without AppArmor, which confines every
+/// program that reads or writes a backup.
+pub const UNPROTECTED: &str = "backup-protection-off";
+/// The same refusal on a board whose next system update turns AppArmor on.
+pub const PROTECTED_NEXT: &str = "backup-protection-next-update";
+/// Whether kernel `options` name AppArmor among the security modules.
+fn starts_apparmor(options: &str) -> bool {
+    options
+        .split_whitespace()
+        .filter_map(|word| word.strip_prefix("lsm="))
+        .next_back()
+        .is_some_and(|list| list.split(',').any(|module| module == "apparmor"))
+}
+/// Whether the next update writes AppArmor into boot options that lack it now.
+fn turns_on_next() -> bool {
+    let options = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+    // Only boards that start from their own partitions read this file.
+    Path::new("/etc/enzimos/boot-management.json").exists()
+        && starts_apparmor(&options("/etc/kernel/cmdline"))
+        && !starts_apparmor(&options("/proc/cmdline"))
+}
+/// Refuses backup work before it starts when the kernel runs without AppArmor.
+///
+/// # Errors
+///
+/// `UNPROTECTED` or `PROTECTED_NEXT` when no AppArmor profile inventory exists.
+pub fn protected() -> Result<()> {
+    if Path::new(PROFILES).try_exists()? {
+        return Ok(());
+    }
+    Err(crate::Error(
+        if turns_on_next() {
+            PROTECTED_NEXT
+        } else {
+            UNPROTECTED
+        }
+        .into(),
+    ))
+}
+pub(crate) fn require_enforced(task: &Consumer) -> Result<()> {
+    protected()?;
+    enforce_role(task, &files::read_kernel(Path::new(PROFILES), 1024 * 1024)?)
+}
 fn enforce_role(task: &Consumer, bytes: &[u8]) -> Result<()> {
     require(
         bytes.len() <= 1024 * 1024,
@@ -606,13 +650,6 @@ fn enforce_role(task: &Consumer, bytes: &[u8]) -> Result<()> {
         rows == [format!("{} (enforce)", task.profile())],
         "required local Restic profile is not uniquely enforced",
     )
-}
-pub(crate) fn require_enforced(task: &Consumer) -> Result<()> {
-    let bytes = files::read_kernel(
-        Path::new("/sys/kernel/security/apparmor/profiles"),
-        1024 * 1024,
-    )?;
-    enforce_role(task, &bytes)
 }
 /// Only the owned Root consumer calls this, after independently checking its
 /// original caller, durable intent and reviewed filesystem. No plaintext reads.
@@ -986,13 +1023,7 @@ pub fn rotation_prepare(
             files::identity(&image.metadata()?) == image_epoch,
             "original rotation image changed",
         )?;
-        enforce_role(
-            &task,
-            &files::read_kernel(
-                Path::new("/sys/kernel/security/apparmor/profiles"),
-                1024 * 1024,
-            )?,
-        )?;
+        require_enforced(&task)?;
         boundary()
     };
     checkpoint()?;

@@ -815,14 +815,13 @@ fn settle_rolled_back(store: &mut Store<'_>, id: &str) {
         Err(error) => log_failure("mount inventory after rollback", &error),
     }
 }
-/// Settle what an earlier runtime attachment (`runtime-*`: backup, cleanup,
-/// restore, export) left unfinished, e.g. after its process was killed or its
-/// approval was lost before the journal could close. The caller holds the
-/// operation lock, so that process is gone, and nothing is mounted at or below
-/// /backup-repository, so its mounts are gone: setup-mount and private-area
-/// intents become rolled-back and interrupted read-only reviews are removed.
-/// Setup attempts (non-runtime IDs) stay for `backup-setup reset-uncertain`.
-pub(crate) fn settle_runtime(
+/// Settle what an earlier setup, backup, cleanup, restore or export left
+/// unfinished, e.g. after its process was killed or its approval was lost
+/// before the journal could close. The caller holds the operation lock, so that
+/// process is gone, and nothing is mounted at or below /backup-repository, so
+/// its mounts are gone: setup-mount and private-area intents become rolled-back,
+/// and interrupted read-only reviews and half-written records are removed.
+pub(crate) fn settle_interrupted(
     guard: &storage_runtime::Guard,
     lock: &files::Lock,
 ) -> Result<Vec<String>> {
@@ -832,7 +831,7 @@ pub(crate) fn settle_runtime(
         !storage_runtime::rows()?
             .iter()
             .any(|r| r.target == TARGET || r.target.starts_with("/backup-repository/")),
-        "backup destination still mounted; runtime intents not settled",
+        "backup destination still mounted; interrupted intents not settled",
     )?;
     let mut settled = Vec::new();
     for directory in [
@@ -840,11 +839,12 @@ pub(crate) fn settle_runtime(
         "backup-setup-mounts",
         "backup-setup-areas",
     ] {
-        if files::optional_directory_relative(guard.control(), Path::new(directory), Some(0))?
-            .is_none()
-        {
+        let Some(journal) =
+            files::optional_directory_relative(guard.control(), Path::new(directory), Some(0))?
+        else {
             continue;
-        }
+        };
+        crate::backup_review_store::remove_drafts(&journal)?;
         let path = Path::new(crate::operation::CONTROL).join(directory);
         let check = Box::new(move || {
             guard.recheck()?;
@@ -858,15 +858,12 @@ pub(crate) fn settle_runtime(
             _ => Store::retained_area(&path, 0, guard.control_mount_id(), check)?,
         };
         for id in store.unfinished()? {
-            if !id.starts_with("runtime-") {
-                continue;
-            }
             if directory == "backup-device-reviews" {
                 store.retire_interrupted_review(&id)?;
             } else {
                 store.rolled_back(&id)?;
             }
-            eprintln!("enzimos-backup: settled interrupted runtime intent {directory}/{id}");
+            eprintln!("enzimos-backup: settled interrupted intent {directory}/{id}");
             settled.push(format!("{directory}/{id}"));
         }
     }

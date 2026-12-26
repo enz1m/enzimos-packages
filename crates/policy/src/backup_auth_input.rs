@@ -44,6 +44,19 @@ fn original(
     )?;
     crate::backup_publication_identity::recheck(folder, "password", file, identity, mount, owner)
 }
+const PARENT: &str = "/run/enzimos";
+const PREFIX: &str = "backup-auth-input-";
+/// Remove the tmpfs copies of an entered password whose consumer is gone. The
+/// caller holds the operation lock and has retired every unfinished worker.
+pub(crate) fn remove_interrupted() -> Result<()> {
+    let parent = files::directory(Path::new(PARENT), Some(0))?;
+    for name in files::directory_names(&parent, 256)? {
+        if name.as_encoded_bytes().starts_with(PREFIX.as_bytes()) {
+            files::remove_tree(&parent, &name, 8)?;
+        }
+    }
+    Ok(())
+}
 /// A private tmpfs copy of the sealed input for the authentication consumer.
 pub struct Temporary<'i> {
     input: &'i Validated,
@@ -80,7 +93,7 @@ impl<'i> Temporary<'i> {
         )?;
         input.recheck()?;
         preflight()?;
-        let parent = files::directory(Path::new("/run/enzimos"), Some(0))?;
+        let parent = files::directory(Path::new(PARENT), Some(0))?;
         let parent_shape = shape(&parent, 0)?;
         // SAFETY: `libc::statfs` is a plain C struct, for which all-zero bytes are a valid value.
         let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
@@ -92,11 +105,11 @@ impl<'i> Temporary<'i> {
         let mount = mount_identity::id(parent.as_fd(), true)?;
         for name in files::directory_names(&parent, 256)? {
             require(
-                !name.as_encoded_bytes().starts_with(b"backup-auth-input-"),
+                !name.as_encoded_bytes().starts_with(PREFIX.as_bytes()),
                 "existing authentication input is an unknown outcome; no adoption",
             )?;
         }
-        let name = format!("backup-auth-input-{id}");
+        let name = format!("{PREFIX}{id}");
         let raw_name = CString::new(name.as_bytes())
             .map_err(|_| enzimos_platform::Error("invalid C string".into()))?;
         input.recheck()?;
@@ -163,7 +176,7 @@ impl<'i> Temporary<'i> {
     }
     pub(crate) fn recheck(&self) -> Result<()> {
         self.input.recheck()?;
-        let parent = files::directory(Path::new("/run/enzimos"), Some(0))?;
+        let parent = files::directory(Path::new(PARENT), Some(0))?;
         require(
             shape(&parent, 0)? == self.parent_shape
                 && shape(&self.parent, 0)? == self.parent_shape
@@ -309,7 +322,7 @@ impl Retired<'_> {
     pub(crate) fn recheck(&self) -> Result<()> {
         crate::namespaces::initial()?;
         self.input.recheck()?;
-        let named = files::directory(Path::new("/run/enzimos"), Some(0))?;
+        let named = files::directory(Path::new(PARENT), Some(0))?;
         require(
             shape(&named, 0)? == self.parent_shape
                 && shape(&self.parent, 0)? == self.parent_shape
@@ -339,7 +352,7 @@ impl Retired<'_> {
 pub(crate) fn borrowed(v: &serde_json::Value, id: &str, length: u64, file: &File) -> Result<()> {
     crate::namespaces::initial()?;
     crate::backup_worker_request::consumer(v, id, length)?;
-    let parent = files::directory(Path::new("/run/enzimos"), Some(0))?;
+    let parent = files::directory(Path::new(PARENT), Some(0))?;
     let name = enzimos_platform::json::string(&v["name"])?;
     let folder = files::directory_relative(&parent, Path::new(name), Some(0))?;
     // SAFETY: `libc::statfs` is a plain C struct, for which all-zero bytes are a valid value.
@@ -372,7 +385,7 @@ pub(crate) fn borrowed(v: &serde_json::Value, id: &str, length: u64, file: &File
         mount,
         0,
     )?;
-    let final_parent = files::directory(Path::new("/run/enzimos"), Some(0))?;
+    let final_parent = files::directory(Path::new(PARENT), Some(0))?;
     require(
         serde_json::to_value(shape(&final_parent, 0)?)? == v["parent"]
             && mount_identity::id(final_parent.as_fd(), true)? == mount

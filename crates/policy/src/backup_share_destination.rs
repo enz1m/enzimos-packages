@@ -36,7 +36,8 @@ pub(crate) fn choose(drive_configured: bool, share_ready: bool) -> Option<&'stat
 #[must_use]
 pub fn primary() -> Option<&'static str> {
     choose(
-        Path::new(crate::backup_configuration::PATH).exists(),
+        Path::new(crate::backup_configuration::PATH).exists()
+            && !crate::backup_setup_reset::unfinished(),
         crate::backup_restic_runtime::remote_share::copy_ready(),
     )
 }
