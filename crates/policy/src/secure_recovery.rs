@@ -9,7 +9,7 @@ use crate::{
 };
 use enzimos_platform::{Error, Result, files, require};
 use serde_json::{Value, json as value};
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{collections::BTreeMap, path::Path};
 
 /// Independent recovery environment entry (RAM root from the ESP).
 pub const ENVIRONMENT_ENTRY: &str = "enzimos-recovery-env.conf";
@@ -373,8 +373,7 @@ pub fn publish_entries(slot: Option<&str>) -> Result<Value> {
     if !owner_signed && directory.is_none() {
         return Ok(value!({"status":"unsigned-boot","changed":[]}));
     }
-    // Starts at boot beside other policy units; wait for them.
-    let lock = operation::lock_wait(Duration::from_secs(900))?;
+    let lock = operation::lock()?;
     let volume = Volume::observe()?;
     volume.writable()?;
     if owner_signed {
