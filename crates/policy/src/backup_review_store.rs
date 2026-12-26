@@ -341,6 +341,27 @@ impl<'g> Store<'g> {
         )?;
         self.change(id, &["prepared", "mounted"], "rolled-back", None, None)
     }
+    pub(crate) fn interrupted_mount(&self, boot: &str) -> Result<&Value> {
+        self.recheck()?;
+        let mut pending = self
+            .records
+            .values()
+            .map(|r| &r.value)
+            .filter(|v| !terminal(&v["phase"]));
+        pending
+            .next()
+            .filter(|v| {
+                pending.next().is_none()
+                    && v["phase"] == "mounted"
+                    && v["boot_id"] == boot
+                    && v["id"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with("runtime-mount-"))
+            })
+            .ok_or_else(|| {
+                enzimos_platform::Error("no single interrupted runtime mount on this boot".into())
+            })
+    }
     /// IDs of setup/area intents that never reached a terminal phase.
     pub(crate) fn unfinished(&self) -> Result<Vec<String>> {
         self.recheck()?;
