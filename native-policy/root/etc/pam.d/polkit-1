@@ -1,7 +1,7 @@
 #%PAM-1.0
 # Only a separate, eligible scan conversation enters the three fingerprint rules.
 -auth      [success=ignore perm_denied=die default=3] /usr/lib/enzimos-desktop/pam_enzimos_admin.so gate
-auth       requisite    pam_faillock.so preauth silent
+auth       requisite    pam_faillock.so preauth silent nodelay
 -auth      [success=ok default=die] pam_fprintd.so max-tries=3 timeout=15
 -auth      [success=done default=die] /usr/lib/enzimos-desktop/pam_enzimos_admin.so confirm
 auth       include      system-auth
