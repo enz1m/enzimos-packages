@@ -820,7 +820,9 @@ fn run(args: &[String]) -> Result<Value> {
 fn skip_when_busy(args: &[String], result: Result<Value>) -> Result<Value> {
     let scheduled = matches!(
         args.iter().map(String::as_str).collect::<Vec<_>>()[..],
-        ["home-history", "create-auto"] | ["boot-retire" | "root-retire", "auto"]
+        ["home-history", "create-auto"]
+            | ["boot-retire" | "root-retire", "auto"]
+            | ["secure-boot", "recovery-entries", ..]
     );
     match result {
         Err(error)
@@ -960,6 +962,10 @@ mod tests {
         };
         assert_eq!(code(["home-history", "create-auto"], operation::BUSY), 75);
         assert_eq!(code(["root-retire", "auto"], operation::PACKAGES_BUSY), 75);
+        assert_eq!(
+            code(["secure-boot", "recovery-entries"], operation::BUSY),
+            75
+        );
         assert_eq!(code(["boot-retire", "auto"], "storage mismatch"), 2);
         assert_eq!(code(["recovery-image", "first-boot"], operation::BUSY), 2);
     }

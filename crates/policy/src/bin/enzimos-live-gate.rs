@@ -46,7 +46,13 @@ fn run() -> Result<()> {
             let needed = needed
                 .parse::<u64>()
                 .map_err(|_| Error("invalid recovery publication size".into()))?;
-            enzimos_policy::live_update::reserve_recovery_publication(needed)?
+            enzimos_policy::live_update::reserve_recovery_publication(needed).map_err(|error| {
+                if error.0 == enzimos_policy::operation::PACKAGES_BUSY {
+                    Error(BUSY_EXIT.into())
+                } else {
+                    error
+                }
+            })?
         }
         [action] if action == "prune-restore-points" => {
             enzimos_policy::live_update::prune_restore_points()?
