@@ -4,12 +4,17 @@ use enzimos_platform::{Result, files, json, mount_identity, require};
 use serde_json::{Value, json as value};
 use std::{
     collections::BTreeMap,
+    ffi::CString,
     fs::File,
-    os::{fd::AsFd, unix::fs::MetadataExt},
+    os::{
+        fd::{AsFd, AsRawFd},
+        unix::fs::MetadataExt,
+    },
     path::{Path, PathBuf},
 };
 const LIMIT: usize = 128 * 1024;
 const CAPACITY: usize = 128;
+const JOURNAL: &str = "backup-native-workers";
 fn identifier(s: &str) -> bool {
     crate::backup_worker_request::id(s).is_ok()
 }
@@ -74,6 +79,46 @@ pub(crate) fn validate(v: &Value, id: &str) -> Result<()> {
             "unfinished worker receipt cannot manufacture closure/result",
         )
     }
+}
+
+/// Remove the worker intents an interrupted setup left unfinished; each one
+/// refuses every later setup. The caller holds the operation lock. A worker
+/// that still runs is refused.
+#[allow(unsafe_code, reason = "Linux syscall ABI (unlinkat).")]
+pub(crate) fn retire_interrupted(control: &File) -> Result<Vec<String>> {
+    let Some(directory) = files::optional_directory_relative(control, Path::new(JOURNAL), Some(0))?
+    else {
+        return Ok(Vec::new());
+    };
+    crate::backup_review_store::remove_drafts(&directory)?;
+    let mut retired = Vec::new();
+    for name in files::directory_names(&directory, CAPACITY)? {
+        let file = files::open_relative(&directory, Path::new(&name))?;
+        let bytes = files::read_file(&file, LIMIT, Some(0), true)?;
+        let record = json::decode(&bytes, LIMIT)?;
+        if record["phase"] == "complete" {
+            continue;
+        }
+        let id = json::string(&record["id"])?;
+        validate(&record, id)?;
+        let unit = enzimos_platform::backup_worker_scope::unit(id)?;
+        require(
+            !Path::new("/sys/fs/cgroup/system.slice")
+                .join(unit)
+                .try_exists()?,
+            "service-busy",
+        )?;
+        let leaf = CString::new(name.as_encoded_bytes())
+            .map_err(|_| enzimos_platform::Error("invalid C string".into()))?;
+        require(
+            // SAFETY: `leaf` is a NUL-terminated C string and `directory` keeps the descriptor open.
+            unsafe { libc::unlinkat(directory.as_raw_fd(), leaf.as_ptr(), 0) } == 0,
+            "interrupted worker intent removal refused",
+        )?;
+        retired.push(format!("{JOURNAL}/{id}"));
+    }
+    directory.sync_all()?;
+    Ok(retired)
 }
 
 type Shape = (u64, u64, u32, u32, u32);
@@ -488,17 +533,13 @@ impl<'g> Intent<'g> {
                 && guard.backup_root_binding()? == request["plan"]["source"],
             "native worker intent differs from actual original caller/source",
         )?;
-        let directory = files::ensure_directory_relative(
-            guard.control(),
-            Path::new("backup-native-workers"),
-            0o700,
-            0,
-        )?;
+        let directory =
+            files::ensure_directory_relative(guard.control(), Path::new(JOURNAL), 0o700, 0)?;
         require(
             mount_identity::id(directory.as_fd(), true)? == guard.control_mount_id(),
             "native worker journal outside original control mount",
         )?;
-        let path = Path::new(crate::operation::CONTROL).join("backup-native-workers");
+        let path = Path::new(crate::operation::CONTROL).join(JOURNAL);
         let mut store = Store::retained(
             &path,
             0,

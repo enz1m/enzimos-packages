@@ -210,7 +210,7 @@ pub fn attach<T>(
     }
     // An earlier attachment that failed or was interrupted must not block
     // this one when its outcome is provable (lock held, nothing mounted).
-    crate::backup_setup_mount::settle_runtime(guard, lock)?;
+    crate::backup_setup_mount::settle_interrupted(guard, lock)?;
     let configuration = Configuration::open()?;
     let pin = StoredPin::open(&configuration, guard)?;
     let discovery = Discovery::observe()?;

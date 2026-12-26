@@ -84,18 +84,21 @@ impl<P: Provider> Api<P> {
                         (store.change(id, uid, sha, "cancelled")?, None)
                     }
                 }
-                "plan" => Ticket::review(
-                    ledger,
-                    provider,
-                    worker.ok_or_else(|| Error("job-worker-unavailable".into()))?,
-                    id,
-                    enzimos_platform::json::string(&body["selection_id"])?,
-                    enzimos_platform::json::string(&body["mode"])?,
-                    peer,
-                    sender,
-                    enzimos_platform::json::boolean(&body["allow_interaction"])?,
-                    arrived,
-                )?,
+                "plan" => {
+                    provider.backup_protected()?;
+                    Ticket::review(
+                        ledger,
+                        provider,
+                        worker.ok_or_else(|| Error("job-worker-unavailable".into()))?,
+                        id,
+                        enzimos_platform::json::string(&body["selection_id"])?,
+                        enzimos_platform::json::string(&body["mode"])?,
+                        peer,
+                        sender,
+                        enzimos_platform::json::boolean(&body["allow_interaction"])?,
+                        arrived,
+                    )?
+                }
                 "submit" => {
                     let (response, ticket) = Ticket::input(
                         ledger,

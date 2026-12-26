@@ -24,6 +24,10 @@ pub trait Provider: Send + Sync + 'static {
     fn backup_supported(&self) -> bool {
         false
     }
+    /// Refuses while the kernel does not confine the programs that handle backups.
+    fn backup_protected(&self) -> Result<()> {
+        Ok(())
+    }
     /// The live update capability, when the opt-in managed mode is active.
     fn live_updates(&self) -> Value {
         Value::Null
@@ -212,6 +216,7 @@ impl Native {
     /// `backup-destination-busy` instead of waiting.
     fn backup_points(&self) -> Result<Value> {
         use enzimos_policy::{backup_destination_attach as attach, backup_status::Status};
+        self.backup_protected()?;
         if attach::from_share()? {
             return enzimos_policy::backup_restic_runtime::share_reader::points(&self.guard);
         }
@@ -528,6 +533,9 @@ impl Provider for Native {
     fn backup_supported(&self) -> bool {
         true
     }
+    fn backup_protected(&self) -> Result<()> {
+        enzimos_platform::local_restic::protected()
+    }
     fn backup_review(
         &self,
         initial: &Value,
@@ -807,6 +815,10 @@ impl Provider for Native {
             .ok_or_else(|| Error("operation-unavailable".into()))? as u64
             + 3;
         super::system_selection::validate(schema, selection)?;
+        let restic = ["remote-", "rotation-", "credential-", "own-"];
+        if operation == "backup-create" || restic.iter().any(|kind| operation.starts_with(kind)) {
+            self.backup_protected()?;
+        }
         if operation == "own-file-restore" {
             let observed = enzimos_policy::own_file_restore::plan(&self.guard, selection, uid)?;
             return Ok(

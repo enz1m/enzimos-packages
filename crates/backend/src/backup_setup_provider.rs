@@ -21,6 +21,7 @@ pub(crate) fn review(
     enzimos_policy::namespaces::initial()?;
     authorize()?;
     let operation = lock()?;
+    enzimos_policy::backup_setup_reset::clear_interrupted(&operation)?;
     let discovery = Discovery::observe()?;
     let selection = discovery.select(initial["selection_id"].as_str().unwrap_or(""))?;
     let id = initial["id"].as_str().unwrap_or("");

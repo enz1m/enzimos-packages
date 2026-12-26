@@ -146,13 +146,7 @@ pub(super) fn execute_role_into(
             && fs.f_type == 0x01021994,
         "original protected local Restic descriptors required",
     )?;
-    enforce_role(
-        &task,
-        &files::read_kernel(
-            Path::new("/sys/kernel/security/apparmor/profiles"),
-            1024 * 1024,
-        )?,
-    )?;
+    require_enforced(&task)?;
     let original = [files::identity(&image.metadata()?), files::identity(&c)];
     let directories = [
         (r.dev(), r.ino(), r.mode(), r.uid(), r.gid()),
@@ -196,13 +190,7 @@ pub(super) fn execute_role_into(
                 "original next-password inode/status/mount changed; no replay",
             )?;
         }
-        enforce_role(
-            &task,
-            &files::read_kernel(
-                Path::new("/sys/kernel/security/apparmor/profiles"),
-                1024 * 1024,
-            )?,
-        )?;
+        require_enforced(&task)?;
         require(
             files::identity(&image.metadata()?) == original[0]
                 && files::identity(&credential.metadata()?) == original[1],

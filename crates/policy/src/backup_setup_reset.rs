@@ -389,12 +389,66 @@ fn probe(uuid: &str, source_uuid: &str) -> Result<Repository> {
     drop(context);
     Ok(found)
 }
+/// Whether a drive's setup finished: later runs settle what they leave behind.
+fn pinned() -> bool {
+    ["backup-destination.json", "backup.enabled"]
+        .iter()
+        .any(|name| Path::new(operation::CONTROL).join(name).exists())
+}
+/// Whether the drive's configuration comes from a setup that never finished.
+#[must_use]
+pub fn unfinished() -> bool {
+    !pinned()
+        && files::directory(Path::new(operation::CONTROL), Some(0))
+            .and_then(|control| read_json(&control, "backup-initial-setup.json"))
+            .is_ok_and(|intent| intent.is_some_and(|v| v["phase"] == "prepared"))
+}
+/// Clear what an interrupted setup left behind before a new one starts, also
+/// when it died before its own intent, during the drive's review or password
+/// check. Nothing on the drive changes: a repository it already created can be
+/// adopted with its password.
+///
+/// # Errors
+///
+/// Fails when the leftover state cannot be read or settled safely.
+pub fn clear_interrupted(lock: &files::Lock) -> Result<()> {
+    if pinned() {
+        return Ok(());
+    }
+    operation::root_only()?;
+    crate::namespaces::initial()?;
+    lock.recheck()?;
+    let guard = storage_runtime::Guard::observe()?;
+    for name in ["backup-setup-mounts", "backup-setup-areas"] {
+        if let Some(journal) = optional_directory(guard.control(), name, 0)? {
+            crate::backup_review_store::remove_drafts(&journal)?;
+        }
+    }
+    if unfinished() {
+        let outcome = settle(lock, true)?;
+        eprintln!("enzimos-backup-setup: cleared an interrupted setup: {outcome}");
+    }
+    crate::backup_worker_intent::retire_interrupted(guard.control())?;
+    crate::backup_auth_input::remove_interrupted()?;
+    let destinations = discover(guard.control(), 0)?.destinations;
+    if !destinations.is_empty() {
+        detach_mounts(&destinations)?;
+    }
+    if !crate::backup_destination_attach::mounted()? {
+        crate::backup_setup_mount::settle_interrupted(&guard, lock)?;
+    }
+    Ok(())
+}
 /// Settle an interrupted backup setup while `lock` is held.
 ///
 /// # Errors
 ///
 /// Fails when the setup state cannot be read or settled safely.
 pub fn reset_locked(lock: &files::Lock) -> Result<Value> {
+    settle(lock, false)
+}
+/// `again` marks a reset that a new setup asked for, whatever the drive holds.
+fn settle(lock: &files::Lock, again: bool) -> Result<Value> {
     operation::root_only()?;
     crate::namespaces::initial()?;
     lock.recheck()?;
@@ -416,7 +470,7 @@ pub fn reset_locked(lock: &files::Lock) -> Result<Value> {
     destinations.dedup();
     let detached = detach_mounts(&destinations)?;
     lock.recheck()?;
-    let settled = settle_intents(&guard, lock, &discovery.stores)?;
+    let mut settled = settle_intents(&guard, lock, &discovery.stores)?;
     let pin_present = optional(guard.control(), "backup-destination.json")?.is_some()
         || optional(guard.control(), "backup.enabled")?.is_some();
     let destination = intent
@@ -426,7 +480,10 @@ pub fn reset_locked(lock: &files::Lock) -> Result<Value> {
     let mut probe_note = Value::Null;
     let repository = match (&intent, &destination) {
         (Some(v), Some(uuid))
-            if v["phase"] == "prepared" && v["plan"]["mode"] == "initialize" && !pin_present =>
+            if !again
+                && v["phase"] == "prepared"
+                && v["plan"]["mode"] == "initialize"
+                && !pin_present =>
         {
             let source = guard.configuration["filesystem_uuid"]
                 .as_str()
@@ -442,12 +499,19 @@ pub fn reset_locked(lock: &files::Lock) -> Result<Value> {
         intent.as_ref(),
         configuration.as_ref(),
         pin_present,
-        repository,
+        if again {
+            Repository::Absent
+        } else {
+            repository
+        },
     );
     let mut retracted = Vec::new();
     let mut setup_job = Value::Null;
     if decision == Publications::Retract {
         lock.recheck()?;
+        settled.extend(crate::backup_worker_intent::retire_interrupted(
+            guard.control(),
+        )?);
         for name in [
             "backup.json",
             ".backup-setup-config",

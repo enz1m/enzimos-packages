@@ -34,6 +34,16 @@ impl Kind {
 pub(crate) fn terminal(phase: &Value) -> bool {
     phase == "complete" || phase == "rolled-back"
 }
+/// Remove records of `journal` that were still being written when their process
+/// died: they were never published. The caller holds the operation lock.
+pub(crate) fn remove_drafts(journal: &File) -> Result<()> {
+    for name in files::directory_names(journal, 2 * CAPACITY)? {
+        if name.as_encoded_bytes().starts_with(b".enzimos-write-") {
+            files::remove_tree(journal, &name, 1)?;
+        }
+    }
+    Ok(())
+}
 type Shape = (u64, u64, u32, u32, u32);
 fn shape(file: &File, owner: u32) -> Result<Shape> {
     let m = file.metadata()?;
@@ -235,10 +245,10 @@ impl<'g> Store<'g> {
         self.records.remove(name);
         Ok(())
     }
-    /// A runtime read-only review interrupted before completion. Its mount
-    /// was a detached descriptor of the process that held the operation lock;
-    /// a caller holding that lock now proves the process and mount are gone.
-    /// The record authorizes nothing, so it is removed rather than replayed.
+    /// A read-only review interrupted before completion. Its mount was a
+    /// detached descriptor of the process that held the operation lock; a caller
+    /// holding that lock now proves the process and mount are gone. The record
+    /// authorizes nothing, so it is removed rather than replayed.
     #[allow(unsafe_code, reason = "Linux syscall ABI (fsync).")]
     pub(crate) fn retire_interrupted_review(&mut self, id: &str) -> Result<()> {
         use std::os::fd::AsRawFd;
@@ -246,12 +256,11 @@ impl<'g> Store<'g> {
         let name = format!("{id}.json");
         require(
             matches!(self.kind, Kind::Review)
-                && id.starts_with("runtime-")
                 && self
                     .records
                     .get(&name)
                     .is_some_and(|r| r.value["phase"] == "prepared"),
-            "only an interrupted runtime review may be retired",
+            "only an interrupted review may be retired",
         )?;
         self.unlink(&name)?;
         require(
@@ -437,5 +446,42 @@ impl<'g> Store<'g> {
         );
         self.recheck()?;
         Ok(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+    const UUID: &str = "11111111-2222-3333-4444-555555555555";
+    fn prepared(id: &str) -> Value {
+        json!({"schema":2,"phase":"prepared","id":id,"selection_id":"a".repeat(64),
+            "boot_id":UUID,"filesystem_uuid":UUID,
+            "device":{"major":8,"minor":17,"device_inode":1,"device_filesystem":2,"disk_sequence":3,"bytes":4096,"read_only":false},
+            "mount_scope":"detached-file-descriptor",
+            "mount_options":"ro,rescue=nologreplay,nodev,nosuid,noexec,subvolid=5",
+            "descriptor_scope_closed":false,"result":null})
+    }
+    #[test]
+    fn interrupted_drive_review_blocks_until_it_is_retired() {
+        let work = std::env::var_os("ENZIMOS_TEST_TMPDIR")
+            .unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into());
+        let folder = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(work)
+            .unwrap();
+        let owner = enzimos_platform::process_identity::real_uid();
+        let journal = files::directory(folder.path(), Some(owner)).unwrap();
+        let mount = mount_identity::id(journal.as_fd(), true).unwrap();
+        let open = || Store::retained(folder.path(), owner, mount, Box::new(|| Ok(())));
+        open().unwrap().prepare(prepared("setup-1")).unwrap();
+        assert!(open().unwrap().prepare(prepared("setup-2")).is_err());
+        std::fs::write(folder.path().join(".enzimos-write-ab"), "{").unwrap();
+        assert!(open().is_err());
+        remove_drafts(&journal).unwrap();
+        let mut store = open().unwrap();
+        store.retire_interrupted_review("setup-1").unwrap();
+        store.prepare(prepared("setup-2")).unwrap();
     }
 }

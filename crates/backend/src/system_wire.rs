@@ -453,6 +453,8 @@ pub fn public_failure(e: &Error) -> &'static str {
         "backup-destination-busy",
         "backup-destination-occupied",
         "backup-destination-not-configured",
+        enzimos_platform::local_restic::UNPROTECTED,
+        enzimos_platform::local_restic::PROTECTED_NEXT,
     ];
     let codes = CODES.iter();
     #[cfg(feature = "update-worker")]

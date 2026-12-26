@@ -20,7 +20,13 @@ pub(crate) fn run(
     operation::root_only()?;
     enzimos_policy::namespaces::initial()?;
     authorize()?;
+    if request["action"] != "remove" {
+        enzimos_platform::local_restic::protected()?;
+    }
     let lock = operation::lock()?;
+    if request.get("share").is_some() {
+        enzimos_policy::backup_setup_reset::clear_interrupted(&lock)?;
+    }
     let mut permission = || authorize();
     let result = match (request.get("share"), request["action"].as_str()) {
         (Some(selection), _) => {

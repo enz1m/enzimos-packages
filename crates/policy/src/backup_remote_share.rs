@@ -255,6 +255,7 @@ pub enum Repository<'a> {
 pub fn local_backup_configured() -> bool {
     Path::new(crate::backup_configuration::PATH).is_file()
         && Path::new(crate::backup_configuration::PASSWORD).is_file()
+        && !crate::backup_setup_reset::unfinished()
 }
 struct Staged {
     configuration: Value,

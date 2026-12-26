@@ -82,6 +82,7 @@ fn create_inner(automatic: bool, created: &mut bool) -> Result<Value> {
     if let Some(marker) = &marker {
         marker.recheck()?;
     }
+    enzimos_platform::local_restic::protected()?;
     let guard = Guard::observe()?;
     match primary::primary() {
         Some(primary::SHARE) => return create_share(&guard, &lock, marker.as_ref(), created),

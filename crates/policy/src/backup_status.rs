@@ -131,7 +131,8 @@ impl<'a> Status<'a> {
         guard.recheck()?;
         let local = PublicFile::observe("/etc/enzimos/backup.json")?;
         let remote = PublicFile::observe("/etc/enzimos/backup-remote.json")?;
-        let configuration = if let Some(body) = &local.body {
+        let finished = !crate::backup_setup_reset::unfinished();
+        let configuration = if let Some(body) = local.body.as_ref().filter(|_| finished) {
             let configuration = Configuration::open()?;
             require(
                 configuration.public_bytes()? == body.as_slice(),
