@@ -247,7 +247,7 @@ impl<P: Provider> Api<P> {
             "login_appearance":{"method":"LoginAppearance(sh)->s","sharing":"LoginSharing(s)->s","available":self.provider.login_appearance_supported(),"runtime_qualified":true,"ui_qualified":true},
             "backup_recovery":{"schema":1,"export":"BackupRecoveryExport(s)->sh","confirm":"BackupRecoveryConfirm(s)->s","runtime_qualified":false,"ui_qualified":false,"physical_copy_verified":false,"automatic_backup_enabled":false},
             "backup_remote_share":{"schema":1,"setup":"BackupRemoteShareSetup(sah)->s","control":"BackupRemoteShare(s)->s",
-                "actions":["test","remove"],"authorization":"dev.enzim.system.backup-setup","sealed_input_only":true,
+                "actions":["test","remove","renew-server"],"authorization":"dev.enzim.system.backup-setup","sealed_input_only":true,
                 "available":self.provider.backup_supported(),"runtime_qualified":false,"ui_qualified":false},
             "backup_create":{"schema":1,"destinations":["drive","share"],"status_field":"primary",
                 "share_only":"without a backup drive, backup-create and the schedule write the full backup into the ready NAS share",
