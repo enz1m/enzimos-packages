@@ -15,6 +15,7 @@ use std::{
 const CAPACITY: usize = 128;
 /// Finished rows kept as history once the ledger fills; older ones are retired.
 const RETAINED_FINISHED: usize = 48;
+const RETAINED_UNCERTAIN: usize = 32;
 /// Unsubmitted plans older than this are abandoned and may be retired.
 const ABANDONED_PLAN_SECONDS: i64 = 3600;
 /// One caller can hold at most this many unsubmitted plans at a time. A new
@@ -604,7 +605,7 @@ impl<G: Fn() -> Result<()>> Store<G> {
             "job-store-needs-review",
         )
     }
-    /// Finished rows never change again; uncertain rows still need review and stay.
+    /// Finished rows never change again.
     fn finished(&self, body: &Value) -> bool {
         match self.kind {
             Kind::Operations => matches!(body["state"].as_str(), Some("completed" | "cancelled")),
@@ -615,6 +616,16 @@ impl<G: Fn() -> Result<()>> Store<G> {
                 Some("completed" | "cancelled" | "rolled-back")
             ),
         }
+    }
+    /// An uncertain row that nothing settles later. Staged updates and boot or
+    /// Root retirements still read theirs.
+    fn unsettled(&self, body: &Value) -> bool {
+        self.kind == Kind::Operations
+            && body["state"] == "uncertain"
+            && body["operation"].as_str().is_some_and(|operation| {
+                !retirement_operation(operation)
+                    && !matches!(operation, "update-apply" | "update-recovery" | "live-adopt")
+            })
     }
     fn unsubmitted(&self, body: &Value) -> bool {
         match self.kind {
@@ -627,8 +638,8 @@ impl<G: Fn() -> Result<()>> Store<G> {
             ),
         }
     }
-    /// Make room before a new row: retire finished rows beyond a recent history
-    /// and plans abandoned for an hour, each by its exact retained inode.
+    /// Make room before a new row: retire finished and uncertain rows beyond a
+    /// recent history and plans abandoned for an hour, each by its exact retained inode.
     fn retire(&mut self) -> Result<()> {
         if self.epochs.len() + self.held.len() + 8 < CAPACITY {
             return Ok(());
@@ -637,23 +648,27 @@ impl<G: Fn() -> Result<()>> Store<G> {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
         let mut finished = Vec::new();
+        let mut uncertain = Vec::new();
         let mut abandoned = Vec::new();
         for (id, epoch) in &self.epochs {
             let modified = epoch.identity.3;
             if self.finished(&epoch.body) {
                 finished.push((modified, id.clone()));
+            } else if self.unsettled(&epoch.body) {
+                uncertain.push((modified, id.clone()));
             } else if self.unsubmitted(&epoch.body) && now - modified > ABANDONED_PLAN_SECONDS {
                 abandoned.push(id.clone());
             }
         }
-        finished.sort();
-        let excess = finished.len().saturating_sub(RETAINED_FINISHED);
-        let victims = finished
-            .into_iter()
-            .take(excess)
-            .map(|(_, id)| id)
-            .chain(abandoned)
-            .collect::<Vec<_>>();
+        let mut victims = abandoned;
+        for (mut rows, retained) in [
+            (finished, RETAINED_FINISHED),
+            (uncertain, RETAINED_UNCERTAIN),
+        ] {
+            rows.sort();
+            let excess = rows.len().saturating_sub(retained);
+            victims.extend(rows.into_iter().take(excess).map(|(_, id)| id));
+        }
         self.remove(victims)
     }
     #[allow(unsafe_code, reason = "Linux syscall ABI (unlinkat).")]

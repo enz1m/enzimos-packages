@@ -272,6 +272,35 @@ fn unused_plans_never_refuse_the_next_one() {
 }
 
 #[test]
+fn old_uncertain_jobs_make_room_for_new_ones() {
+    let _fork_guard = crate::LOCK_FIXTURE_GUARD.lock().unwrap();
+    let temp = protected_temp();
+    let ledger = temp.path().join("backend-operations");
+    let owner = enzimos_platform::process_identity::effective_uid();
+    drop(Store::open_owned(&ledger, owner, || Ok(())).unwrap());
+    let uncertain = |n: u32, operation| {
+        let id = format!("{n:032x}");
+        let mut row = record::initial(&id, USER, operation, value!({"n":n})).unwrap();
+        row["state"] = value!("uncertain");
+        plant_row(&ledger, &format!("{id}.json"), &row);
+    };
+    // The oldest row still decides a staged update.
+    uncertain(0, "update-apply");
+    for n in 1..CAPACITY as u32 {
+        uncertain(n, "backup-create");
+    }
+    let mut store = Store::open_owned(&ledger, owner, || Ok(())).unwrap();
+    store
+        .plan(ID, USER, "live-update-check", || {
+            Ok(value!({"mode":"managed"}))
+        })
+        .unwrap();
+    let kept = |n: usize| store.epochs.contains_key(&format!("{n:032x}"));
+    assert!(kept(0) && !kept(1) && kept(CAPACITY - 1));
+    assert_eq!(store.epochs.len(), 1 + RETAINED_UNCERTAIN + 1);
+}
+
+#[test]
 fn an_unreadable_in_flight_operation_refuses_only_retirement() {
     let _fork_guard = crate::LOCK_FIXTURE_GUARD.lock().unwrap();
     let temp = protected_temp();
