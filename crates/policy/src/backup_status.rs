@@ -311,6 +311,8 @@ impl<'a> Status<'a> {
             Some(configuration) => configuration.value()["destination_uuid"].clone(),
             None => self.guard.configuration["filesystem_uuid"].clone(),
         };
+        // A board starts from partitions that no backup holds.
+        result["whole_system_restore"] = value!(!crate::boot_management::depthcharge()?);
         result["running"] = crate::backup_running::read();
         result["remote_copy"] = crate::backup_run_status::remote_copy();
         result["remote"] = remote_summary(self.remote.body.as_deref().map(Vec::as_slice));

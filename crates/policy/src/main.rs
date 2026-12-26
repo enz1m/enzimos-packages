@@ -551,6 +551,11 @@ fn run(args: &[String]) -> Result<Value> {
             )
         }
         ("backup", "restore-system" | "restore-complete") => {
+            require(
+                !enzimos_policy::boot_management::depthcharge()?,
+                "a whole system cannot be put back on this board; install enzimOS again, \
+                 then bring back your files",
+            )?;
             enzimos_policy::backup_restic_runtime::system_restore::stage_auto_locked(
                 &lock,
                 &options["snapshot"],

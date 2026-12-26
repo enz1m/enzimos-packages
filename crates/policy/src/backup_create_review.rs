@@ -183,12 +183,12 @@ fn document(
     )?;
     let image = Image::open()?;
     let authority = crate::authority_mount::Authority::observe(guard)?;
-    let kernels = crate::update_plan::installed_kernels()?;
+    let kernels = crate::update_plan::bootable_kernels()?;
     let modules = files::directory(Path::new("/usr/lib/modules"), Some(0))?;
     let mut hashes = value!({});
     let mut held = Vec::new();
-    for flavor in ["linux", "linux-lts"] {
-        let version = enzimos_platform::json::string(&kernels[flavor])?;
+    for (flavor, version) in json::object(&kernels)? {
+        let version = json::string(version)?;
         crate::identity::safe_id(version)?;
         let file = files::open_relative(&modules, Path::new(&format!("{version}/vmlinuz")))?;
         let (_, hash) = stream_copy::hash_borrowed(&file, 128 * 1024 * 1024, Some(0))?;
@@ -209,7 +209,7 @@ fn document(
         )?;
     }
     require(
-        crate::update_plan::installed_kernels()? == document["kernels"],
+        crate::update_plan::bootable_kernels()? == document["kernels"],
         "review kernel packages changed",
     )?;
     authority.recheck(guard)?;

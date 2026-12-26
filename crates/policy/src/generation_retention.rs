@@ -504,8 +504,8 @@ pub(crate) fn remove_staging_tree(
     parent.sync_all()?;
     Ok(members)
 }
-/// [`remove_tree`] for a private (0700) tree of `owner`; backup history
-/// removes failed backups' staging with it.
+/// [`remove_tree`] for a tree of `owner` in a private folder; backup history
+/// removes failed backups' staging with it. A copied boot folder is 0755.
 pub(crate) fn remove_owned_tree(
     parent: &File,
     name: &str,
@@ -519,7 +519,7 @@ pub(crate) fn remove_owned_tree(
     let m = top.metadata()?;
     require(
         m.uid() == owner
-            && m.mode() & 0o7777 == 0o700
+            && matches!(m.mode() & 0o7777, 0o700 | 0o755)
             && m.dev() == device
             && mount_identity::id(top.as_fd(), true)? == mount,
         "foreign or independently mounted update resource",

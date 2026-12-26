@@ -73,6 +73,50 @@ fn boot_uuid(body: &[u8]) -> Result<String> {
     }
     found.ok_or_else(|| Error("captured root has no explicit ESP binding".into()))
 }
+/// What a backup keeps of the way this system starts.
+enum Boot {
+    /// The mounted EFI partition.
+    Efi(Volume),
+    /// A board starts from its own signed partitions, which only its installer
+    /// and updates can build, so the backup keeps the captured kernel options.
+    Board(File, files::FileIdentity),
+}
+impl Boot {
+    fn observe(root: &File, fstab: &[u8]) -> Result<Self> {
+        if crate::boot_management::depthcharge()? {
+            let options = files::directory_relative(root, Path::new("etc/kernel"), Some(0))?;
+            let epoch = files::identity(&options.metadata()?);
+            return Ok(Self::Board(options, epoch));
+        }
+        let volume = Volume::observe()?;
+        require(
+            volume.uuid.eq_ignore_ascii_case(&boot_uuid(fstab)?),
+            "current ESP differs from captured root fstab",
+        )?;
+        Ok(Self::Efi(volume))
+    }
+    fn directory(&self) -> &File {
+        match self {
+            Self::Efi(volume) => &volume.directory,
+            Self::Board(directory, _) => directory,
+        }
+    }
+    fn uuid(&self) -> Option<&str> {
+        match self {
+            Self::Efi(volume) => Some(&volume.uuid),
+            Self::Board(..) => None,
+        }
+    }
+    fn recheck(&self) -> Result<()> {
+        match self {
+            Self::Efi(volume) => volume.recheck(),
+            Self::Board(directory, epoch) => require(
+                files::identity(&directory.metadata()?) == *epoch,
+                "captured kernel options changed",
+            ),
+        }
+    }
+}
 struct Node {
     relative: PathBuf,
     file: File,
@@ -570,7 +614,7 @@ pub(crate) struct Captured<'s, 'g> {
     snapshot: Snapshot<'s, 'g>,
     attempt: &'s Attempt<'g>,
     lock: &'s files::Lock,
-    volume: Volume,
+    boot: Boot,
     fstab: File,
     fstab_epoch: files::FileIdentity,
     registry: File,
@@ -648,7 +692,7 @@ impl<'s, 'g> Captured<'s, 'g> {
         self.snapshot.recheck()?;
         self.attempt
             .require_original(self.snapshot.guard(), self.lock)?;
-        self.volume.recheck()?;
+        self.boot.recheck()?;
         self.record.recheck()?;
         let named_registry =
             files::directory_relative(self.snapshot.guard().control(), Path::new(FOLDER), Some(0))?;
@@ -754,13 +798,8 @@ pub(crate) fn capture<'s, 'g>(
     let snapshot = root.duplicate_original()?;
     let fstab = files::open_relative(snapshot.original_directory()?, Path::new("etc/fstab"))?;
     let body = files::read_file(&fstab, 1024 * 1024, Some(0), true)?;
-    let expected = boot_uuid(&body)?;
     let fstab_epoch = files::identity(&fstab.metadata()?);
-    let volume = Volume::observe()?;
-    require(
-        volume.uuid.eq_ignore_ascii_case(&expected),
-        "current ESP differs from captured root fstab",
-    )?;
+    let boot = Boot::observe(snapshot.original_directory()?, &body)?;
     let started = Instant::now();
     let bound = std::cell::Cell::new(Duration::from_secs(600));
     let mut check = || {
@@ -768,7 +807,7 @@ pub(crate) fn capture<'s, 'g>(
         attempt.require_original(snapshot.guard(), lock)?;
         packages.require_original(attempt, lock)?;
         flatpak.require_original(attempt, lock)?;
-        volume.recheck()?;
+        boot.recheck()?;
         require(
             started.elapsed() < bound.get(),
             "bounded original boot capture deadline",
@@ -782,7 +821,7 @@ pub(crate) fn capture<'s, 'g>(
             "captured fstab changed",
         )
     };
-    let original = Tree::scan(&volume.directory, 0, &mut check)?;
+    let original = Tree::scan(boot.directory(), 0, &mut check)?;
     require(original.bytes > 0, "original boot tree has no artifacts")?;
     bound.set(capture_bound(original.bytes));
     check()?;
@@ -802,7 +841,7 @@ pub(crate) fn capture<'s, 'g>(
     )?;
     let mut value = value!({"schema":1,"id":id,"role":"backup-boot-capture","phase":"entered","boot_id":operation::boot_id()?,
         "root_snapshot":snapshot.evidence()?,"attempt":attempt.evidence()?,
-        "package_capture":packages.evidence()?,"flatpak_capture":flatpak.evidence()?,"captured_under_barriers":true,"esp_uuid":volume.uuid,"fstab":fstab_epoch,"fstab_sha256":json::sha256(&body),
+        "package_capture":packages.evidence()?,"flatpak_capture":flatpak.evidence()?,"captured_under_barriers":true,"esp_uuid":boot.uuid(),"board_partitions_excluded":boot.uuid().is_none(),"fstab":fstab_epoch,"fstab_sha256":json::sha256(&body),
         "source_tree":original.evidence(),"output_tree":null,"sha256":null,"source_mounts_admitted":false,"transfer_complete":false,"backup_complete":false});
     let mut record = Retained::create(
         &registry,
@@ -876,7 +915,7 @@ pub(crate) fn capture<'s, 'g>(
         snapshot,
         attempt,
         lock,
-        volume,
+        boot,
         fstab,
         fstab_epoch,
         registry,

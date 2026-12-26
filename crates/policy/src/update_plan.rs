@@ -23,6 +23,15 @@ pub(crate) fn kernel_listing(body: &str) -> Result<String> {
     require(releases.len() == 1, "installed kernel release ambiguous")?;
     Ok(identity::safe_id(releases[0])?.into())
 }
+/// The kernels this installation boots: a depthcharge board has no fallback flavor.
+pub(crate) fn bootable_kernels() -> Result<Value> {
+    if !crate::boot_management::depthcharge()? {
+        return installed_kernels();
+    }
+    let body = operation::update_query("/usr/bin/pacman", &["-Qlq", "linux"], 2 * 1024 * 1024)?;
+    let body = std::str::from_utf8(&body).map_err(|_| Error("kernel listing encoding".into()))?;
+    Ok(value!({"linux": kernel_listing(body)?}))
+}
 pub(crate) fn installed_kernels() -> Result<Value> {
     let mut result = value!({});
     for flavor in ["linux", "linux-lts"] {

@@ -109,7 +109,15 @@ impl Authority {
     /// Fails when a file is missing or unsafe.
     pub fn files(&self) -> Result<BTreeMap<String, Vec<u8>>> {
         let mut result = BTreeMap::new();
+        // A board installation keeps no record of approved packager keys.
+        let board = crate::boot_management::depthcharge()?;
         for name in authority::FILES {
+            if board
+                && name == "approved.trust"
+                && files::optional_relative(&self.directory, Path::new(name))?.is_none()
+            {
+                continue;
+            }
             let file = files::open_relative(&self.directory, Path::new(name))?;
             require(
                 mount_identity::id(file.as_fd(), true)? == self.unique,
