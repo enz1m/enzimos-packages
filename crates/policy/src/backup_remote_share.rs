@@ -184,7 +184,9 @@ fn replaces(current: Option<&Value>, new: &Value) -> bool {
     current.is_some_and(|current| {
         endpoint::server(new)
             && endpoint::validate(current).is_ok()
-            && !(endpoint::server(current) && current["repository"] == new["repository"])
+            && !(endpoint::server(current)
+                && current["repository"] == new["repository"]
+                && current["ca_pem"] == new["ca_pem"])
     })
 }
 fn optional(path: &Path) -> Result<Option<File>> {
@@ -498,6 +500,131 @@ pub fn setup_locked(
         "retired":removed,"scheduler_enabled":false}),
     )
 }
+// A sync error can be reported after rename. Only prefixes of the
+// publication order can result from an interrupted renewal.
+fn renewal_prefix(old: &Value, next: &Value, pin: &Value, receipt: &Value, live: &Value) -> bool {
+    [pin, receipt, live]
+        .into_iter()
+        .try_fold(false, |saw_old, digest| {
+            if digest == old {
+                Some(true)
+            } else if digest == next && !saw_old {
+                Some(false)
+            } else {
+                None
+            }
+        })
+        .is_some()
+}
+
+/// Follow an authenticated rename using only the installed credentials.
+///
+/// # Errors
+/// Refuses a stale pairing, an unfinished rotation, or anything other than
+/// the already pinned repository. This operation never initializes a share.
+pub fn renew_locked(
+    guard: &Guard,
+    lock: &files::Lock,
+    previous: &Value,
+    destination: &Value,
+    authorize: &mut dyn FnMut() -> Result<()>,
+) -> Result<Value> {
+    use crate::{backup_remote_record as record, control_record::Observation};
+    crate::operation::root_only()?;
+    crate::namespaces::initial()?;
+    let mut permission = || {
+        authorize()?;
+        guard.recheck()?;
+        lock.recheck()
+    };
+    permission()?;
+    rotation_blocks(Path::new(crate::operation::CONTROL))?;
+    let inputs = crate::backup_remote_inputs::Inputs::observe(guard)?;
+    let old = selection(previous)?;
+    let next = selection(destination)?;
+    require(
+        endpoint::server(&old)
+            && endpoint::server(&next)
+            && (inputs.configuration(guard)? == &old || inputs.configuration(guard)? == &next)
+            && old["repository"] == next["repository"]
+            && old["port"] == next["port"]
+            && old["ca_pem"] != next["ca_pem"],
+        "remote-share-in-use",
+    )?;
+    let observe = |name: &str| {
+        Observation::open(
+            guard.control(),
+            Path::new(name),
+            32768,
+            guard.control_mount_id(),
+        )
+    };
+    let mut pin = observe("backup-remote-pin.json")?;
+    let mut receipt = observe("backup-remote-init.json")?;
+    let old_pin = pin.value()?.clone();
+    let old_receipt = receipt.value()?.clone();
+    record::pin(&old_pin)?;
+    record::initialization(&old_receipt)?;
+    let mut previous_bytes = json::canonical(&old)?;
+    previous_bytes.push(b'\n');
+    let mut bytes = json::canonical(&next)?;
+    bytes.push(b'\n');
+    let next_digest = value!(json::sha256(&bytes));
+    let live_digest = &inputs.binding(guard)?["configuration_sha256"];
+    require(
+        renewal_prefix(
+            &value!(json::sha256(&previous_bytes)),
+            &next_digest,
+            &old_pin["configuration_sha256"],
+            &old_receipt["configuration_sha256"],
+            live_digest,
+        ),
+        "remote-repository-foreign",
+    )?;
+    let descriptors = inputs.descriptors(guard)?;
+    let share = File::from(descriptors[2].try_clone_to_owned()?);
+    let credential = File::from(descriptors[1].try_clone_to_owned()?);
+    let runtime = Runtime::create(&files::random_hex(16)?, &mut permission)?;
+    let (attachment, endpoint) = super::remote_share(&next, &share)?;
+    let mut boundary = || {
+        permission()?;
+        inputs.recheck(guard)?;
+        pin.recheck()?;
+        receipt.recheck()?;
+        runtime.recheck()?;
+        attachment.recheck()
+    };
+    match runtime.share_probe(&attachment, &endpoint, &credential, &mut boundary)? {
+        Probe::Opened(id) if old_pin["repository_id"] == id => {}
+        Probe::Opened(_) | Probe::Absent => return Err(Error("remote-repository-foreign".into())),
+        other => return Err(probe_failure(&other)),
+    }
+    let mut new_receipt = old_receipt.clone();
+    new_receipt["configuration_sha256"] = next_digest.clone();
+    let new_pin = record::new_pin(&old_pin["repository_id"], &new_receipt)?;
+    let parent = files::directory(Path::new(ETC), Some(0))?;
+    let original = File::from(descriptors[0].try_clone_to_owned()?);
+    boundary()?;
+    // The pin blocks copies until the endpoint is published last.
+    if old_pin != new_pin {
+        pin.replace_original(&new_pin)?;
+    }
+    if old_receipt != new_receipt {
+        receipt.replace_original(&new_receipt)?;
+    }
+    if *live_digest != next_digest {
+        files::atomic_replace_original(
+            &parent,
+            Path::new("backup-remote.json"),
+            &bytes,
+            0o600,
+            Some(0),
+            32768,
+            &original,
+        )?;
+    }
+    Ok(value!({"schema":1,"status":"remote-server-renewed"}))
+}
 /// Test the configured share: whether the NAS answers, accepts the share
 /// account, and what the repository folder holds. Failures of the share are
 /// results here, not errors.
@@ -664,6 +791,28 @@ pub(crate) fn readiness(configuration_bytes: &[u8]) -> Value {
 mod tests {
     use super::*;
     #[test]
+    fn only_ordered_renewal_steps_can_resume() {
+        let old = &value!("old");
+        let next = &value!("next");
+        for pin in [old, next, &value!("foreign")] {
+            for receipt in [old, next, &value!("foreign")] {
+                for live in [old, next, &value!("foreign")] {
+                    assert_eq!(
+                        renewal_prefix(old, next, pin, receipt, live),
+                        [
+                            [old, old, old],
+                            [next, old, old],
+                            [next, next, old],
+                            [next, next, next]
+                        ]
+                        .contains(&[pin, receipt, live]),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn wrong_repository_password_is_refused_not_overwritten() {
         let wrong = b"Fatal: wrong password or no key found\n";
         assert_eq!(probe(Some(12), None, b"", wrong), Probe::PasswordRefused);
@@ -703,6 +852,10 @@ mod tests {
         let mut renamed = configuration.clone();
         renamed["host"] = value!("attic.local");
         assert!(!replaces(Some(&configuration), &renamed));
+        let mut unrelated = renamed.clone();
+        unrelated["ca_pem"] =
+            value!("-----BEGIN CERTIFICATE-----\nBBBB\n-----END CERTIFICATE-----\n");
+        assert!(replaces(Some(&configuration), &unrelated));
         renamed["repository"] = value!("other");
         assert!(replaces(Some(&configuration), &renamed));
         assert!(!replaces(None, &renamed));

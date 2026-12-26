@@ -43,6 +43,13 @@ pub(crate) fn run(
                 &mut permission,
             )
         }
+        (None, Some("renew-server")) => remote_share::renew_locked(
+            guard,
+            &lock,
+            &request["previous"],
+            &request["destination"],
+            &mut permission,
+        ),
         (None, Some("test")) => remote_share::test_locked(guard, &lock, &mut permission),
         (None, Some("remove")) => remote_share::remove_locked(guard, &lock, &mut permission),
         _ => Err(Error("operation-unavailable".into())),
