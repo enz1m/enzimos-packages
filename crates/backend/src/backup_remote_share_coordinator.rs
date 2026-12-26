@@ -43,6 +43,18 @@ pub(crate) fn run(
                 &mut permission,
             )
         }
+        (None, Some("read-older")) => {
+            if repository.is_some() {
+                return Err(Error("wire-signature".into()));
+            }
+            enzimos_policy::backup_restic_runtime::share_reader::older_points(
+                guard,
+                &lock,
+                &request["source"],
+                share.ok_or_else(|| Error("wire-signature".into()))?,
+                &mut permission,
+            )
+        }
         (None, Some("renew-server")) => remote_share::renew_locked(
             guard,
             &lock,

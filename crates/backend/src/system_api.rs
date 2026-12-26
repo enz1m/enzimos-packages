@@ -247,7 +247,7 @@ impl<P: Provider> Api<P> {
             "login_appearance":{"method":"LoginAppearance(sh)->s","sharing":"LoginSharing(s)->s","available":self.provider.login_appearance_supported(),"runtime_qualified":true,"ui_qualified":true},
             "backup_recovery":{"schema":1,"export":"BackupRecoveryExport(s)->sh","confirm":"BackupRecoveryConfirm(s)->s","runtime_qualified":false,"ui_qualified":false,"physical_copy_verified":false,"automatic_backup_enabled":false},
             "backup_remote_share":{"schema":1,"setup":"BackupRemoteShareSetup(sah)->s","control":"BackupRemoteShare(s)->s",
-                "actions":["test","remove","renew-server"],"authorization":"dev.enzim.system.backup-setup","sealed_input_only":true,
+                "actions":["test","remove","renew-server","read-older"],"authorization":"dev.enzim.system.backup-setup","sealed_input_only":true,
                 "available":self.provider.backup_supported(),"runtime_qualified":false,"ui_qualified":false},
             "backup_create":{"schema":1,"destinations":["drive","share"],"status_field":"primary",
                 "share_only":"without a backup drive, backup-create and the schedule write the full backup into the ready NAS share",
@@ -530,7 +530,15 @@ impl<P: Provider> Handler for Api<P> {
     }
     fn retained(&self) -> bool {
         // An idle bar still needs to receive the next sleep signal.
-        self.light_bar.is_some()
+        enzimos_policy::backup_restic_runtime::share_reader::source_lifetime().is_some()
+            || self.light_bar.is_some()
+    }
+
+    async fn retention_changed(&self) {
+        match enzimos_policy::backup_restic_runtime::share_reader::source_lifetime() {
+            Some(remaining) => tokio::time::sleep(remaining).await,
+            None => std::future::pending().await,
+        }
     }
 
     fn stale(&self) -> bool {

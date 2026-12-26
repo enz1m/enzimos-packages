@@ -38,10 +38,24 @@ pub(crate) type Query<'a> = dyn FnMut(SelectiveTask, Stdout<'_>) -> Result<()> +
 pub(crate) fn read<T>(
     guard: &Guard,
     lock: &files::Lock,
+    earlier: Option<(u32, &str)>,
     selection: &SelectedFile,
     tick: &dyn Fn() -> Result<()>,
     body: impl FnOnce(&mut Query<'_>) -> Result<T>,
 ) -> Result<T> {
+    if let Some((uid, token)) = earlier {
+        return share_reader::older_selected(
+            guard,
+            uid,
+            token,
+            selection,
+            &|| {
+                lock.recheck()?;
+                tick()
+            },
+            body,
+        );
+    }
     if crate::backup_destination_attach::from_share()? {
         return share_reader::selected(guard, selection, tick, body);
     }
