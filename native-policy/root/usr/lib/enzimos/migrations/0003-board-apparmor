@@ -1,0 +1,31 @@
+#!/usr/bin/bash
+# SPDX-License-Identifier: MIT
+# Board installers wrote kernel options without an LSM list, and the Arch
+# kernel leaves AppArmor off by default. The next boot set takes the options
+# from this file; both boot slots stay as they are until then.
+set -eu
+export LC_ALL=C
+root=${1:-/}
+file=$root/etc/kernel/cmdline
+# Only a board that starts from its own boot partitions reads this file.
+[[ $(cat -- "$root/etc/enzimos/boot-management.json" 2>/dev/null) == '{"schema":1,"provider":"depthcharge-android-v4"}' ]] || exit 0
+[[ $(cat -- "$root/sys/class/dmi/id/sys_vendor" 2>/dev/null) == Google ]] || exit 0
+[[ $(cat -- "$root/sys/class/dmi/id/product_name" 2>/dev/null) == Lapis ]] || exit 0
+[[ ! -e $root/sys/firmware/efi ]] || exit 0
+[[ -f $file && ! -L $file ]] || exit 0
+options=$(< "$file")
+# An owner's own choice of security modules decides.
+[[ ! " ${options//[[:space:]]/ } " =~ \ (lsm|security|apparmor)= ]] || exit 0
+options+=' lsm=landlock,lockdown,yama,integrity,apparmor,bpf'
+# The boot partitions hold less than 1536 bytes. An update adds the names of
+# the new system and slot, at most 160 bytes; a longer line would refuse it.
+(( ${#options} + 160 < 1536 )) || { echo "The kernel options leave no room to turn AppArmor on."; exit 75; }
+draft=$(mktemp "$file.XXXXXX")
+trap 'rm -f -- "$draft"' EXIT
+printf '%s\n' "$options" > "$draft"
+chown --reference="$file" -- "$draft"
+chmod --reference="$file" -- "$draft"
+sync -- "$draft"
+mv -fT -- "$draft" "$file"
+sync -- "${file%/*}"
+echo "Turned AppArmor on in the kernel options; it starts with the next system update."
