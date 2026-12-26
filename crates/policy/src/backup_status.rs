@@ -356,7 +356,9 @@ impl<'a> Status<'a> {
                     result[key] = value.clone();
                 }
             }
-            result["run"] = crate::backup_run_status::read();
+            result["run"] = crate::backup_run_status::observed(json::string(
+                &configuration.value()["destination_uuid"],
+            )?);
             result["pending_removals"] = value!(crate::backup_removals::pending().len());
             let last = result["retention"]["last_cleanup"]["local"].clone();
             result["repository_bytes_measured"] = last["used_bytes"].clone();

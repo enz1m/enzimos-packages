@@ -17,13 +17,15 @@ use crate::{
 };
 use enzimos_platform::{Error, Result, files, require};
 use serde_json::Value;
-use std::path::Path;
+use std::{os::fd::AsFd, path::Path};
 
 const TARGET: &str = "/backup-repository";
 /// Typed refusal: the configured backup drive is not attached.
 pub(crate) const ABSENT: &str = "backup-destination-absent";
 /// Typed refusal: another program uses the drive in a way that prevents this.
 pub const BUSY: &str = "backup-destination-busy";
+/// Typed refusal: something other than the backup drive is mounted at its place.
+pub(crate) const OCCUPIED: &str = "backup-destination-occupied";
 /// Typed refusal: neither a backup drive nor a ready NAS share is set up.
 pub const NOT_CONFIGURED: &str = "backup-destination-not-configured";
 /// Typed refusal: a read-only query found the configured repository unmounted.
@@ -34,18 +36,40 @@ pub(crate) const NOT_MOUNTED: &str = "backup-destination-not-mounted";
 ///
 /// # Errors
 ///
-/// Fails when the destination mount is ambiguous or nested.
+/// `BUSY` while another operation has the drive mounted over the Root's own
+/// stub directory; `OCCUPIED` for any other stacked or nested mount.
 pub fn mounted() -> Result<bool> {
     let rows = storage_runtime::rows()?;
     let mounts = rows
         .iter()
         .filter(|row| row.target == TARGET || row.target.starts_with("/backup-repository/"))
         .collect::<Vec<_>>();
+    let own_stub = mounts.first().is_some_and(|first| {
+        rows.iter().any(|root| {
+            root.target == "/" && (root.major, root.minor) == (first.major, first.minor)
+        })
+    });
     require(
         mounts.is_empty() || mounts.len() == 1 && mounts[0].target == TARGET,
-        "ambiguous or nested configured destination mount refused",
+        if own_stub { BUSY } else { OCCUPIED },
     )?;
     Ok(!mounts.is_empty())
+}
+/// Refuses anything visible at the target except the filesystem `uuid` or the
+/// Root's own stub on `source`, whoever owns it and whatever its type.
+pub(crate) fn unoccupied(uuid: &str, source: &str) -> Result<()> {
+    let rows = storage_runtime::rows()?;
+    let Some(row) = rows.iter().rfind(|row| row.target == TARGET) else {
+        return Ok(());
+    };
+    let stub = row.root.ends_with(TARGET);
+    let visible = std::fs::File::open(TARGET)?;
+    require(
+        crate::filesystem::observe(visible.as_fd()).is_ok_and(|seen| {
+            seen["filesystem_uuid"] == uuid || stub && seen["filesystem_uuid"] == source
+        }),
+        OCCUPIED,
+    )
 }
 /// The one attached candidate whose filesystem UUID is the configured one.
 /// No candidate at all is the typed `backup-destination-absent` refusal.

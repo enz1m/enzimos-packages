@@ -208,6 +208,10 @@ impl<'a> Destination<'a> {
             source.configuration["filesystem_uuid"] != uuid,
             "backup destination must be independent of source/control filesystem",
         )?;
+        crate::backup_destination_attach::unoccupied(
+            uuid,
+            enzimos_platform::json::string(&source.configuration["filesystem_uuid"])?,
+        )?;
         let root = files::directory(Path::new(MOUNT), Some(0))?;
         let unique = mount_identity::id(root.as_fd(), true)?;
         let normal = mount_identity::id(root.as_fd(), false)?;
@@ -221,7 +225,7 @@ impl<'a> Destination<'a> {
         )?;
         require(
             filesystem["filesystem_uuid"] == uuid,
-            "backup destination filesystem mismatch",
+            crate::backup_destination_attach::OCCUPIED,
         )?;
         let mount = mount(&storage_runtime::rows()?, normal)?;
         let topology = topology::mounted_btrfs(uuid)?;
