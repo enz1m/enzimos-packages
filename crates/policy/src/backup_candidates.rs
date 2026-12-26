@@ -367,7 +367,7 @@ impl Discovery {
                 Instant::now() < deadline,
                 "backup discovery deadline exhausted",
             )?;
-            let mut candidate = value!({"model":label(row["model"].as_str()),"label":label(row["label"].as_str()),"bytes":row["size"],"filesystem_uuid_hint":row["uuid"].as_str().filter(|s|identity::uuid(s).is_ok()),"selection_id":null,"filesystem_verified":false,"state":"unavailable","reason":reason(row,&self.devices)});
+            let mut candidate = value!({"model":label(row["model"].as_str()),"label":label(row["label"].as_str()),"bytes":row["size"],"device":row["maj:min"],"filesystem_uuid_hint":row["uuid"].as_str().filter(|s|identity::uuid(s).is_ok()),"selection_id":null,"filesystem_verified":false,"state":"unavailable","reason":reason(row,&self.devices)});
             if candidate["reason"].is_null() {
                 match Device::open(row, &self.source) {
                     Ok(device) => {
