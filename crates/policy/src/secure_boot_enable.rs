@@ -24,7 +24,6 @@ use std::{
         unix::fs::MetadataExt,
     },
     path::Path,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 const ATTEMPT: &str = "enable-attempt.json";
