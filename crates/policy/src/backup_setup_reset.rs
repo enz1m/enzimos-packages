@@ -348,7 +348,9 @@ fn probe(uuid: &str, source_uuid: &str) -> Result<Repository> {
     configure(0, Some(c"ro"), None)?;
     configure(1, Some(c"rescue"), Some(c"nologreplay"))?;
     configure(1, Some(c"subvolid"), Some(c"5"))?;
-    // CREATE_EXCL: refuse to share a superblock that is still in use elsewhere.
+    // CREATE_EXCL: refuse to share a superblock that is still in use elsewhere,
+    // after taking it back from apps that copied the interrupted mount.
+    crate::backup_review_mount::released(uuid, crate::backup_review_mount::CLOSE_LIMIT)?;
     configure(8, None, None)?;
     // Detached: never attached to any path; released when the fd closes.
     // SAFETY: fsmount takes no pointers and `context` keeps the descriptor open.

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
-//! Identity-checked rollback of a mount this process attached but did not close.
+//! Identity-checked removal of a mount this process attached.
 //!
-//! Normal closure stays with the owner (recheck, then a plain unmount). This is
-//! the failure path: an error, an early return or a panic after attachment must
-//! never leave the mount behind. Only the mount whose unique ID is on top of
-//! the fixed target is touched; anything else is refused and logged.
+//! The owner calls it to close normally, after its own rechecks. An error, an
+//! early return or a panic after attachment never leaves the mount behind. Only
+//! the mount whose unique ID is on top of the fixed target is touched; anything
+//! else is refused and logged.
 use enzimos_platform::{Error, Result, mount_identity, require};
 use std::{
     ffi::CStr,
@@ -100,8 +100,8 @@ pub(crate) fn rollback(
     require(gone, "owned mount still present after rollback")?;
     Ok(outcome)
 }
-/// Armed from the moment of attachment until the owner's normal unmount
-/// succeeds. Dropping it armed (error, early return, panic) rolls back.
+/// Armed from the moment of attachment until the owner releases it. Dropping it
+/// armed (error, early return, panic) rolls back.
 pub(crate) struct Armed {
     target: &'static CStr,
     unique: u64,
@@ -124,11 +124,7 @@ impl Armed {
             armed: true,
         }
     }
-    /// Normal closure succeeded; nothing remains to roll back.
-    pub(crate) fn disarm(&mut self) {
-        self.armed = false;
-    }
-    /// Roll back now (once). The outcome is always written to the journal.
+    /// Remove the mount now (once). The outcome is always written to the journal.
     pub(crate) fn release(&mut self) -> Result<()> {
         self.release_with(&Live)
     }
@@ -141,14 +137,14 @@ impl Armed {
         match rollback(kernel, self.target, self.unique, self.normal) {
             Ok(outcome) => {
                 eprintln!(
-                    "enzimos-backup-setup: rollback of {} at {target}: {outcome:?}",
+                    "enzimos-backup-setup: removal of {} at {target}: {outcome:?}",
                     self.label
                 );
                 Ok(())
             }
             Err(error) => {
                 eprintln!(
-                    "enzimos-backup-setup: rollback of {} at {target} FAILED: {}",
+                    "enzimos-backup-setup: removal of {} at {target} FAILED: {}",
                     self.label,
                     crate::diagnostic::bounded(&error.0)
                 );

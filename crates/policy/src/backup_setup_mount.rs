@@ -172,11 +172,25 @@ pub(crate) struct Owned {
     rollback: crate::mount_rollback::Armed,
 }
 impl Owned {
-    #[allow(unsafe_code, reason = "Linux syscall ABI (ioctl, openat, syscall).")]
     fn create(
         selection: &Selection<'_>,
         area: &crate::backup_private_area::Area<'_>,
         preflight: &dyn Fn() -> Result<()>,
+    ) -> Result<Self> {
+        let creation = crate::backup_review_mount::creation(selection.uuid_hint())?;
+        let created = Self::create_instance(selection, area, preflight, creation);
+        if creation == 8 {
+            created
+        } else {
+            created.map_err(|error| crate::backup_review_mount::busy(&error))
+        }
+    }
+    #[allow(unsafe_code, reason = "Linux syscall ABI (ioctl, openat, syscall).")]
+    fn create_instance(
+        selection: &Selection<'_>,
+        area: &crate::backup_private_area::Area<'_>,
+        preflight: &dyn Fn() -> Result<()>,
+        creation: u32,
     ) -> Result<Self> {
         let core = area.core()?;
         selection.recheck_area(&core)?;
@@ -192,7 +206,7 @@ impl Owned {
         configure(&context, 0, Some(c"rw"), None)?;
         configure(&context, 1, Some(c"subvolid"), Some(c"5"))?;
         preflight()?;
-        configure(&context, 8, None, None)?;
+        configure(&context, creation, None, None)?;
         preflight()?;
         // SAFETY: fsmount takes no pointers and `context` keeps the descriptor open.
         let mount = descriptor(unsafe {
@@ -326,34 +340,43 @@ impl Owned {
             "original owned writable mount changed; cleanup refused",
         )
     }
-    #[allow(unsafe_code, reason = "Linux syscall ABI (umount2).")]
+    /// Write everything to the drive and unmount it. `true`: a program still
+    /// holds the drive, which is safe to report after the data is written.
+    #[allow(unsafe_code, reason = "Linux syscall ABI (syncfs).")]
     fn close(
         mut self,
         selection: &Selection<'_>,
         lock: &files::Lock,
         area: &crate::backup_private_area::Area<'_>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         lock.recheck()?;
         area.owns(&self.area)?;
         selection.recheck_attached(&self)?;
         self.recheck_kernel()?;
+        require(
+            self.root
+                .as_ref()
+                // SAFETY: syncfs takes no pointers and the descriptor stays open.
+                .is_some_and(|root| unsafe { libc::syncfs(root.as_raw_fd()) } == 0),
+            "backup drive could not be written completely",
+        )?;
         drop(self.root.take());
         drop(self.mount.take());
-        // Root-protected fixed target; original kernel identity checked immediately
-        // before closing our references. Never force/lazy-detach/busy-retry.
-        require(
-            // SAFETY: The path is a NUL-terminated literal.
-            unsafe { libc::umount2(c"/backup-repository".as_ptr(), 0) } == 0,
-            "normal owned setup unmount failed; journal retained",
-        )?;
-        self.rollback.disarm();
+        // The identity was just checked. A mount that a program still uses is
+        // detached, which hides it from everyone else.
+        self.rollback.release()?;
         self.area.uncovered()?;
-        crate::backup_review_mount::wait_closed(enzimos_platform::json::string(
-            &self.filesystem["filesystem_uuid"],
-        )?)?;
+        let released = crate::backup_review_mount::released(
+            enzimos_platform::json::string(&self.filesystem["filesystem_uuid"])?,
+            crate::backup_review_mount::CLOSE_LIMIT,
+        )?;
+        if !released {
+            eprintln!("enzimos-backup: drive unmounted, but another program still uses it");
+        }
         selection.recheck_area(&self.area)?;
         drop(self.area);
-        lock.recheck()
+        lock.recheck()?;
+        Ok(!released)
     }
 }
 /// The reviewed destination mounted writable for a setup body.
@@ -377,8 +400,8 @@ impl Scope<'_, '_, '_> {
         self.review.document_recheck()?;
         (self.authorize)()
     }
-    /// Borrow only during the body. Outstanding clones/children prevent normal
-    /// unmount and durable completion; no descriptor number enters a receipt.
+    /// Borrow only during the body. Outstanding clones/children keep the drive
+    /// in use after the unmount; no descriptor number enters a receipt.
     ///
     /// # Errors
     ///
@@ -407,8 +430,14 @@ pub struct Closed<'a, 'r, 'd, T> {
     stub: crate::backup_private_area::Restored<'a>,
     binding: Value,
     signature: Value,
+    busy: bool,
 }
 impl<'a, 'r, 'd, T> Closed<'a, 'r, 'd, T> {
+    /// Whether a program still held the unmounted drive when it was closed.
+    #[must_use]
+    pub fn busy(&self) -> bool {
+        self.busy
+    }
     /// Move the body result out while retaining the original normal-close proof.
     ///
     /// # Errors
@@ -425,6 +454,7 @@ impl<'a, 'r, 'd, T> Closed<'a, 'r, 'd, T> {
             stub,
             binding,
             signature,
+            busy,
         } = self;
         Ok((
             result,
@@ -437,6 +467,7 @@ impl<'a, 'r, 'd, T> Closed<'a, 'r, 'd, T> {
                 stub,
                 binding,
                 signature,
+                busy,
             },
         ))
     }
@@ -451,9 +482,6 @@ impl<'a, 'r, 'd, T> Closed<'a, 'r, 'd, T> {
         self.review.recheck()?;
         self.idle.recheck()?;
         self.stub.recheck()?;
-        crate::backup_review_mount::wait_closed(enzimos_platform::json::string(
-            &self.binding["filesystem_uuid"],
-        )?)?;
         require(
             crate::backup_signature::observe(self.review.selection())? == self.signature,
             "original closed destination signature changed",
@@ -703,19 +731,22 @@ impl<'a, 'r, 'd> Active<'a, 'r, 'd> {
         // Cleanup of this original scope does not require renewed permission to begin
         // a new action. Journal completion and success still require fresh approval.
         let binding = scope.owned.binding();
-        if let Err(error) = scope.owned.close(selection, lock, &scope.area) {
-            // The destination's rollback guard ran when it was dropped inside
-            // close(); close the area beneath it and settle the journal.
-            log_failure("owned destination close", &error);
-            if let Err(outcome) = &outcome {
-                log_failure("setup body", outcome);
+        let busy = match scope.owned.close(selection, lock, &scope.area) {
+            Ok(busy) => busy,
+            Err(error) => {
+                // The destination's rollback guard ran when it was dropped inside
+                // close(); close the area beneath it and settle the journal.
+                log_failure("owned destination close", &error);
+                if let Err(outcome) = &outcome {
+                    log_failure("setup body", outcome);
+                }
+                match scope.area.close() {
+                    Ok(_) => settle_rolled_back(&mut store, &id),
+                    Err(close) => log_failure("private area close", &close),
+                }
+                return Err(error);
             }
-            match scope.area.close() {
-                Ok(_) => settle_rolled_back(&mut store, &id),
-                Err(close) => log_failure("private area close", &close),
-            }
-            return Err(error);
-        }
+        };
         let stub = match scope.area.close() {
             Ok(stub) => stub,
             Err(error) => {
@@ -752,6 +783,7 @@ impl<'a, 'r, 'd> Active<'a, 'r, 'd> {
             stub,
             binding,
             signature,
+            busy,
         };
         closed.recheck()?;
         Ok(closed)

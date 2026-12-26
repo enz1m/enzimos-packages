@@ -384,7 +384,6 @@ impl<'a> Area<'a> {
     }
     /// Original owned cleanup does not begin another action. Durable success still
     /// requires the store's fresh authorization after both normal unmounts.
-    #[allow(unsafe_code, reason = "Linux syscall ABI (umount2).")]
     pub(crate) fn close(mut self) -> Result<Restored<'a>> {
         self.guard.recheck()?;
         self.lock.recheck()?;
@@ -393,12 +392,7 @@ impl<'a> Area<'a> {
             .map_err(|_| Error("private backup area still has an owned reference".into()))?;
         let original = core.original;
         drop(core.file);
-        require(
-            // SAFETY: The path is a NUL-terminated literal.
-            unsafe { libc::umount2(c"/backup-repository".as_ptr(), 0) } == 0,
-            "normal private backup area close failed; journal retained",
-        )?;
-        self.rollback.disarm();
+        self.rollback.release()?;
         original.restored()?;
         self.guard.recheck()?;
         self.lock.recheck()?;

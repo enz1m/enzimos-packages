@@ -41,6 +41,7 @@ mod backup_flatpak_capture;
 pub mod backup_history;
 pub mod backup_input_authentication;
 pub mod backup_inventory_stage;
+mod backup_mount_copies;
 pub mod backup_mount_review;
 mod backup_package_capture;
 mod backup_private_area;
