@@ -69,7 +69,7 @@ fn sources(root: &File) -> Result<BTreeSet<String>> {
         let top = PathBuf::from(format!("/proc/self/fd/{}/{source}", root.as_raw_fd()));
         match fs::symlink_metadata(&top) {
             Ok(meta) if meta.is_dir() => {
-                for (key, entry) in super::tree_listing(root, source, &BTreeSet::new())? {
+                for (key, entry) in super::tree_listing(root, source)? {
                     if entry.0 & libc::S_IFMT != libc::S_IFDIR {
                         paths.insert(format!("{source}/{key}"));
                     }

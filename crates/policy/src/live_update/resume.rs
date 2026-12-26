@@ -40,8 +40,9 @@ pub fn resume_at_boot() -> Result<Value> {
     }
     // An admission cut short before Pacman wrote anything is abandoned by
     // reconcile, which takes back its boot selection.
+    // From the saved version, first return to the untouched installed one.
     let Some(record) = state.read(CURRENT, LIMIT)?.filter(|record| {
-        (prewrite(record) && !storage_runtime::live_preview())
+        prewrite(record)
             || matches!(
                 record["phase"].as_str(),
                 Some("packages-observed" | "live-boot-ready")
@@ -85,7 +86,12 @@ pub fn resume_at_boot() -> Result<Value> {
     require(
         !readonly
             && observed == record["root"]
-            && inventory_digest(&root)? == record["actual_sha256"],
+            && inventory_digest(&root)?
+                == record[if prewrite(&record) {
+                    "old_sha256"
+                } else {
+                    "actual_sha256"
+                }],
         "installed root inventory changed since the verified transaction",
     )?;
     if record["runtime_repair"].is_array() {

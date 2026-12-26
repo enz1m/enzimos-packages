@@ -276,11 +276,7 @@ pub(crate) fn verify(root: &File) -> Result<Value> {
 
 pub(crate) fn current(review: &Value) -> bool {
     !review["runtime_repair"].is_array()
-        || report().is_some_and(|r| {
-            complete(&r)
-                && r["damaged"] == review["runtime_repair"]
-                && r["binding"] == review["runtime_binding"]
-        })
+        || binding().is_ok_and(|binding| binding == review["runtime_binding"])
 }
 
 pub(crate) fn report() -> Option<Value> {
@@ -367,6 +363,10 @@ pub(super) fn verified_commit(root: &File) -> Result<()> {
 /// Returns an error when the package database is busy or cannot be verified.
 pub fn check_runtime() -> Result<Value> {
     operation::root_only()?;
+    match super::restore::keep_after_interruption() {
+        Err(error) if error.0 == operation::BUSY => return Err(error),
+        result => super::housekeeping(result),
+    }
     if lock_present()? {
         mark_pending()?;
         return Err(Error(operation::BUSY.into()));

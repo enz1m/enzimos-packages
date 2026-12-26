@@ -57,11 +57,6 @@ const LOCK: &str = "/var/lib/pacman/db.lck";
 const MIB: u64 = 1024 * 1024;
 /// Boot-affecting transactions keep the running kernel's module view until reboot.
 pub(crate) const RESTART_FIRST: &str = "Restart to finish the previous update first";
-/// Admission and authorization checks that never write to the root.
-const READ_ONLY_HOOKS: [&str; 2] = [
-    "00-enzimos-live-admission.hook",
-    "05-enzimos-owner-boot.hook",
-];
 
 fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     json::string(&v[key])
@@ -175,6 +170,68 @@ fn pending(record: &Value) -> bool {
         record["phase"].as_str(),
         Some("applied" | "abandoned" | "restored")
     )
+}
+
+/// Whether Pacman may have written a part of this update. The next one repeats it on
+/// top of the same saved version, which stays bootable.
+fn interrupted(record: &Value) -> bool {
+    pending(record) && record["bootable"] == true && !resume::prewrite(record)
+}
+
+/// Finish the boot files of an update whose packages are complete, or prepare the
+/// package database to repeat it.
+fn take_interrupted(
+    state: &State,
+    guard: &storage_runtime::Guard,
+    lock: &files::Lock,
+) -> Result<Option<Value>> {
+    let root = guard.backup_root_binding()?["root"].clone();
+    let current = || -> Result<Option<Value>> {
+        let record = state.read(CURRENT, LIMIT)?;
+        Ok(record.filter(|r| interrupted(r) && r["root"] == root))
+    };
+    if current()?.is_some_and(|r| r["phase"] != "commit-entered" && r["phase"] != "repair-required")
+    {
+        housekeeping(reconcile_locked(lock).map(drop));
+    }
+    let record = current()?;
+    if let Some(record) = &record {
+        let mut held = crate::pacman_lock::PacmanLock::reconcile(lock)?;
+        let local = files::directory(Path::new("/var/lib/pacman/local"), Some(0))?;
+        drop_half_registered(&local, record)?;
+        held.close()?;
+    }
+    Ok(record)
+}
+
+/// Remove the unreadable database entries of the update's packages: they block every
+/// query. The packages are installed again.
+fn drop_half_registered(local: &File, record: &Value) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    for entry in files::directory_names(local, 32768)? {
+        let text = entry.to_string_lossy();
+        let name = text.rsplitn(3, '-').nth(2);
+        if !["packages", "removals"].iter().any(|list| {
+            let mut rows = record[*list].as_array().into_iter().flatten();
+            rows.any(|row| row["name"].as_str() == name)
+        }) {
+            continue;
+        }
+        let read = |member| {
+            let path = format!("/proc/self/fd/{}/{text}/{member}", local.as_raw_fd());
+            match fs::read(path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                result => result.map(|bytes| String::from_utf8(bytes).ok()),
+            }
+        };
+        let desc = read("desc")?.unwrap_or_default();
+        let readable = enzimos_platform::alpm_sections::parse(desc.as_bytes())
+            .is_ok_and(|desc| desc.contains_key("%VERSION%"));
+        if !readable || read("files")?.is_none() {
+            files::remove_tree(local, &entry, 16)?;
+        }
+    }
+    Ok(())
 }
 
 fn component_prewrite(record: &Value) -> bool {
@@ -442,29 +499,6 @@ fn log_text(before: &Value) -> Result<(u64, Vec<u8>)> {
     Ok((offset, bytes))
 }
 
-/// Hooks libalpm logged as started since the transaction's log offset.
-fn logged_hooks(before: &Value) -> Result<Vec<String>> {
-    let (_, bytes) = log_text(before)?;
-    Ok(hooks_in(&String::from_utf8_lossy(&bytes)))
-}
-
-fn hooks_in(text: &str) -> Vec<String> {
-    text.lines()
-        .filter_map(|line| line.split_once("[ALPM] running '"))
-        .filter_map(|(_, rest)| rest.strip_suffix("'..."))
-        .map(str::to_owned)
-        .collect()
-}
-
-/// Hooks that may have written to the root: everything but the admission checks.
-fn foreign_hooks(hooks: &[String]) -> Vec<String> {
-    hooks
-        .iter()
-        .filter(|hook| !READ_ONLY_HOOKS.contains(&hook.as_str()))
-        .cloned()
-        .collect()
-}
-
 /// The log still begins with the observed transaction and records no later
 /// package transaction. Unrelated appended lines do not invalidate evidence.
 fn log_extends(before: &Value, observed: &Value) -> Result<()> {
@@ -497,7 +531,12 @@ fn extends(bytes: &[u8], length: usize, tail: &Value) -> Result<()> {
 ///
 /// Fails if the mount table cannot be read.
 pub(crate) fn restart_first() -> Result<bool> {
-    Ok(running_view_retained(&storage_runtime::rows()?))
+    Ok(running_view_retained(&storage_runtime::rows()?)
+        && !State::optional()?
+            .map(|state| state.read(CURRENT, LIMIT))
+            .transpose()?
+            .flatten()
+            .is_some_and(|record| interrupted(&record)))
 }
 
 fn running_view_retained(rows: &[enzimos_platform::mountinfo::Row]) -> bool {
@@ -511,6 +550,9 @@ fn require_layout(guard: &storage_runtime::Guard, installed_bytes: u64) -> Resul
     let data = crate::storage::data_subvolumes(&guard.configuration)?;
     // With its own cache subvolume, the package cache is checked as a data mount below.
     let cache_separate = data.iter().any(|(target, _)| *target == "/var/cache");
+    // An update repeated without a restart still has the running kernel's view.
+    let rows = storage_runtime::rows()?;
+    let retained = running_view_retained(&rows);
     for path in [
         "usr",
         "etc",
@@ -519,7 +561,7 @@ fn require_layout(guard: &storage_runtime::Guard, installed_bytes: u64) -> Resul
         "usr/lib/modules",
         "usr/lib/firmware",
     ] {
-        if cache_separate && path == "var/cache/pacman" {
+        if cache_separate && path == "var/cache/pacman" || retained && path.starts_with("usr/") {
             continue;
         }
         let dir = files::directory_relative(root, Path::new(path), Some(0))?;
@@ -529,7 +571,6 @@ fn require_layout(guard: &storage_runtime::Guard, installed_bytes: u64) -> Resul
             "package inputs outside live root",
         )?;
     }
-    let rows = storage_runtime::rows()?;
     for (target, key) in [
         ("/home", "home_subvol"),
         ("/etc/pacman.d/gnupg", "authority_subvol"),
@@ -566,7 +607,8 @@ fn require_layout(guard: &storage_runtime::Guard, installed_bytes: u64) -> Resul
     }
     require(
         !rows.iter().any(|row| {
-            row.target.starts_with("/usr/") || row.target.starts_with("/var/lib/pacman/")
+            (row.target.starts_with("/usr/") || row.target.starts_with("/var/lib/pacman/"))
+                && !running_view_retained(std::slice::from_ref(row))
         }),
         "nested package tree mount",
     )?;
@@ -790,10 +832,7 @@ fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
     // Pacman's lock keeps publishers that start later from copying to the ESP.
     let _recovery = space::recovery_lock()?;
     let guard = storage_runtime::Guard::observe()?;
-    require(
-        !running_view_retained(&storage_runtime::rows()?),
-        RESTART_FIRST,
-    )?;
+    require(!restart_first()?, RESTART_FIRST)?;
     let control = field(&guard.configuration, "control_subvol")?.to_owned();
     housekeeping(retention::resume(state, &control, lock));
     let root = guard.root_descriptor()?;
@@ -896,9 +935,12 @@ fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
     {
         abandon_prewrite(state, earlier, lock)?;
     }
+    let retry = before.clone().filter(|record| {
+        interrupted(record) && record["root"] == binding["root"] && component.is_none()
+    });
     require(
-        !before.as_ref().is_some_and(pending),
-        "unfinished managed live update requires review",
+        !before.as_ref().is_some_and(pending) || retry.is_some() && t.review.is_some(),
+        "the last update was interrupted: check for updates and install them in Settings first",
     )?;
     let stored_action = before
         .as_ref()
@@ -920,7 +962,19 @@ fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
         "control":{"device":state.dir.metadata()?.dev(),"inode":state.dir.metadata()?.ino()},
         "pending_activation":stored_action,"bootable":false});
     housekeeping(cleanup::superseded_roots(state, &control, lock));
-    record["boot"] = boot::intent()?;
+    if let Some(earlier) = &retry {
+        if earlier["live_anchors"].is_object() {
+            boot::undo_live(earlier, lock)?;
+        }
+        for key in "id utc_seconds old_sha256 snapshot snapshot_lock_inode boot publication \
+                    esp_reserve bootable"
+            .split(' ')
+        {
+            record[key] = earlier[key].clone();
+        }
+    } else {
+        record["boot"] = boot::intent()?;
+    }
     let anchors = boot::live_intent(&record["boot"])?;
     let (members, images) = boot::initramfs_members(&record["boot"], &anchors)?;
     let mut impact = impact::projected(root, &transaction_names(t), &archives, &members)?;
@@ -928,18 +982,27 @@ fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
     if let Some(review) = t.review.as_deref()
         && component.is_none()
     {
-        let targets = worker::verify_prediction(state, review, &impact.prediction())?;
-        if targets.is_array() {
-            record["runtime_repair"] = targets;
+        let review = worker::verify_prediction(state, review, &impact.prediction())?;
+        if review["runtime_repair"].is_array() {
+            record["runtime_repair"] = review["runtime_repair"].clone();
         }
+        require(
+            retry.as_ref().is_none_or(|r| review["retry"] == r["id"]),
+            "the update check is older than the interrupted update",
+        )?;
     }
-    let boot_guard = impact.boot_candidates || wire_affected(t) & 4 != 0;
+    let boot_guard = impact.boot_candidates
+        || wire_affected(t) & 4 != 0
+        || retry.as_ref().is_some_and(held_boot_view);
     record["affected"] = value!(impact.flags());
     record["boot_guard"] = value!(boot_guard);
     record["boot_members"] = value!(members);
     record["boot_images"] = images;
     if boot_guard {
         record["live_anchors"] = anchors;
+    }
+    if retry.is_some() {
+        return begin_again(record, state, lock);
     }
     state.write(CURRENT, &record)?;
     subvolume::snapshot(state.dir.as_fd(), root.as_fd(), &point, true)?;
@@ -1001,6 +1064,26 @@ fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
     }
     record["phase"] = value!("boot-selected");
     state.write(&format!("{point}.json"), &record)?;
+    state.write(CURRENT, &record)
+}
+
+/// Repeat an interrupted update. The version saved before the first attempt stays the
+/// default until this one is complete, so nothing new is captured from a mixed system.
+fn begin_again(mut record: Value, state: &State, lock: &files::Lock) -> Result<()> {
+    let id = field(&record, "id")?.to_owned();
+    let (_, saved) = restore::point(state, &id)?;
+    boot::verify(&record)?;
+    let volume = crate::boot_volume::Volume::observe()?;
+    if boot::text(&volume, field(&record["boot"], "selector")?)? != record["publication"]["safe"] {
+        boot::select_safe(&record, lock)?;
+    }
+    if held_boot_view(&record) && !running_view_retained(&storage_runtime::rows()?) {
+        running::hold(&saved, lock)?;
+    }
+    // From here on it is an update that may have written packages, as before.
+    record["retry"] = value!(true);
+    record["phase"] = value!("commit-entered");
+    state.write(&format!("{id}.json"), &record)?;
     state.write(CURRENT, &record)
 }
 
@@ -1156,7 +1239,7 @@ fn transition(t: &Transaction, state: &State, action: &str, lock: files::Lock) -
     if action == "enter" {
         writer_isolated()?;
         require(
-            r["phase"] == "boot-selected" && r["bootable"] == true,
+            (r["phase"] == "boot-selected" || r["retry"] == true) && r["bootable"] == true,
             "verified safe boot selection is required before commit",
         )?;
         if held_boot_view(&r) {
@@ -1184,11 +1267,12 @@ fn transition(t: &Transaction, state: &State, action: &str, lock: files::Lock) -
     // transaction start before it extracts any package, so a missing start
     // with an unchanged local database proves no package was written.
     if action == "uncertain"
+        && r["retry"] != true
         && r["log_observation"]["started"] == false
         && r["log_observation"]["changed"] == false
         && r["actual_sha256"] == r["old_sha256"]
     {
-        return refused_by_hook(t, state, r, &root, lock);
+        return refused_by_hook(t, r, lock);
     }
     if action != "complete" || !consistent {
         r["phase"] = value!("repair-required");
@@ -1309,112 +1393,33 @@ fn boot_failed(state: &State, error: Error) -> Error {
     ))
 }
 
-/// A pre-transaction hook failed before libalpm wrote any package. Return the
-/// default to the live root, which keeps its verified boot files, home and
-/// shared storage. Hooks other than the read-only admission checks may have
-/// changed files outside the package database, so compare the trees they
-/// commonly change against the restore point and record the result.
-fn refused_by_hook(
-    t: &Transaction,
-    state: &State,
-    mut r: Value,
-    root: &File,
-    lock: files::Lock,
-) -> Result<()> {
-    let hooks = logged_hooks(&r["log"])?;
-    let foreign = foreign_hooks(&hooks);
-    let changed = if foreign.is_empty() {
-        Vec::new()
-    } else {
-        let (_, saved) = restore::point(state, field(&r, "id")?)?;
-        changed_trees(root, &saved)
-    };
-    r["hook_failure"] = value!({"hooks":hooks,"foreign":foreign,"changed":changed});
-    state.write(CURRENT, &r)?;
+/// A pre-transaction hook failed before libalpm wrote any package. As with stock
+/// Pacman nothing was installed, so return the default to the live root.
+fn refused_by_hook(t: &Transaction, mut r: Value, lock: files::Lock) -> Result<()> {
     drop(lock);
     publisher_namespace()?;
     package_owner(t)?;
     let lock = operation::lock_for_live_publication()?;
-    let state = State::open(false)?;
+    let state = &State::open(false)?;
     require(
         state.read(CURRENT, LIMIT)?.as_ref() == Some(&r),
         "transaction changed across publisher handoff",
     )?;
-    require(
-        storage_runtime::Guard::observe()?.backup_root_binding()?["root"] == r["root"],
-        "publisher sees a different live root",
-    )?;
     boot::verify(&r)?;
-    boot::restore_selector(&r, &lock, true)?;
-    // An unchanged running view can be released, so a retry needs no restart.
-    if held_boot_view(&r) && changed.iter().all(|tree| !tree.starts_with("usr/lib/")) {
-        let (_, saved) = restore::point(&state, field(&r, "id")?)?;
-        if let Err(error) = running::release(&saved) {
-            eprintln!("managed live update: running kernel view kept until restart: {error}");
-        }
+    if held_boot_view(&r) {
+        let (_, saved) = restore::point(state, field(&r, "id")?)?;
+        housekeeping(running::release(&saved));
     }
-    r["phase"] = value!("abandoned");
-    r["result"] = value!(if changed.is_empty() {
-        "failed-before-writes"
-    } else {
-        "failed-hook-changed-root"
-    });
-    state.write(&format!("{}.json", field(&r, "id")?), &r)?;
-    state.write(CURRENT, &r)?;
-    Err(Error(if changed.is_empty() {
-        "a package hook failed before any package was installed; nothing changed".into()
-    } else {
-        format!(
-            "a package hook failed before any package was installed but changed {}; retry the update or restore the saved point",
-            changed.join(", ")
-        )
-    }))
-}
-
-/// Trees a pre-transaction hook commonly changes. A snapshot keeps each
-/// inode's number and times, so any change shows up as a differing entry.
-const HOOK_TREES: [&str; 5] = [
-    "etc",
-    "usr/lib/modules",
-    "usr/lib/firmware",
-    "usr/lib/initcpio",
-    "var/lib/dkms",
-];
-
-fn changed_trees(root: &File, saved: &File) -> Vec<String> {
-    // Separately mounted trees, such as the package keyring, are not in the snapshot.
-    let mounts = storage_runtime::rows()
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|row| row.target.strip_prefix('/'))
-                .filter(|target| !target.is_empty())
-                .map(str::to_owned)
-                .collect::<std::collections::BTreeSet<_>>()
-        })
-        .unwrap_or_default();
-    HOOK_TREES
-        .iter()
-        .filter(|tree| {
-            match (
-                tree_listing(root, tree, &mounts),
-                tree_listing(saved, tree, &mounts),
-            ) {
-                (Ok(live), Ok(kept)) => live != kept,
-                _ => true,
-            }
-        })
-        .map(|tree| (*tree).to_owned())
-        .collect()
+    abandon_prewrite(state, &mut r, &lock)?;
+    Err(Error(
+        "a package hook failed before any package was installed".into(),
+    ))
 }
 
 type Entry = (u32, u64, u64, i64, i64, i64, i64);
 
 /// Every entry under `tree`, without following links.
-fn tree_listing(
-    base: &File,
-    tree: &str,
-    mounts: &std::collections::BTreeSet<String>,
-) -> Result<BTreeMap<String, Entry>> {
+fn tree_listing(base: &File, tree: &str) -> Result<BTreeMap<String, Entry>> {
     use std::os::fd::AsRawFd;
     let mut found = BTreeMap::new();
     let top = std::path::PathBuf::from(format!("/proc/self/fd/{}/{tree}", base.as_raw_fd()));
@@ -1434,10 +1439,7 @@ fn tree_listing(
             } else {
                 format!("{relative}/{name}")
             };
-            if mounts.contains(&format!("{tree}/{key}")) {
-                continue;
-            }
-            require(found.len() < 400_000, "hook tree comparison bound")?;
+            require(found.len() < 400_000, "tree comparison bound")?;
             found.insert(
                 key.clone(),
                 (
@@ -1606,10 +1608,6 @@ fn release_interrupted_lock(record: Option<&Value>) -> Result<()> {
 /// # Errors
 ///
 /// Refuses unless an observed boot-affecting transaction awaits publication.
-#[allow(
-    unsafe_code,
-    reason = "Detach the retained view in a private mount namespace."
-)]
 pub fn stage_boot(target: &str) -> Result<()> {
     operation::root_only()?;
     require(enabled()?, "managed live update mode disabled")?;
@@ -1633,6 +1631,22 @@ pub fn stage_boot(target: &str) -> Result<()> {
             && lock_present()?,
         "no observed boot update awaits publication",
     )?;
+    detach_running_view()?;
+    let root = files::directory(Path::new("/"), Some(0))?;
+    boot::Stage::live(&root, &mut || Ok(()))?.export(target)
+}
+
+/// Give this process a private mount namespace that shows the installed module and
+/// firmware trees instead of the running kernel's retained view.
+///
+/// # Errors
+///
+/// Fails when the namespace cannot be created or a view cannot be detached.
+#[allow(
+    unsafe_code,
+    reason = "Detach the retained view in a private mount namespace."
+)]
+pub fn detach_running_view() -> Result<()> {
     // SAFETY: unshare and mount take no borrowed pointers beyond literals.
     let private = unsafe {
         libc::unshare(libc::CLONE_NEWNS) == 0
@@ -1644,7 +1658,7 @@ pub fn stage_boot(target: &str) -> Result<()> {
                 std::ptr::null(),
             ) == 0
     };
-    require(private, "cannot create a private boot stage namespace")?;
+    require(private, "cannot create a private mount namespace")?;
     for target in [c"/usr/lib/firmware", c"/usr/lib/modules"] {
         let name = target.to_str().unwrap_or_default();
         while storage_runtime::rows()?
@@ -1656,8 +1670,7 @@ pub fn stage_boot(target: &str) -> Result<()> {
             require(detached == 0, "cannot detach the running kernel view")?;
         }
     }
-    let root = files::directory(Path::new("/"), Some(0))?;
-    boot::Stage::live(&root, &mut || Ok(()))?.export(target)
+    Ok(())
 }
 
 fn inventory_digest(root: &File) -> Result<Value> {
@@ -1968,6 +1981,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn half_registered_packages_are_dropped_before_a_repeat() {
+        let base = tempfile::tempdir().unwrap();
+        for (name, desc) in [
+            ("linux-lts-6.1-1", Some("")),
+            (
+                "linux-lts-headers-6.1-1",
+                Some("%NAME%\nlinux-lts-headers\n\n%VERSION%\n6.1-1\n"),
+            ),
+            ("glibc-1:2-3", None),
+            ("other-1-1", None),
+        ] {
+            let entry = base.path().join(name);
+            fs::create_dir(&entry).unwrap();
+            fs::write(entry.join("files"), "%FILES%\nusr/").unwrap();
+            if let Some(desc) = desc {
+                fs::write(entry.join("desc"), desc).unwrap();
+            }
+        }
+        let record = value!({"packages":[{"name":"linux-lts"},{"name":"linux-lts-headers"}],
+            "removals":[{"name":"glibc"}]});
+        drop_half_registered(&File::open(base.path()).unwrap(), &record).unwrap();
+        let mut kept = fs::read_dir(base.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        kept.sort();
+        assert_eq!(kept, ["linux-lts-headers-6.1-1", "other-1-1"]);
+    }
+
+    #[test]
     fn authority_hook_requires_an_entered_keyring_transaction() {
         let mut receipt = value!({
             "phase":"commit-entered",
@@ -1981,48 +2024,6 @@ mod tests {
         assert!(!authorizes_authority_hook(&receipt));
         receipt["packages"] = Value::Null;
         assert!(!authorizes_authority_hook(&receipt));
-    }
-
-    #[test]
-    fn only_admission_hooks_count_as_read_only() {
-        let log = "[PACMAN] Running 'pacman -Syu'\n\
-            [ALPM] running '00-enzimos-live-admission.hook'...\n\
-            [ALPM] running '05-enzimos-owner-boot.hook'...\n";
-        let hooks = hooks_in(log);
-        assert_eq!(hooks.len(), 2);
-        assert!(foreign_hooks(&hooks).is_empty());
-        let dkms = format!("{log}[ALPM] running '71-dkms-remove.hook'...\n");
-        assert_eq!(foreign_hooks(&hooks_in(&dkms)), ["71-dkms-remove.hook"]);
-    }
-
-    #[test]
-    fn a_hook_change_shows_in_the_compared_trees() {
-        let base = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(base.path().join("usr/lib/modules/7.0/updates")).unwrap();
-        std::fs::write(base.path().join("usr/lib/modules/7.0/updates/a.ko"), b"x").unwrap();
-        let root = File::open(base.path()).unwrap();
-        let none = std::collections::BTreeSet::new();
-        let mounted = std::collections::BTreeSet::from(["usr/lib/modules/7.0/updates".to_owned()]);
-        let outside = tree_listing(&root, "usr/lib/modules", &mounted).unwrap();
-        let before = tree_listing(&root, "usr/lib/modules", &none).unwrap();
-        assert_eq!(
-            before,
-            tree_listing(&root, "usr/lib/modules", &none).unwrap()
-        );
-        assert!(
-            tree_listing(&root, "var/lib/dkms", &none)
-                .unwrap()
-                .is_empty()
-        );
-        std::fs::remove_file(base.path().join("usr/lib/modules/7.0/updates/a.ko")).unwrap();
-        assert_eq!(
-            outside,
-            tree_listing(&root, "usr/lib/modules", &mounted).unwrap()
-        );
-        assert_ne!(
-            before,
-            tree_listing(&root, "usr/lib/modules", &none).unwrap()
-        );
     }
 
     #[test]

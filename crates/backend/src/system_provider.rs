@@ -453,12 +453,9 @@ impl Native {
             }
             "live-update-repair" => {
                 let status = enzimos_policy::live_update::status()?;
+                // The next check takes over every other interrupted update.
                 require(
-                    status["interrupted"] == true
-                        || matches!(
-                            status["result"].as_str(),
-                            Some("boot-publication-failed" | "failed-hook-changed-root")
-                        ),
+                    status["result"] == "boot-publication-failed",
                     "operation-unavailable",
                 )?;
                 value!({"id":status["id"],"phase":status["phase"]})

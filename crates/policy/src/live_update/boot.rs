@@ -169,8 +169,18 @@ pub(super) fn resumable_entry(record: &Value) -> Result<Option<(Volume, String)>
         return Ok(None);
     }
     boot_next_absent()?;
-    let Some(publication) = record
-        .get("live_publication")
+    // Before the first write, the entry that was the default is unchanged.
+    let untouched = if super::resume::prewrite(record) {
+        let before = boot_entries::fields(super::field(saved, "from")?, false)?;
+        let name = format!("loader/entries/{}", before.get("default").map_or("", |v| v));
+        let sha = json::sha256(text(&volume, &name)?.as_bytes());
+        Some(value!({"entries":{"linux":{"name":name,"sha256":sha}},"artifacts":{}}))
+    } else {
+        None
+    };
+    let Some(publication) = untouched
+        .as_ref()
+        .or_else(|| record.get("live_publication"))
         .or_else(|| record.get("live_partial"))
     else {
         return Ok(None);

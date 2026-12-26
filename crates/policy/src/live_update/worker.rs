@@ -147,24 +147,23 @@ fn check_with(allow_metered: bool) -> Result<Value> {
         "updates are disabled in restore point previews",
     )?;
     drop(super::space::recovery_lock()?);
+    super::housekeeping(super::restore::keep_after_interruption());
     let lock = operation::lock()?;
     let guard = crate::storage_runtime::Guard::observe()?;
-    require(
-        !super::running_view_retained(&crate::storage_runtime::rows()?),
-        super::RESTART_FIRST,
-    )?;
+    let state = State::open(true)?;
+    let retry = super::take_interrupted(&state, &guard, &lock)?;
+    require(!super::restart_first()?, super::RESTART_FIRST)?;
     require(
         rolling_update::source()? == rolling_update::Source::Rolling,
         "managed live qualification requires the rolling check source",
     )?;
-    let state = State::open(true)?;
     let repairs = super::runtime_repair::observe()?;
-    let check = rolling_update::Check::live(repairs)?;
+    let check = rolling_update::Check::live(repairs, retry.as_ref())?;
     let metered = check.review["status"] == "available"
         && !allow_metered
         && crate::hardware_drivers::network().1;
     let predicted = if check.review["status"] == "available" && !metered {
-        predict(&check, guard.root_descriptor()?)?
+        predict(&check, guard.root_descriptor()?, retry.as_ref())?
     } else {
         Value::Null
     };
@@ -180,7 +179,8 @@ fn check_with(allow_metered: bool) -> Result<Value> {
     review["checked_at"] = value!(clock()?);
     guard.recheck()?;
     lock.recheck()?;
-    if review["status"] == "available" {
+    // A repeated update keeps its saved version and boot files.
+    if review["status"] == "available" && retry.is_none() {
         match super::space::preflight(&guard, &lock, &state, &review) {
             Ok(needed) => review["esp_required"] = value!(needed),
             Err(error) if error.0 == super::space::ESP_SPACE => {
@@ -210,7 +210,11 @@ pub fn check_reviewed(request_id: &str, allow_metered: bool) -> Result<Value> {
     check_with(allow_metered)
 }
 
-fn predict(check: &rolling_update::Check, root: &std::fs::File) -> Result<Value> {
+fn predict(
+    check: &rolling_update::Check,
+    root: &std::fs::File,
+    retry: Option<&Value>,
+) -> Result<Value> {
     let packages = json::array(&check.review["packages"])?;
     let names = packages
         .iter()
@@ -263,7 +267,11 @@ fn predict(check: &rolling_update::Check, root: &std::fs::File) -> Result<Value>
         eprintln!("managed live update: earlier package downloads retained: {error}");
     }
     crate::recovery_bootstrap::protect_credentials()?;
-    let boot = boot::intent()?;
+    // The saved version is the default while an update is unfinished.
+    let boot = match retry {
+        Some(record) => record["boot"].clone(),
+        None => boot::intent()?,
+    };
     let anchors = boot::live_intent(&boot)?;
     let (members, images) = boot::initramfs_members(&boot, &anchors)?;
     let mut found = impact::projected(root, &names, &archives, &members)?;
@@ -290,7 +298,7 @@ pub(super) fn verify_prediction(state: &State, digest: &str, prediction: &Value)
             .is_none_or(|value| value == prediction),
         "activation changed since the package check",
     )?;
-    Ok(review["runtime_repair"].clone())
+    Ok(review)
 }
 
 fn approved(expected: &str) -> Result<Value> {
@@ -314,10 +322,7 @@ fn approved(expected: &str) -> Result<Value> {
 }
 
 pub(super) fn reviewed(expected: &str) -> Result<Value> {
-    require(
-        !super::running_view_retained(&crate::storage_runtime::rows()?),
-        "update-restart-required",
-    )?;
+    require(!super::restart_first()?, "update-restart-required")?;
     let review = approved(expected)?;
     super::space::recheck_review(&review)?;
     Ok(value!({"review_sha256":expected,"status":review["status"]}))
@@ -386,10 +391,7 @@ pub fn enqueue_reviewed(expected: &str, request_id: Option<&str>) -> Result<Valu
         return Ok(value!({"schema":1,"result":"nothing-to-do"}));
     }
     let state = State::open(false)?;
-    require(
-        !super::running_view_retained(&crate::storage_runtime::rows()?),
-        super::RESTART_FIRST,
-    )?;
+    require(!super::restart_first()?, super::RESTART_FIRST)?;
     {
         let _lock = operation::lock()?;
         super::space::recheck_review(&review)?;
