@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Restore a missing installer recovery image
+After=enzimos-recovery-env-publish.service enzimos-live-adopt.service
+ConditionKernelCommandLine=!enzimos.live-preview=1
+ConditionPathExists=!/var/lib/enzimos-control/install-update.json
+ConditionPathExists=!/var/lib/enzimos-control/recovery-image-pending
+ConditionPathExists=/var/lib/enzimos-control/recovery-image-attempted
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecCondition=/usr/lib/enzimos-native/enzimos-policy install-update publishable
+ExecStart=-/usr/lib/enzimos-native/enzimos-policy recovery-image repair
+Nice=15
+IOSchedulingClass=idle
+CPUWeight=10
+IOWeight=10
+TimeoutStartSec=30min

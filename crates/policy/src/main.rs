@@ -108,7 +108,7 @@ fn run(args: &[String]) -> Result<Value> {
         ("recovery-image" | "recovery-stage", "status") => &[],
         ("recovery-publication", "review") => &["id"],
         ("recovery-publication", "resume") => &["id", "journal-sha256"],
-        ("recovery-image", "confirm-current") => &[],
+        ("recovery-image", "confirm-current" | "repair") => &[],
         ("recovery-image", "build" | "first-boot") => &["kernel", "options"],
         ("recovery-image", "publish") => &["options"],
         ("recovery-stage", "stage" | "review") => &["id", "plan-sha256"],
@@ -384,6 +384,9 @@ fn run(args: &[String]) -> Result<Value> {
             ));
         }
         return Ok(result);
+    }
+    if (scope, action) == ("recovery-image", "repair") {
+        return recovery_image_build::repair();
     }
     // These boot-time steps wait for other boot units: a failed first-boot build
     // is not retried, and an unconfirmed trial is rolled back.

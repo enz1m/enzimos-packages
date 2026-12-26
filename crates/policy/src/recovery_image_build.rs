@@ -227,6 +227,10 @@ pub(crate) fn interrupted_attempt(parent: &File) -> Result<Option<Value>> {
     if files::optional_relative(parent, Path::new("recovery-image-pending"))?.is_none() {
         return Ok(None);
     }
+    attempt_record(parent)
+}
+
+fn attempt_record(parent: &File) -> Result<Option<Value>> {
     let Some(file) = files::optional_relative(parent, Path::new("recovery-image-attempted"))?
     else {
         return Ok(None);
@@ -436,7 +440,7 @@ pub fn first_boot_locked(release: &str, options: &str, lock: &files::Lock) -> Re
     }
     wait_for_pacman(Duration::from_secs(300))?;
     remove_failed_builds()?;
-    let result = build(release, options, lock, &mut || {
+    let result = build(release, options, Some(lock), &mut || {
         if claim.is_none() {
             claim = Some(claim_first_boot(parent, &body)?);
         }
@@ -459,14 +463,51 @@ pub fn first_boot_locked(release: &str, options: &str, lock: &files::Lock) -> Re
 ///
 /// Fails when a package transaction is running, inputs are stale, or the build fails.
 pub fn build_locked(release: &str, options: &str, lock: &files::Lock) -> Result<Value> {
-    build(release, options, lock, &mut || Ok(()))
+    build(release, options, Some(lock), &mut || Ok(()))
+}
+
+/// Replace a lost installer image without replaying an interrupted publication.
+///
+/// # Errors
+///
+/// Defers to a later boot on contention, changed inputs or incomplete journals.
+pub fn repair() -> Result<Value> {
+    use crate::recovery_journal::{Journal, Kind};
+
+    operation::root_only()?;
+    crate::namespaces::initial()?;
+    drop(operation::lock()?);
+    crate::live_update::install_update::publishable()?;
+    let idle = Snapshot::online()?;
+    let parent = idle.guard.control();
+    if files::optional_relative(parent, Path::new("recovery-image-pending"))?.is_some() {
+        return Ok(value!({"status":"first-boot-pending"}));
+    }
+    let Some(attempt) = attempt_record(parent)? else {
+        return Ok(value!({"status":"no-installer-image"}));
+    };
+    let journal = Journal::open(Kind::Images, false)?;
+    if journal
+        .records
+        .values()
+        .any(|row| images::verify_published(row).is_ok())
+    {
+        return Ok(value!({"status":"recovery-image-available"}));
+    }
+    let options = crate::recovery_records::text(&attempt, "options")?;
+    let release = crate::namespaces::kernel_release()?;
+    idle.recheck()?;
+    build(&release, options, None, &mut || {
+        crate::live_update::install_update::publishable()?;
+        idle.recheck()
+    })
 }
 
 #[allow(unsafe_code, reason = "Linux syscall ABI (fstatvfs).")]
 fn build(
     release: &str,
     options: &str,
-    lock: &files::Lock,
+    lock: Option<&files::Lock>,
     begin: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Value> {
     identity::safe_id(release)?;
@@ -511,9 +552,18 @@ fn build(
                 .is_some_and(|n| n >= 1024 * 1024 * 1024),
         "image build headroom",
     )?;
-    let work = Path::new("/var/lib/enzimos/recovery-build")
-        .join(format!("build-{}", files::random_hex(16)?));
-    std::fs::DirBuilder::new().mode(0o700).create(&work)?;
+    let scratch;
+    let parent_path = Path::new("/var/lib/enzimos/recovery-build");
+    let work = if lock.is_none() {
+        scratch = tempfile::Builder::new()
+            .prefix("repair-")
+            .tempdir_in(parent_path)?;
+        scratch.path().to_path_buf()
+    } else {
+        let path = parent_path.join(format!("build-{}", files::random_hex(16)?));
+        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+        path
+    };
     files::ensure_directory(&work, 0o700, 0)?;
     let destination = work.join("base.img");
     idle.recheck()?;
@@ -586,6 +636,17 @@ fn build(
             )? == module_mount,
         "installed kernel module directory changed during build",
     )?;
+    // A background build owns only its private directory. Yield to updates
+    // before creating any shared publisher input.
+    let acquired;
+    let lock = if let Some(lock) = lock {
+        lock
+    } else {
+        acquired = operation::lock()?;
+        idle.recheck()?;
+        begin()?;
+        &acquired
+    };
     files::ensure_directory(Path::new("/run/enzimos"), 0o700, 0)?;
     std::fs::DirBuilder::new()
         .mode(0o700)
