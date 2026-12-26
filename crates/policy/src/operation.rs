@@ -8,6 +8,8 @@ pub const STATE: &str = "/var/lib/enzimos";
 pub const CONTROL: &str = "/var/lib/enzimos-control";
 /// Error returned when another operation holds the lock.
 pub const BUSY: &str = "service-busy";
+/// Error returned while Pacman runs outside an operation.
+pub const PACKAGES_BUSY: &str = "another package manager is running";
 /// Require the effective UID to be Root.
 ///
 /// # Errors
