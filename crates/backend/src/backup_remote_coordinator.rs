@@ -128,8 +128,10 @@ pub(crate) fn run(
             )
         },
     )?;
-    if role == "remote-replicate" {
-        let _ = enzimos_policy::backup_run_status::record_remote_copy("ok", None);
+    if role == "remote-replicate"
+        && let Some(snapshot) = selected["snapshot"].as_str()
+    {
+        let _ = enzimos_policy::backup_run_status::record_manual_copy(snapshot);
     }
     Ok(result)
 }
@@ -157,7 +159,7 @@ pub(crate) fn copy_after_backup(
         });
     let code = outcome.as_ref().err().map(|error| error.0.as_str());
     let state = if code.is_none() { "ok" } else { "failed" };
-    let _ = enzimos_policy::backup_run_status::record_remote_copy(state, code);
+    let _ = enzimos_policy::backup_run_status::record_remote_copy(state, code, snapshot);
     eprintln!(
         "enzimos-backup: copy to the NAS share {state} {}",
         code.unwrap_or("")
