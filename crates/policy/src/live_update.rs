@@ -201,6 +201,16 @@ fn receipt_owner_active(record: &Value) -> bool {
         if holds_lock(pid, dev, ino))
 }
 
+/// Remove the package lock a backup left when it was stopped, before anything at
+/// start-up needs the lock.
+///
+/// # Errors
+/// Returns busy while another operation runs, or an error if the lock cannot be removed.
+pub fn release_backup_lock() -> Result<()> {
+    let lock = operation::lock_for_live_publication()?;
+    crate::pacman_lock::PacmanLock::retire_backup(&lock)
+}
+
 /// Remove a package lock of our own whose holder is gone, and finish what it left: every
 /// holder also has the operation lock, which the caller has now.
 fn retire_interrupted_lock(lock: &files::Lock) -> Result<()> {

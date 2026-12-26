@@ -545,6 +545,7 @@ impl<'a, 'g> Capture<'a, 'g> {
                 && mount_identity::id(lock.as_fd(), true)? == directory_shape.5,
             "original native package lock protection refused",
         )?;
+        crate::pacman_lock::record_backup(files::identity(&m))?;
         // ALPM 16 retains a writable descriptor to an empty mode-000 lock.
         let lock_bytes = Vec::new();
         let library = std::mem::ManuallyDrop::into_inner(library);
