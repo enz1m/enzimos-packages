@@ -22,7 +22,7 @@ const LIMIT: usize = 8 * 1024 * 1024;
 /// told apart from another package manager.
 const BACKUP: &str = "backup-package-lock.json";
 /// Record the lock file a backup just took.
-pub(crate) fn record_backup(lock: files::FileIdentity) -> Result<()> {
+fn record_backup(lock: files::FileIdentity) -> Result<()> {
     files::atomic_bounded(
         &Path::new(crate::operation::CONTROL).join(BACKUP),
         &enzimos_platform::json::canonical(&serde_json::json!({"schema": 1, "lock": lock}))?,
@@ -210,6 +210,16 @@ impl PacmanLock {
         };
         this.recheck()?;
         Ok(this)
+    }
+    pub(crate) fn record_backup(&self) -> Result<files::FileIdentity> {
+        self.recheck()?;
+        let file = self
+            .file
+            .as_ref()
+            .ok_or_else(|| enzimos_platform::Error("package lock already released".into()))?;
+        let identity = files::identity(&file.metadata()?);
+        record_backup(identity)?;
+        Ok(identity)
     }
     pub(crate) fn recheck(&self) -> Result<()> {
         let file = self
