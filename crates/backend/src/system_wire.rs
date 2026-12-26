@@ -242,7 +242,9 @@ pub(crate) fn remote_share(bytes: &[u8], setup: bool) -> Result<Value> {
     let body = decode(bytes, 8192)?;
     fields(
         &body,
-        if !setup && body["action"] == "renew-server" {
+        if setup && body["action"] == "read-older" {
+            "schema allow_interaction action source"
+        } else if !setup && body["action"] == "renew-server" {
             "schema allow_interaction action previous destination"
         } else if setup && body.get("replace").is_some() {
             "schema allow_interaction share replace"
@@ -254,7 +256,11 @@ pub(crate) fn remote_share(bytes: &[u8], setup: bool) -> Result<Value> {
     )?;
     require(body["schema"].as_u64() == Some(1), "request-version")?;
     require(body["allow_interaction"].is_boolean(), "interaction-type")?;
-    if setup {
+    if setup && body["action"] == "read-older" {
+        require(body["source"]["kind"] == "server", "remote-share-invalid")?;
+        enzimos_policy::backup_restic_runtime::remote_share::selection(&body["source"])
+            .map_err(|_| error("remote-share-invalid"))?;
+    } else if setup {
         require(
             body.get("replace").is_none_or(Value::is_boolean),
             "request-fields",

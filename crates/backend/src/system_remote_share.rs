@@ -32,7 +32,7 @@ impl<P: Provider> Api<P> {
             .authorize(
                 &call.sender,
                 // A test only checks the share; its prompt says so.
-                if request["action"] == "test" {
+                if matches!(request["action"].as_str(), Some("test" | "read-older")) {
                     "dev.enzim.system.backup-remote-check"
                 } else {
                     "dev.enzim.system.backup-setup"
