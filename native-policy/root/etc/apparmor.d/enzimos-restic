@@ -392,6 +392,9 @@ profile enzimos-restic-native-remote-backup flags=(attach_disconnected) {
   audit deny network netlink,
   audit deny network packet,
   audit deny /etc/shadow r,
+  # Names for owners outside /etc/passwd, such as container users. Files are
+  # restored by number, so a missing name loses nothing.
+  deny /run/systemd/userdb/ r,
   deny /backup-source/** wklx,
   deny /backup-source/system/etc/enzimos/backup{.,.next-,.rotation-,.retired-}password r,
   deny /backup-source/system/etc/enzimos/backup{-remote,-remote-rotation,-remote-retired,-remote-setup}.{password,identity,hosts,json} r,
@@ -527,6 +530,9 @@ profile enzimos-restic-native-backup flags=(attach_disconnected) {
   capability dac_override,
   audit deny network,
   audit deny /etc/shadow r,
+  # Names for owners outside /etc/passwd, such as container users. Files are
+  # restored by number, so a missing name loses nothing.
+  deny /run/systemd/userdb/ r,
   deny /backup-source/** wklx,
   deny /backup-source/system/etc/enzimos/backup{.,.next-,.rotation-,.retired-}password r,
   deny /backup-source/system/etc/enzimos/backup{-remote,-remote-rotation,-remote-retired,-remote-setup}.{password,identity,hosts,json} r,
