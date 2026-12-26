@@ -99,6 +99,32 @@ class Migrations(unittest.TestCase):
         self.run_migrations()
         self.assertTrue(unit.exists() and link.is_symlink())
 
+    def test_board_kernel_options_gain_apparmor_once(self):
+        def put(path, text):
+            (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / path).write_text(text)
+
+        def migrated(before):
+            put('etc/kernel/cmdline', before)
+            put('var/lib/enzimos/migrations.done', '')
+            self.run_migrations()
+            return (self.root / 'etc/kernel/cmdline').read_text()
+
+        plain = 'root=/dev/mapper/x rw owner.option=1\n'
+        self.assertEqual(migrated(plain), plain)
+        put('etc/enzimos/boot-management.json', '{"schema":1,"provider":"depthcharge-android-v4"}\n')
+        put('sys/class/dmi/id/sys_vendor', 'Google\n')
+        put('sys/class/dmi/id/product_name', 'Other\n')
+        self.assertEqual(migrated(plain), plain, 'a copied record does not make a board')
+        put('sys/class/dmi/id/product_name', 'Lapis\n')
+        (self.root / 'sys/firmware/efi').mkdir(parents=True)
+        self.assertEqual(migrated(plain), plain, 'EFI firmware starts from loader entries')
+        (self.root / 'sys/firmware/efi').rmdir()
+        for own in ('rw apparmor=0\n', 'lsm=landlock,bpf rw\n', 'rw ' + 'x' * 1400 + '\n'):
+            self.assertEqual(migrated(own), own)
+        self.assertNotIn('0003-board-apparmor', self.done(), 'tried again once the options fit')
+        self.assertEqual(migrated(plain), plain.rstrip() + ' lsm=landlock,lockdown,yama,integrity,apparmor,bpf\n')
+
     def test_failed_migration_never_fails_the_transaction_and_retries(self):
         failing = self.root / 'usr/lib/enzimos/migrations/0003-fails'
         failing.write_text('#!/usr/bin/bash\nexit 3\n')
