@@ -88,13 +88,23 @@ pub(crate) fn outcome(error: Option<&str>) -> &'static str {
 
 /// The copy document after a copy ended in `state` (pure, for tests).
 #[must_use]
-pub(crate) fn remote_copy_document(state: &str, code: Option<&str>, at: u64) -> Value {
-    value!({"state":state,"at":at,"code":code.map(|c| c.chars().take(160).collect::<String>())})
+pub(crate) fn remote_copy_document(
+    state: &str,
+    code: Option<&str>,
+    snapshot: &str,
+    at: u64,
+) -> Value {
+    value!({"state":state,"at":at,"code":code.map(|c| c.chars().take(160).collect::<String>()),
+        "snapshot":snapshot})
 }
-
-/// The last automatic copy to the NAS share, or `null` before the first one.
-#[must_use]
-pub fn remote_copy() -> Value {
+/// Whether a copy of `snapshot` made by hand settles the recorded outcome. A
+/// copy of an older backup leaves the newest one as it was.
+fn settles(recorded: &Value, snapshot: &str) -> bool {
+    recorded["snapshot"]
+        .as_str()
+        .is_none_or(|newest| newest == snapshot)
+}
+fn recorded_copy() -> Value {
     files::read_optional(
         &Path::new(operation::CONTROL).join(REMOTE_COPY),
         LIMIT,
@@ -105,24 +115,49 @@ pub fn remote_copy() -> Value {
     .flatten()
     .and_then(|bytes| json::decode(&bytes, LIMIT).ok())
     .filter(|document| {
-        json::fields(document, "state at code").is_ok()
+        (json::fields(document, "state at code").is_ok()
+            || json::fields(document, "state at code snapshot").is_ok())
             && matches!(document["state"].as_str(), Some("ok" | "failed"))
     })
     .unwrap_or(Value::Null)
 }
 
-/// Record how the automatic copy to the NAS share ended (`ok` or `failed`).
+/// The last automatic copy to the NAS share, or `null` before the first one.
+#[must_use]
+pub fn remote_copy() -> Value {
+    let mut document = recorded_copy();
+    if let Some(fields) = document.as_object_mut() {
+        fields.remove("snapshot");
+    }
+    document
+}
+
+/// Record that a copy of `snapshot` made by hand succeeded, unless a newer
+/// backup's outcome is recorded.
 ///
 /// # Errors
 /// Fails when the control directory cannot be written.
-pub fn record_remote_copy(state: &str, code: Option<&str>) -> Result<()> {
+pub fn record_manual_copy(snapshot: &str) -> Result<()> {
+    if settles(&recorded_copy(), snapshot) {
+        record_remote_copy("ok", None, snapshot)
+    } else {
+        Ok(())
+    }
+}
+
+/// Record how the automatic copy of the new backup `snapshot` to the NAS share
+/// ended (`ok` or `failed`).
+///
+/// # Errors
+/// Fails when the control directory cannot be written.
+pub fn record_remote_copy(state: &str, code: Option<&str>, snapshot: &str) -> Result<()> {
     enzimos_platform::require(
         matches!(state, "ok" | "failed"),
         "closed remote copy state required",
     )?;
     files::atomic_bounded(
         &Path::new(operation::CONTROL).join(REMOTE_COPY),
-        &json::canonical(&remote_copy_document(state, code, now()))?,
+        &json::canonical(&remote_copy_document(state, code, snapshot, now()))?,
         0o600,
         Some(0),
         true,
@@ -134,4 +169,21 @@ pub fn record_remote_copy(state: &str, code: Option<&str>) -> Result<()> {
 #[must_use]
 pub fn is_absent(error: &str) -> bool {
     error.contains("backup-destination-absent")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_copy_of_the_newest_backup_clears_its_failure() {
+        let failed = remote_copy_document("failed", Some("remote-share-unreachable"), "new", 1);
+        assert!(!settles(&failed, "old"));
+        assert!(settles(&failed, "new"));
+        // Recorded before the outcome named its backup.
+        assert!(settles(
+            &value!({"state":"failed","at":1,"code":null}),
+            "old"
+        ));
+    }
 }
