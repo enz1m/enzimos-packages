@@ -1,6 +1,7 @@
 [Unit]
 Description=Verify installed enzimOS runtime files
-ConditionPathExists=/var/lib/enzimos-control/live-update-mode
+ConditionPathExists=|/var/lib/enzimos-control/live-update-mode
+ConditionPathExists=|/etc/enzimos/boot-management.json
 ConditionKernelCommandLine=!enzimos.live-preview=1
 After=local-fs.target
 StartLimitIntervalSec=1h
