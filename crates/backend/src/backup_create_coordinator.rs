@@ -56,9 +56,12 @@ pub(crate) fn run(
             &mut tracked(&mut running, target, progress),
         )
     };
-    enzimos_policy::backup_run_status::record_outcome(created.as_ref().err().map(|e| e.0.as_str()));
-    if created.is_err() {
-        failed_cleanup(guard, &lock);
+    match &created {
+        Ok(summary) => enzimos_policy::backup_run_status::record_created(summary),
+        Err(error) => {
+            enzimos_policy::backup_run_status::record_outcome(Some(&error.0));
+            failed_cleanup(guard, &lock);
+        }
     }
     let summary = created?;
     // The System1 result keeps its closed fields; the cleanup and copy
@@ -216,9 +219,12 @@ pub(crate) fn attached(
         eprintln!("enzimos-backup: destination attached (owned temporary mount)");
         let scope = crate::backup_destination_scope::Owned::new(active);
         match body(Some(&scope)) {
-            Ok(result) => {
+            Ok(mut result) => {
                 let closed = scope.finish()?;
                 closed.recheck()?;
+                if closed.busy() {
+                    result["destination_busy"] = value!(true);
+                }
                 Ok(result)
             }
             Err(error) => Err(scope.failed(error)),

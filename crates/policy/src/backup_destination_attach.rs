@@ -22,6 +22,8 @@ use std::path::Path;
 const TARGET: &str = "/backup-repository";
 /// Typed refusal: the configured backup drive is not attached.
 pub(crate) const ABSENT: &str = "backup-destination-absent";
+/// Typed refusal: another program uses the drive in a way that prevents this.
+pub const BUSY: &str = "backup-destination-busy";
 /// Typed refusal: neither a backup drive nor a ready NAS share is set up.
 pub const NOT_CONFIGURED: &str = "backup-destination-not-configured";
 /// Typed refusal: a read-only query found the configured repository unmounted.
@@ -170,7 +172,17 @@ pub fn attach<T>(
     lock.recheck()?;
     authorize()?;
     if mounted()? {
-        return body(None);
+        // A mount left by a killed run is closed first. One that is in use, also
+        // by an outer attachment of this process, stays and is borrowed.
+        if let Err(error) = recover_locked(guard, lock) {
+            eprintln!(
+                "enzimos-backup: existing mount kept: {}",
+                crate::diagnostic::bounded(&error.0)
+            );
+        }
+        if mounted()? {
+            return body(None);
+        }
     }
     // An earlier attachment that failed or was interrupted must not block
     // this one when its outcome is provable (lock held, nothing mounted).
@@ -225,15 +237,17 @@ pub fn with_destination<T>(
 /// Refuses a changed, busy or unproven mount. The normal attachment path
 /// settles the interrupted intents only after the target is clear.
 pub fn recover_interrupted() -> Result<()> {
-    use crate::{backup_review_store::Store, operation};
     if !storage_runtime::rows()?
         .iter()
         .any(|row| row.target == TARGET)
     {
         return Ok(());
     }
-    let lock = operation::lock()?;
-    let guard = Guard::observe()?;
+    let lock = crate::operation::lock()?;
+    recover_locked(&Guard::observe()?, &lock)
+}
+fn recover_locked(guard: &Guard, lock: &files::Lock) -> Result<()> {
+    use crate::{backup_review_store::Store, operation};
     let boot = operation::boot_id()?;
     let check = || {
         lock.recheck()?;

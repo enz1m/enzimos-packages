@@ -59,18 +59,41 @@ fn absent(uuid: &str) -> Result<bool> {
         Err(e) => Err(e.into()),
     }
 }
-pub(crate) fn wait_closed(uuid: &str) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+/// How long an unmounted drive may take to close.
+pub(crate) const CLOSE_LIMIT: Duration = Duration::from_secs(5);
+/// Shorter wait for a drive an earlier run left in use; it can be shared.
+const LEFTOVER_LIMIT: Duration = Duration::from_secs(1);
+/// Take the unmounted drive `uuid` back from running apps and wait until the
+/// kernel closed it. `false`: a program still holds it after `limit`.
+pub(crate) fn released(uuid: &str, limit: Duration) -> Result<bool> {
+    let deadline = Instant::now() + limit;
     loop {
         if absent(uuid)? {
-            return Ok(());
+            return Ok(true);
         }
-        require(
-            Instant::now() < deadline,
-            "owned filesystem remains referenced; intent requires inspection",
-        )?;
-        std::thread::sleep(Duration::from_millis(20));
+        crate::backup_mount_copies::release(uuid)?;
+        if absent(uuid)? {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
+}
+/// The kernel command that creates a filesystem instance: exclusively, or
+/// joining the instance a program still holds. A joined instance passes the
+/// same device, UUID and membership checks as an exclusive one.
+pub(crate) fn creation(uuid: &str) -> Result<u32> {
+    Ok(if absent(uuid)? { 8 } else { 6 })
+}
+/// Name a refusal while another program holds the drive.
+pub(crate) fn busy(error: &Error) -> Error {
+    eprintln!(
+        "enzimos-backup: drive in use by another program: {}",
+        crate::diagnostic::bounded(&error.0)
+    );
+    Error(crate::backup_destination_attach::BUSY.into())
 }
 pub(crate) fn repository_metadata(root: &File, unique: u64, owner: u32) -> Result<Value> {
     require(
@@ -130,35 +153,50 @@ pub(crate) struct Mount {
     unique: u64,
     uuid: String,
     filesystem: Value,
+    /// Joined an instance that a program still holds.
+    joined: bool,
 }
 impl Mount {
     /// The caller must durably persist its prepared intent and recheck authorization
     /// immediately before invoking this private constructor.
-    #[allow(unsafe_code, reason = "Linux syscall ABI (openat, syscall).")]
     pub(crate) fn create(
         selection: &Selection<'_>,
         preflight: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
         crate::storage_runtime::initial_namespace()?;
         selection.recheck()?;
+        let joined = !released(selection.uuid_hint(), LEFTOVER_LIMIT)?;
+        let created = Self::create_instance(selection, preflight, joined);
+        if joined {
+            created.map_err(|error| busy(&error))
+        } else {
+            created
+        }
+    }
+    #[allow(unsafe_code, reason = "Linux syscall ABI (openat, syscall).")]
+    fn create_instance(
+        selection: &Selection<'_>,
+        preflight: &dyn Fn() -> Result<()>,
+        joined: bool,
+    ) -> Result<Self> {
         let device = selection.descriptor()?;
-        require(
-            absent(selection.uuid_hint())?,
-            "existing filesystem instance requires review",
-        )?;
         let context =
             // SAFETY: The filesystem name is a NUL-terminated literal.
             descriptor(unsafe { libc::syscall(libc::SYS_fsopen, c"btrfs".as_ptr(), 1u32) })?;
         let source = CString::new(format!("/proc/self/fd/{}", device.as_raw_fd()))
             .map_err(|_| enzimos_platform::Error("invalid C string".into()))?;
         configure(&context, 1, Some(c"source"), Some(&source))?;
-        configure(&context, 0, Some(c"ro"), None)?;
-        configure(&context, 1, Some(c"rescue"), Some(c"nologreplay"))?;
+        // A joined instance is already writable and has replayed its log; only
+        // this mount is read-only then.
+        if !joined {
+            configure(&context, 0, Some(c"ro"), None)?;
+            configure(&context, 1, Some(c"rescue"), Some(c"nologreplay"))?;
+        }
         configure(&context, 1, Some(c"subvolid"), Some(c"5"))?;
-        // CREATE_EXCL, Linux >=6.6: never reuse an extant superblock whose options
-        // could silently ignore our nologreplay request. No older-kernel fallback.
+        // CREATE_EXCL, Linux >=6.6: never silently reuse an extant superblock
+        // that would ignore our nologreplay request. No older-kernel fallback.
         preflight()?;
-        configure(&context, 8, None, None)?;
+        configure(&context, if joined { 6 } else { 8 }, None, None)?;
         preflight()?;
         // SAFETY: fsmount takes no pointers and `context` keeps the descriptor open.
         let mount = descriptor(unsafe {
@@ -183,6 +221,7 @@ impl Mount {
             unique,
             uuid: selection.uuid_hint().into(),
             filesystem,
+            joined,
         };
         this.recheck(selection)?;
         Ok(this)
@@ -247,6 +286,15 @@ impl Mount {
     pub(crate) fn close(mut self) -> Result<()> {
         drop(self.root.take());
         drop(self.mount.take());
-        wait_closed(&self.uuid)
+        if self.joined {
+            // The other program may have closed the drive meanwhile.
+            released(&self.uuid, LEFTOVER_LIMIT)?;
+            return Ok(());
+        }
+        // This mount was never attached, so no program can have copied it.
+        require(
+            released(&self.uuid, CLOSE_LIMIT)?,
+            "owned filesystem remains referenced; intent requires inspection",
+        )
     }
 }

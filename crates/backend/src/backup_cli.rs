@@ -142,7 +142,7 @@ fn create_inner(automatic: bool, created: &mut bool) -> Result<Value> {
     )
     .inspect_err(|_| crate::backup_create_coordinator::failed_cleanup(&guard, &lock))?;
     *created = true;
-    enzimos_policy::backup_run_status::record_outcome(None);
+    enzimos_policy::backup_run_status::record_created(&result);
     permission()?;
     let after = crate::backup_create_coordinator::after_backup(
         &guard,

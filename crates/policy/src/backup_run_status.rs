@@ -76,6 +76,13 @@ pub fn record_outcome(error: Option<&str>) {
     let _ = record(outcome(error), error);
 }
 
+/// Record a completed backup. When another program still held the drive after
+/// the backup was written and unmounted, the code says so; the state stays `ok`.
+pub fn record_created(summary: &Value) {
+    let busy = summary["destination_busy"] == true;
+    let _ = record("ok", busy.then_some(crate::backup_destination_attach::BUSY));
+}
+
 /// The run state of a run that ended with `error`, or succeeded without one.
 #[must_use]
 pub(crate) fn outcome(error: Option<&str>) -> &'static str {
