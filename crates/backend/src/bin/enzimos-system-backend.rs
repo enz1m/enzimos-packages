@@ -140,6 +140,9 @@ fn execute() -> enzimos_platform::Result<i32> {
         std::io::stdout().lock().write_all(&bytes)?;
         return Ok(0);
     }
+    if let Err(error) = enzimos_policy::backup_destination_attach::recover_interrupted() {
+        eprintln!("enzimos-backup: interrupted mount cleanup refused: {error}");
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .max_blocking_threads(12)
