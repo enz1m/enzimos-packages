@@ -217,3 +217,99 @@ pub fn with_destination<T>(
         }
     })
 }
+
+/// Close a crashed runtime attachment before serving backup plans and queries.
+///
+/// # Errors
+///
+/// Refuses a changed, busy or unproven mount. The normal attachment path
+/// settles the interrupted intents only after the target is clear.
+pub fn recover_interrupted() -> Result<()> {
+    use crate::{backup_review_store::Store, operation};
+    if !storage_runtime::rows()?
+        .iter()
+        .any(|row| row.target == TARGET)
+    {
+        return Ok(());
+    }
+    let lock = operation::lock()?;
+    let guard = Guard::observe()?;
+    let boot = operation::boot_id()?;
+    let check = || {
+        lock.recheck()?;
+        guard.recheck()
+    };
+    let control = Path::new(operation::CONTROL);
+    let mounts = Store::retained_setup(
+        &control.join("backup-setup-mounts"),
+        0,
+        guard.control_mount_id(),
+        Box::new(check),
+    )?;
+    let areas = Store::retained_area(
+        &control.join("backup-setup-areas"),
+        0,
+        guard.control_mount_id(),
+        Box::new(check),
+    )?;
+    let mount = mounts.interrupted_mount(&boot)?;
+    let area = areas.interrupted_mount(&boot)?;
+    require(
+        mount["id"] == area["id"],
+        "backup mount and area intents differ",
+    )?;
+    let rows = storage_runtime::rows()?;
+    let stub = rows
+        .iter()
+        .find(|r| r.target == TARGET && area["mount_binding"]["mount_id"] == r.id)
+        .ok_or_else(|| Error("original backup area missing".into()))?;
+    if rows.iter().filter(|r| r.target == TARGET).count() > 1 {
+        let normal = mount["mount_binding"]["mount_id"]
+            .as_u64()
+            .ok_or_else(|| Error("missing backup mount ID".into()))?;
+        crate::backup_private_area::owned_stack(&rows, stub, normal)?;
+        close_interrupted(&crate::mount_rollback::Live, mount)?;
+    }
+    // A busy stub may survive a successful destination unmount. On retry
+    // it must still be the original bind, alone and without children.
+    check()?;
+    let remaining = storage_runtime::rows()?;
+    require(
+        remaining
+            .iter()
+            .filter(|r| r.target == TARGET || r.target.starts_with("/backup-repository/"))
+            .eq([stub]),
+        "backup area changed during cleanup",
+    )?;
+    close_interrupted(&crate::mount_rollback::Live, area)
+}
+
+fn close_interrupted(kernel: &dyn crate::mount_rollback::Kernel, record: &Value) -> Result<()> {
+    let path = c"/backup-repository";
+    let unique = record["mount_binding"]["unique_mount_id"]
+        .as_u64()
+        .ok_or_else(|| Error("missing unique backup mount ID".into()))?;
+    require(
+        kernel.top(path)? == Some(unique),
+        "interrupted backup mount replaced",
+    )?;
+    // Never use rollback's lazy detach fallback on a surviving user's mount.
+    kernel
+        .umount(path, false)
+        .map_err(|e| Error(format!("interrupted backup unmount failed: {e}")))
+}
+
+#[test]
+fn interrupted_mount_close_refuses_replacement_and_never_detaches_busy_mounts() {
+    let kernel = crate::mount_rollback::tests::Fake::new(vec![(100, 10), (200, 20)]);
+    let record = |id| serde_json::json!({"mount_binding":{"unique_mount_id":id}});
+    assert!(close_interrupted(&kernel, &record(100)).is_err());
+    assert!(kernel.calls.borrow().is_empty());
+    kernel.busy.replace(true);
+    assert!(close_interrupted(&kernel, &record(200)).is_err());
+    assert_eq!(*kernel.calls.borrow(), ["umount"]);
+    kernel.busy.replace(false);
+    close_interrupted(&kernel, &record(200)).unwrap();
+    close_interrupted(&kernel, &record(100)).unwrap();
+    assert!(kernel.stack.borrow().is_empty());
+}
