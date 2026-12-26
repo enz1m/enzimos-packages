@@ -288,6 +288,33 @@ fn an_invalid_operation_record_is_held_without_stopping_the_ledger() {
 }
 
 #[test]
+fn unused_plans_never_refuse_the_next_one() {
+    let _fork_guard = crate::LOCK_FIXTURE_GUARD.lock().unwrap();
+    let temp = protected_temp();
+    let ledger = temp.path().join("backend-operations");
+    let owner = enzimos_platform::process_identity::effective_uid();
+    let mut store = Store::open_owned(&ledger, owner, || Ok(())).unwrap();
+    let mut plan = |id: &str, uid| {
+        store
+            .plan(id, uid, "live-update-check", || {
+                Ok(value!({"mode":"managed"}))
+            })
+            .unwrap();
+        store
+            .epochs
+            .values()
+            .filter(|e| e.body["owner_uid"] == uid)
+            .count()
+    };
+    plan(OLD, USER + 1);
+    for n in 0..40 {
+        assert!(plan(&format!("{n:032x}"), USER) <= PLANS_PER_OWNER);
+    }
+    // Another caller's plan is left alone.
+    assert_eq!(store.status(OLD, USER + 1).unwrap()["state"], "planned");
+}
+
+#[test]
 fn an_unreadable_in_flight_operation_refuses_only_retirement() {
     let _fork_guard = crate::LOCK_FIXTURE_GUARD.lock().unwrap();
     let temp = protected_temp();

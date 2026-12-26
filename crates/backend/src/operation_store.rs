@@ -17,7 +17,8 @@ const CAPACITY: usize = 128;
 const RETAINED_FINISHED: usize = 48;
 /// Unsubmitted plans older than this are abandoned and may be retired.
 const ABANDONED_PLAN_SECONDS: i64 = 3600;
-/// One caller can hold at most this many unsubmitted plans at a time.
+/// One caller can hold at most this many unsubmitted plans at a time. A new
+/// plan replaces the oldest ones, so unused plans never keep the caller out.
 const PLANS_PER_OWNER: usize = 16;
 /// Closed set of providers whose own server-created row changes during retirement.
 #[cfg(feature = "update-worker")]
@@ -628,7 +629,6 @@ impl<G: Fn() -> Result<()>> Store<G> {
     }
     /// Make room before a new row: retire finished rows beyond a recent history
     /// and plans abandoned for an hour, each by its exact retained inode.
-    #[allow(unsafe_code, reason = "Linux syscall ABI (unlinkat).")]
     fn retire(&mut self) -> Result<()> {
         if self.epochs.len() + self.held.len() + 8 < CAPACITY {
             return Ok(());
@@ -654,6 +654,10 @@ impl<G: Fn() -> Result<()>> Store<G> {
             .map(|(_, id)| id)
             .chain(abandoned)
             .collect::<Vec<_>>();
+        self.remove(victims)
+    }
+    #[allow(unsafe_code, reason = "Linux syscall ABI (unlinkat).")]
+    fn remove(&mut self, victims: Vec<String>) -> Result<()> {
         for id in victims {
             self.recheck_epoch(&id)?;
             let name = std::ffi::CString::new(format!("{id}.json"))
@@ -705,12 +709,23 @@ impl<G: Fn() -> Result<()>> Store<G> {
         } else {
             self.require_unfenced(id)?;
             self.retire()?;
-            let owner_plans = self
+            let mut plans = self
                 .epochs
-                .values()
-                .filter(|e| e.body["owner_uid"] == next["owner_uid"] && self.unsubmitted(&e.body))
-                .count();
-            require(owner_plans < PLANS_PER_OWNER, "job-capacity")?;
+                .iter()
+                .filter(|(_, e)| {
+                    e.body["owner_uid"] == next["owner_uid"] && self.unsubmitted(&e.body)
+                })
+                .map(|(id, e)| (e.identity.3, e.identity.4, id.clone()))
+                .collect::<Vec<_>>();
+            plans.sort();
+            let excess = (plans.len() + 1).saturating_sub(PLANS_PER_OWNER);
+            self.remove(
+                plans
+                    .into_iter()
+                    .take(excess)
+                    .map(|(_, _, id)| id)
+                    .collect(),
+            )?;
             require(
                 self.epochs.len() + self.held.len() < CAPACITY
                     && match self.kind {
