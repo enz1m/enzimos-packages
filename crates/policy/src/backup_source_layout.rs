@@ -10,9 +10,11 @@ pub struct Dataset {
     pub archive: String,
 }
 /// Runtime descendants excluded from the system archive, never additional sources.
+/// Containers mount below their data folders, which are never captured either.
 pub(crate) fn runtime_mount(path: &str) -> bool {
     ["/dev", "/proc", "/sys", "/run", "/tmp", "/var/tmp"]
         .iter()
+        .chain(crate::storage::DATA_MOUNTS)
         .any(|parent| path.starts_with(&format!("{parent}/")))
 }
 pub(crate) fn additional(name: &str, path: &str) -> Result<()> {

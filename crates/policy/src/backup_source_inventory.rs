@@ -446,6 +446,20 @@ mod tests {
     }
 
     #[test]
+    fn a_container_started_meanwhile_leaves_the_mounts_unchanged() {
+        let kept = |targets: &[&str]| {
+            let rows = targets
+                .iter()
+                .zip(1..)
+                .map(|(t, id)| format!("{id} 9 0:42 / {t} rw,relatime - overlay overlay rw\n"));
+            persistent_mounts(mountinfo::parse(&rows.collect::<String>()).unwrap())
+        };
+        let before = kept(&["/", "/var/lib/docker"]);
+        let container = "/var/lib/docker/rootfs/overlayfs/a1";
+        assert_eq!(kept(&["/", "/var/lib/docker", container]), before);
+        assert_ne!(kept(&["/", "/var/lib/docker", "/var/lib/other"]), before);
+    }
+    #[test]
     fn only_exact_snapper_snapshots_leave_the_stable_inventory() {
         for path in [
             "enzimos-root/.snapshots/1/snapshot",
