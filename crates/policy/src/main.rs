@@ -815,6 +815,23 @@ fn run(args: &[String]) -> Result<Value> {
         _ => unreachable!(),
     }
 }
+/// A scheduled run that meets an update or another package manager is skipped, not failed:
+/// the operation lock can be free for a moment while that work still goes on.
+fn skip_when_busy(args: &[String], result: Result<Value>) -> Result<Value> {
+    let scheduled = matches!(
+        args.iter().map(String::as_str).collect::<Vec<_>>()[..],
+        ["home-history", "create-auto"] | ["boot-retire" | "root-retire", "auto"]
+    );
+    match result {
+        Err(error)
+            if scheduled
+                && matches!(error.0.as_str(), operation::BUSY | operation::PACKAGES_BUSY) =>
+        {
+            Ok(value!({"status":"operation-lock-busy","retry":true,"reason":error.0}))
+        }
+        result => result,
+    }
+}
 /// Exit status of one command: 75 is work deferred by a busy operation lock
 /// (units with `RestartForceExitStatus=75` retry it), 2 a failure.
 fn exit_code(result: &Result<Value>, recovery: bool) -> i32 {
@@ -877,7 +894,7 @@ fn main() {
             unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &descriptors) } == 0,
             "native policy retained descriptor budget unavailable",
         )?;
-        run(&args)
+        skip_when_busy(&args, run(&args))
     })();
     let code = exit_code(&result, recovery_action.is_some());
     let output = match result {
@@ -930,5 +947,20 @@ fn secure_options(action: &str, options: &BTreeMap<String, String>) -> Result<()
                 && options["options"].bytes().all(|b| (32..127).contains(&b)),
             "initial UKI paths, pairing or options refused",
         )
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_scheduled_run_that_meets_an_update_is_skipped() {
+        let code = |args: [&str; 2], error: &str| {
+            let args = args.map(str::to_owned);
+            exit_code(&skip_when_busy(&args, Err(Error(error.into()))), false)
+        };
+        assert_eq!(code(["home-history", "create-auto"], operation::BUSY), 75);
+        assert_eq!(code(["root-retire", "auto"], operation::PACKAGES_BUSY), 75);
+        assert_eq!(code(["boot-retire", "auto"], "storage mismatch"), 2);
+        assert_eq!(code(["recovery-image", "first-boot"], operation::BUSY), 2);
     }
 }

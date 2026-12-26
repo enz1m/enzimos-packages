@@ -164,12 +164,40 @@ impl State {
     }
 }
 
-fn lock_present() -> Result<bool> {
+fn lock_metadata() -> Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(LOCK) {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(meta) => {
+            require(meta.is_file(), "package database lock is not a regular file")?;
+            Ok(Some(meta))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+fn lock_present() -> Result<bool> {
+    Ok(lock_metadata()?.is_some())
+}
+
+fn pacman_running() -> bool {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(text) = name.to_str() else {
+            continue;
+        };
+        if !text.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if fs::read_to_string(entry.path().join("comm"))
+            .is_ok_and(|comm| comm.trim() == "pacman")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn pending(record: &Value) -> bool {
@@ -300,7 +328,21 @@ pub(crate) fn external_writer_idle(lock: &files::Lock) -> Result<()> {
         }
     }
     retire_interrupted_lock(lock)?;
-    require(!lock_present()?, "another package manager is running")
+    if let Some(meta) = lock_metadata()? {
+        if meta
+            .modified()
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > std::time::Duration::from_secs(3600))
+            && !pacman_running()
+        {
+            eprintln!(
+                "managed live update: {LOCK} is older than an hour with no pacman running"
+            );
+        }
+        return Err(Error(operation::PACKAGES_BUSY.into()));
+    }
+    Ok(())
 }
 
 pub(crate) fn component_failure(digest: &str) -> Result<&'static str> {
