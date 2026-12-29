@@ -41,6 +41,14 @@ where
         "the system manager did not answer for 60 seconds; the computer may be overloaded".into(),
     ))
 }
+/// Whether `name` is a plain service or timer unit.
+fn unit_name(name: &str) -> bool {
+    (name.ends_with(".service") || name.ends_with(".timer"))
+        && name.len() <= 255
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
 /// Systemd on the system bus, pinned to its current owner and process.
 pub struct Manager {
     connection: Connection,
@@ -141,16 +149,9 @@ impl Manager {
     ///
     /// # Errors
     ///
-    /// Fails for a name that is not a plain service unit, or when the lookup fails.
+    /// Fails for a name that is not a plain service or timer unit, or when the lookup fails.
     pub async fn unit(&self, name: &str) -> Result<Option<zbus::zvariant::OwnedObjectPath>> {
-        require(
-            name.ends_with(".service")
-                && name.len() <= 255
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
-            "system manager unit name refused",
-        )?;
+        require(unit_name(name), "system manager unit name refused")?;
         self.recheck().await?;
         let proxy = bounded(Proxy::new(
             &self.connection,
@@ -210,6 +211,12 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_backup_timer_can_be_looked_up() {
+        assert!(unit_name("enzimos-backup.timer") && unit_name("enzimos-backup.service"));
+        assert!(!unit_name("reboot.target") && !unit_name("a/b.service"));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_late_answer_is_asked_for_again_but_not_forever() {
