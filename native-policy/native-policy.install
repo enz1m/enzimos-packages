@@ -73,6 +73,7 @@ post_upgrade() {
     _enzimos_step systemctl daemon-reload
     _enzimos_step systemctl try-reload-or-restart apparmor.service
     _enzimos_unload_disabled_profiles
+    _enzimos_step systemctl try-reload-or-restart systemd-resolved.service
     _enzimos_step systemctl try-restart earlyoom.service
     _enzimos_step systemctl --no-block start enzimos-login-appearance.path
     if systemctl is-enabled --quiet enzimos-memory-events.service; then
