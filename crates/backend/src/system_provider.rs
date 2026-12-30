@@ -11,6 +11,7 @@ pub(crate) const EXECUTABLE: &str = "/usr/lib/enzimos-backend/enzimos-system-bac
 fn depthcharge_check(selection: &Value, request: &str) -> Result<Value> {
     let review = enzimos_policy::rolling_update::check_with_metered(
         selection["allow_metered"] == true,
+        selection["metered_limit"].as_u64(),
         Some(request),
     )?;
     Ok(value!({"status":review["status"],
@@ -255,7 +256,11 @@ impl Native {
             "live-update-check" => {
                 let allow_metered = selection["allow_metered"].as_bool() == Some(true);
                 Ok(
-                    match live_update::check_reviewed(request_id, allow_metered) {
+                    match live_update::check_reviewed(
+                        request_id,
+                        allow_metered,
+                        selection["metered_limit"].as_u64(),
+                    ) {
                         Ok(review) => {
                             value!({"status":review["status"],"review_sha256":review["review_sha256"]})
                         }

@@ -491,9 +491,14 @@ impl Check {
     }
 
     /// Resolve the update and, on boards that apply offline, fetch its archives.
-    pub(crate) fn prepared(allow_metered: bool, request: Option<&str>) -> Result<Self> {
+    pub(crate) fn prepared(
+        allow_metered: bool,
+        limit: Option<u64>,
+        request: Option<&str>,
+    ) -> Result<Self> {
         let mut check = Self::observe()?;
         if crate::boot_management::depthcharge()? && check.review["status"] == "available" {
+            let allow_metered = allow_metered && within_limit(&check.review, limit);
             let previous = if allow_metered { Some(status()?) } else { None };
             check.prepare_archives(
                 request,
@@ -529,11 +534,22 @@ impl Check {
         let local = database()?;
         let epoch = files::identity(&local.metadata()?);
         let installed = inventory()?;
+        // The policy launcher clears the environment. Only the timer's service
+        // gets a workspace that systemd removes even after a forced stop.
+        let parent = if fs::read_to_string("/proc/self/cgroup").is_ok_and(|groups| {
+            groups
+                .lines()
+                .any(|line| line.ends_with("/enzimos-update-refresh.service"))
+        }) {
+            "/run/enzimos-update-refresh"
+        } else {
+            "/run"
+        };
         // Pacman's configured DownloadUser needs traverse access to sync download directories.
         // The workspace remains writable only by root and GnuPG's directory is private.
         let workspace = tempfile::Builder::new()
             .prefix("enzimos-rolling-")
-            .tempdir_in("/run")?;
+            .tempdir_in(parent)?;
         let path = workspace.path();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
         let migration = if source == Source::Migration {
@@ -869,16 +885,82 @@ pub fn activate_migration() -> Result<Value> {
 /// # Errors
 /// Fails on a network/Pacman/configuration error or if the installed inventory changes.
 pub fn check() -> Result<Value> {
-    check_with_metered(false, None)
+    if crate::live_update::enabled()? && !crate::boot_management::depthcharge()? {
+        return crate::live_update::discover();
+    }
+    require(
+        !operation::busy()?
+            && !crate::storage_runtime::live_preview()
+            && !Path::new("/var/lib/pacman/db.lck").try_exists()?,
+        operation::BUSY,
+    )?;
+    let path = Path::new(operation::CONTROL).join("updates").join(STATUS);
+    crate::update_apply_pending::check(false)?;
+    let snapshot = || {
+        if path.parent().is_some_and(Path::is_dir) {
+            files::read_optional(&path, MAX, Some(0), true)
+        } else {
+            Ok(None)
+        }
+    };
+    let previous = snapshot()?;
+    let old = crate::rolling_apply::status()?;
+    if matches!(
+        old["status"].as_str(),
+        Some("prepared-not-rebooted" | "prepared-manual-boot")
+    ) {
+        return Ok(old);
+    }
+    if ready(&old)? {
+        return Ok(old);
+    }
+    let staged = crate::boot_management::depthcharge()?;
+    let mut review = if staged {
+        Check::live(Value::Null, None)?
+    } else {
+        Check::observe()?
+    }
+    .review;
+    if staged && review["status"] == "available" {
+        review["status"] = value!("download-required");
+    }
+    let _lock = operation::lock_for_live_update()?;
+    require(snapshot()? == previous, operation::BUSY)?;
+    let mut result = write_status(&review)?;
+    // First login expects the rolling status, not the action offered in Settings.
+    if result["status"] == "download-required" {
+        result["status"] = value!("available");
+    }
+    Ok(result)
+}
+
+pub(crate) fn within_limit(review: &Value, limit: Option<u64>) -> bool {
+    limit.is_none_or(|max| review["download_bytes"].as_u64().is_some_and(|n| n <= max))
+}
+
+pub(crate) fn ready(review: &Value) -> Result<bool> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error("system clock precedes epoch".into()))?
+        .as_secs();
+    Ok(review["status"] == "available"
+        && review["checked_at"]
+            .as_u64()
+            .and_then(|at| now.checked_sub(at))
+            .is_some_and(|age| age <= 86400))
 }
 
 /// Refresh the rolling review with this check's network preference.
 ///
 /// # Errors
 /// Fails if resolution or preparation of the reviewed archives fails.
-pub fn check_with_metered(allow_metered: bool, request: Option<&str>) -> Result<Value> {
+pub fn check_with_metered(
+    allow_metered: bool,
+    limit: Option<u64>,
+    request: Option<&str>,
+) -> Result<Value> {
     let _lock = operation::lock()?;
-    check_request(allow_metered, request)
+    write_status(&Check::prepared(allow_metered, limit, request)?.review)
 }
 
 pub(crate) fn check_locked(allow_metered: bool) -> Result<Value> {
@@ -887,7 +969,7 @@ pub(crate) fn check_locked(allow_metered: bool) -> Result<Value> {
 
 fn check_request(allow_metered: bool, request: Option<&str>) -> Result<Value> {
     let source = source()?;
-    match Check::prepared(allow_metered, request) {
+    match Check::prepared(allow_metered, None, request) {
         Ok(check) => write_status(&check.review),
         Err(error) => {
             write_status(
@@ -947,6 +1029,18 @@ mod tests {
         let mut quote = review.clone();
         quote["status"] = value!("metered");
         quote["checked_at"] = value!(1);
+        let mut larger = review.clone();
+        larger["download_bytes"] = value!(513);
+        for status in ["metered", "download-required", "available"] {
+            let previous = value!({"status":status,"download_bytes":1024});
+            assert!(defer_transfer(
+                &larger,
+                Some(&previous),
+                true,
+                within_limit(&larger, Some(512))
+            )?);
+        }
+        assert!(within_limit(&review, Some(512)));
         assert!(defer_transfer(&review, None, true, false)?);
         assert!(!defer_transfer(&review, None, false, false)?);
         assert!(!defer_transfer(&review, Some(&quote), true, true)?);

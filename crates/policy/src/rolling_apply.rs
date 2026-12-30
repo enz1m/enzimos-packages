@@ -1620,7 +1620,7 @@ pub fn apply(
         }
     }
     let approved = status()?;
-    let check = match Check::prepared(false, None) {
+    let check = match Check::prepared(false, None, None) {
         Ok(check) => check,
         Err(error) if management == Management::Depthcharge => return stage_failed(id, error),
         Err(error) => {
