@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Bounded Settings projection of the live update ledger and dated restore points.
 use super::{CURRENT, LIMIT, State, boot, pending, worker};
-use crate::{kernel_arguments, operation};
+use crate::{kernel_arguments, operation, update_progress};
 use enzimos_platform::{Result, files, json};
 use serde_json::{Value, json as value};
 use std::path::Path;
@@ -193,6 +193,19 @@ pub(super) fn stage(status: &Value) -> Option<&'static str> {
         Some("commit-entered") => "installing",
         _ => "finishing",
     })
+}
+
+/// How far this process's apply is, in more detail than [`stage`].
+pub(super) fn progress() -> Value {
+    let status = super::status().unwrap_or_default();
+    let current = stage(&status)
+        .filter(|stage| *stage != "downloading")
+        .and_then(|_| State::open(false).ok()?.read(CURRENT, LIMIT).ok()?)
+        .unwrap_or_default();
+    let log = super::log_text(&current["log"])
+        .map(|(_, bytes)| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default();
+    update_progress::installing(current["phase"].as_str(), &log, &current)
 }
 
 fn last_applied_seconds(records: &[Value]) -> Option<u64> {

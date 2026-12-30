@@ -785,6 +785,33 @@ impl<G: Fn() -> Result<()>> Store<G> {
             .ok_or_else(|| Error("job-storage-unsafe".into()))?;
         quarantine::report(control, self.owner, caller)
     }
+    pub(crate) fn active_update(&self) -> Result<Option<Value>> {
+        self.recheck_all()?;
+        Ok(self.epochs.values().find_map(|entry| {
+            let body = &entry.body;
+            if !matches!(body["state"].as_str(), Some("queued" | "running")) {
+                return None;
+            }
+            let (kind, stage) = match body["operation"].as_str()? {
+                "live-update-check" => ("check", None::<&str>),
+                "live-update-apply" | "update-apply"
+                    if body["plan"]["observation"]["boot_management"] == "depthcharge-android-v4" =>
+                {
+                    // Querying the publisher here would compete with its own operation.
+                    let stage = match body["progress"].as_str() {
+                        Some("capturing") => Some("saving"),
+                        Some("transferring") => Some("installing"),
+                        Some("finishing") => Some("finishing"),
+                        _ => None,
+                    };
+                    ("install", stage)
+                }
+                _ => return None,
+            };
+            Some(serde_json::json!({"schema":1,"mode":"managed","stage":stage,
+                "job":{"phase":body["state"],"request_id":body["request_id"],"kind":kind}}))
+        }))
+    }
     pub(crate) fn update_in_progress(&self) -> Result<bool> {
         self.recheck_all()?;
         Ok(self.epochs.values().any(|entry| {

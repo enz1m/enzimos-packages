@@ -491,11 +491,12 @@ impl Check {
     }
 
     /// Resolve the update and, on boards that apply offline, fetch its archives.
-    pub(crate) fn prepared(allow_metered: bool) -> Result<Self> {
+    pub(crate) fn prepared(allow_metered: bool, request: Option<&str>) -> Result<Self> {
         let mut check = Self::observe()?;
         if crate::boot_management::depthcharge()? && check.review["status"] == "available" {
             let previous = if allow_metered { Some(status()?) } else { None };
             check.prepare_archives(
+                request,
                 allow_metered,
                 previous.as_ref(),
                 crate::hardware_drivers::network().1,
@@ -638,6 +639,7 @@ impl Check {
     // transaction itself must be offline.
     fn prepare_archives(
         &mut self,
+        request: Option<&str>,
         allow_metered: bool,
         previous: Option<&Value>,
         metered: bool,
@@ -655,6 +657,8 @@ impl Check {
             if crate::update_resources::available(&cache)? < bytes {
                 crate::live_update::reclaim_outdated(json::array(&self.review["packages"])?)?;
             }
+            let _shown = request
+                .and_then(|id| crate::update_progress::follow(Path::new(CACHE), &self.review, id));
             crate::rolling_apply::fetch(self, Path::new(CACHE))?;
         }
         crate::rolling_apply::cached_archives(&self.review, Path::new(CACHE), None)?;
@@ -865,21 +869,25 @@ pub fn activate_migration() -> Result<Value> {
 /// # Errors
 /// Fails on a network/Pacman/configuration error or if the installed inventory changes.
 pub fn check() -> Result<Value> {
-    check_with_metered(false)
+    check_with_metered(false, None)
 }
 
 /// Refresh the rolling review with this check's network preference.
 ///
 /// # Errors
 /// Fails if resolution or preparation of the reviewed archives fails.
-pub fn check_with_metered(allow_metered: bool) -> Result<Value> {
+pub fn check_with_metered(allow_metered: bool, request: Option<&str>) -> Result<Value> {
     let _lock = operation::lock()?;
-    check_locked(allow_metered)
+    check_request(allow_metered, request)
 }
 
 pub(crate) fn check_locked(allow_metered: bool) -> Result<Value> {
+    check_request(allow_metered, None)
+}
+
+fn check_request(allow_metered: bool, request: Option<&str>) -> Result<Value> {
     let source = source()?;
-    match Check::prepared(allow_metered) {
+    match Check::prepared(allow_metered, request) {
         Ok(check) => write_status(&check.review),
         Err(error) => {
             write_status(

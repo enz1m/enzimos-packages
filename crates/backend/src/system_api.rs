@@ -390,7 +390,11 @@ impl<P: Provider> Api<P> {
             runtime.block_on(authority.recheck(&grant))?;
             let system = query == "system";
             let updating_at_start = system && jobs.update_in_progress()?;
-            let mut result = if query == "memory-events" {
+            let mut result = if query == "live-updates"
+                && let Some(update) = jobs.active_update()?
+            {
+                update
+            } else if query == "memory-events" {
                 super::memory_events::read(grant.peer.uid)?
             } else if query == "set-aside-records" {
                 jobs.set_aside_records(grant.peer.uid)?

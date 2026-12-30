@@ -166,6 +166,13 @@ impl<P: Provider> Jobs<P> {
     pub(crate) fn set_aside_records(&self, caller: u32) -> Result<Value> {
         lock(&self.ledger)?.set_aside_records(caller)
     }
+    pub(crate) fn active_update(&self) -> Result<Option<Value>> {
+        if self.active() {
+            lock(&self.ledger)?.active_update()
+        } else {
+            Ok(None)
+        }
+    }
     pub(crate) fn update_in_progress(&self) -> Result<bool> {
         Ok(self.active() && lock(&self.ledger)?.update_in_progress()?)
     }

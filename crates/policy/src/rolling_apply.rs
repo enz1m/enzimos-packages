@@ -144,7 +144,7 @@ pub(crate) fn depthcharge_settings() -> Result<Value> {
         value!({"schema":1,"mode":"managed","boot_management":"depthcharge-android-v4",
         "runtime":crate::live_update::runtime_repair::report(),"repair_pending":pending && update["runtime_repair"]==true,
         "changes_missing":missing.is_some(),"missing_folders":missing.unwrap_or_else(|| value!([])),
-        "preview":false,"review":review,"points":[],"keep":0,"activation":published["activation"]}),
+        "preview":false,"review":review,"points":[],"keep":0,"job":if pending {value!({"phase":"complete"})} else {Value::Null},"activation":published["activation"]}),
     )
 }
 
@@ -1620,7 +1620,7 @@ pub fn apply(
         }
     }
     let approved = status()?;
-    let check = match Check::prepared(false) {
+    let check = match Check::prepared(false, None) {
         Ok(check) => check,
         Err(error) if management == Management::Depthcharge => return stage_failed(id, error),
         Err(error) => {
