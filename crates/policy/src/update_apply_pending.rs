@@ -71,6 +71,11 @@ fn resolve_interrupted(guard: &Guard, id: &str, row: &Value) -> Result<bool> {
     Ok(true)
 }
 pub(crate) fn entry() -> Result<()> {
+    check(true)
+}
+
+// Discovery must not settle an interrupted operation.
+pub(crate) fn check(settle: bool) -> Result<()> {
     let path = Path::new(operation::CONTROL);
     match std::fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -94,7 +99,7 @@ pub(crate) fn entry() -> Result<()> {
     )?;
     let mut resolved = false;
     for (id, row) in &records {
-        resolved |= resolve_interrupted(&guard, id, row)?;
+        resolved |= settle && resolve_interrupted(&guard, id, row)?;
     }
     if resolved {
         records = control_registry::read(

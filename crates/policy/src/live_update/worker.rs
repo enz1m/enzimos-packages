@@ -129,18 +129,66 @@ pub(super) fn recorded_databases(review: &Value) -> Result<Value> {
     ))
 }
 
+// The timer resolves against a private database. Only publication competes
+// with writers, and it must not run the foreground lock's recovery actions.
+pub(crate) fn discover() -> Result<Value> {
+    if super::restart_first()? {
+        return Ok(value!({"status":"restart-required"}));
+    }
+    require(
+        !crate::storage_runtime::live_preview() && !operation::busy()? && !super::lock_present()?,
+        operation::BUSY,
+    )?;
+    require(
+        rolling_update::source()? == rolling_update::Source::Rolling,
+        "rolling update source required",
+    )?;
+    let state = State::open(true)?;
+    let transaction = state.read(super::CURRENT, LIMIT)?;
+    let job = status(&state)?;
+    require(
+        !transaction.as_ref().is_some_and(super::pending)
+            && !matches!(job["phase"].as_str(), Some("queued" | "running")),
+        operation::BUSY,
+    )?;
+    let previous = state.read(REVIEW, LIMIT)?;
+    if let Some(old) = &previous
+        && rolling_update::ready(old)?
+        && old["inventory_sha256"] == json::sha256(rolling_update::inventory()?.as_bytes())
+        && super::runtime_repair::current(old)
+    {
+        return Ok(old.clone());
+    }
+    let mut review = rolling_update::Check::live(Value::Null, None)?.review;
+    if review["status"] == "available" {
+        review["status"] = value!("download-required");
+    }
+    trust::epoch(&state, &recorded_databases(&review)?)?;
+    review["checked_at"] = value!(clock()?);
+    let _lock = operation::lock_for_live_update()?;
+    require(
+        !super::lock_present()?
+            && state.read(REVIEW, LIMIT)? == previous
+            && state.read(super::CURRENT, LIMIT)? == transaction
+            && status(&state)? == job,
+        operation::BUSY,
+    )?;
+    state.write(REVIEW, &review)?;
+    Ok(review)
+}
+
 /// Resolve a full update in the existing disposable rolling check workspace.
 ///
 /// # Errors
 ///
 /// Refuses a disabled mode, unsafe storage, a busy writer or an untrusted release.
 pub fn check() -> Result<Value> {
-    check_with(true, "local")
+    check_with(true, "local", None)
 }
 
 /// Check for updates. On a metered connection, `allow_metered` false records the
 /// update and its download size with status `metered` instead of downloading it.
-fn check_with(allow_metered: bool, request_id: &str) -> Result<Value> {
+fn check_with(allow_metered: bool, request_id: &str, limit: Option<u64>) -> Result<Value> {
     require(enabled()?, "managed live update mode disabled")?;
     require(
         !crate::storage_runtime::live_preview(),
@@ -160,7 +208,7 @@ fn check_with(allow_metered: bool, request_id: &str) -> Result<Value> {
     let repairs = super::runtime_repair::observe()?;
     let check = rolling_update::Check::live(repairs, retry.as_ref())?;
     let metered = check.review["status"] == "available"
-        && !allow_metered
+        && (!allow_metered || !rolling_update::within_limit(&check.review, limit))
         && crate::hardware_drivers::network().1;
     // Kept to the end: the check goes on after the last byte.
     let mut shown = None;
@@ -213,9 +261,9 @@ fn check_with(allow_metered: bool, request_id: &str) -> Result<Value> {
 /// # Errors
 ///
 /// Refuses an invalid job identity or a failed update check.
-pub fn check_reviewed(request_id: &str, allow_metered: bool) -> Result<Value> {
+pub fn check_reviewed(request_id: &str, allow_metered: bool, limit: Option<u64>) -> Result<Value> {
     let _job = crate::boot_backend_references::OwnUpdate::enter_check(request_id)?;
-    check_with(allow_metered, request_id)
+    check_with(allow_metered, request_id, limit)
 }
 
 fn predict(

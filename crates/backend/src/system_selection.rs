@@ -197,8 +197,13 @@ pub(crate) fn validate(schema: u64, v: &Value) -> Result<()> {
             matches!(v["mode"].as_str(), Some("ram" | "disk"))
         }
         36 => {
-            fields(v, "allow_metered")?;
-            v["allow_metered"].is_boolean()
+            if let Some(limit) = v.get("metered_limit") {
+                fields(v, "allow_metered metered_limit")?;
+                v["allow_metered"] == true && limit.is_u64()
+            } else {
+                fields(v, "allow_metered")?;
+                v["allow_metered"].is_boolean()
+            }
         }
         37 => {
             fields(v, "review_sha256")?;

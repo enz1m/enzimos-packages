@@ -481,11 +481,22 @@ impl Check {
         let local = database()?;
         let epoch = files::identity(&local.metadata()?);
         let installed = inventory()?;
+        // The policy launcher clears the environment. Only the timer's service
+        // gets a workspace that systemd removes even after a forced stop.
+        let parent = if fs::read_to_string("/proc/self/cgroup").is_ok_and(|groups| {
+            groups
+                .lines()
+                .any(|line| line.ends_with("/enzimos-update-refresh.service"))
+        }) {
+            "/run/enzimos-update-refresh"
+        } else {
+            "/run"
+        };
         // Pacman's configured DownloadUser needs traverse access to sync download directories.
         // The workspace remains writable only by root and GnuPG's directory is private.
         let workspace = tempfile::Builder::new()
             .prefix("enzimos-rolling-")
-            .tempdir_in("/run")?;
+            .tempdir_in(parent)?;
         let path = workspace.path();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
         let migration = if source == Source::Migration {
@@ -790,8 +801,55 @@ pub fn activate_migration() -> Result<Value> {
 /// # Errors
 /// Fails on a network/Pacman/configuration error or if the installed inventory changes.
 pub fn check() -> Result<Value> {
-    let _lock = operation::lock()?;
-    check_locked()
+    if crate::live_update::enabled()? {
+        return crate::live_update::discover();
+    }
+    require(
+        !operation::busy()?
+            && !crate::storage_runtime::live_preview()
+            && !Path::new("/var/lib/pacman/db.lck").try_exists()?,
+        operation::BUSY,
+    )?;
+    let path = Path::new(operation::CONTROL).join("updates").join(STATUS);
+    crate::update_apply_pending::check(false)?;
+    let snapshot = || {
+        if path.parent().is_some_and(Path::is_dir) {
+            files::read_optional(&path, MAX, Some(0), true)
+        } else {
+            Ok(None)
+        }
+    };
+    let previous = snapshot()?;
+    let old = crate::rolling_apply::status()?;
+    if matches!(
+        old["status"].as_str(),
+        Some("prepared-not-rebooted" | "prepared-manual-boot")
+    ) {
+        return Ok(old);
+    }
+    if ready(&old)? {
+        return Ok(old);
+    }
+    let review = Check::observe()?.review;
+    let _lock = operation::lock_for_live_update()?;
+    require(snapshot()? == previous, operation::BUSY)?;
+    write_status(&review)
+}
+
+pub(crate) fn within_limit(review: &Value, limit: Option<u64>) -> bool {
+    limit.is_none_or(|max| review["download_bytes"].as_u64().is_some_and(|n| n <= max))
+}
+
+pub(crate) fn ready(review: &Value) -> Result<bool> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error("system clock precedes epoch".into()))?
+        .as_secs();
+    Ok(review["status"] == "available"
+        && review["checked_at"]
+            .as_u64()
+            .and_then(|at| now.checked_sub(at))
+            .is_some_and(|age| age <= 86400))
 }
 
 pub(crate) fn check_locked() -> Result<Value> {

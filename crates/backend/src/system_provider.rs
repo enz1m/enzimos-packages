@@ -246,7 +246,11 @@ impl Native {
             "live-update-check" => {
                 let allow_metered = selection["allow_metered"].as_bool() == Some(true);
                 Ok(
-                    match live_update::check_reviewed(request_id, allow_metered) {
+                    match live_update::check_reviewed(
+                        request_id,
+                        allow_metered,
+                        selection["metered_limit"].as_u64(),
+                    ) {
                         Ok(review) => {
                             value!({"status":review["status"],"review_sha256":review["review_sha256"]})
                         }
