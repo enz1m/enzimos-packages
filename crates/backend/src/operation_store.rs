@@ -785,6 +785,21 @@ impl<G: Fn() -> Result<()>> Store<G> {
             .ok_or_else(|| Error("job-storage-unsafe".into()))?;
         quarantine::report(control, self.owner, caller)
     }
+    pub(crate) fn active_update(&self) -> Result<Option<Value>> {
+        self.recheck_all()?;
+        Ok(self.epochs.values().find_map(|entry| {
+            let body = &entry.body;
+            if !matches!(body["state"].as_str(), Some("queued" | "running")) {
+                return None;
+            }
+            let (kind, stage) = match body["operation"].as_str()? {
+                "live-update-check" => ("check", None::<&str>),
+                _ => return None,
+            };
+            Some(serde_json::json!({"schema":1,"mode":"managed","stage":stage,
+                "job":{"phase":body["state"],"request_id":body["request_id"],"kind":kind}}))
+        }))
+    }
     pub(crate) fn update_in_progress(&self) -> Result<bool> {
         self.recheck_all()?;
         Ok(self.epochs.values().any(|entry| {

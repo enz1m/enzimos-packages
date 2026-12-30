@@ -135,12 +135,12 @@ pub(super) fn recorded_databases(review: &Value) -> Result<Value> {
 ///
 /// Refuses a disabled mode, unsafe storage, a busy writer or an untrusted release.
 pub fn check() -> Result<Value> {
-    check_with(true)
+    check_with(true, "local")
 }
 
 /// Check for updates. On a metered connection, `allow_metered` false records the
 /// update and its download size with status `metered` instead of downloading it.
-fn check_with(allow_metered: bool) -> Result<Value> {
+fn check_with(allow_metered: bool, request_id: &str) -> Result<Value> {
     require(enabled()?, "managed live update mode disabled")?;
     require(
         !crate::storage_runtime::live_preview(),
@@ -162,8 +162,16 @@ fn check_with(allow_metered: bool) -> Result<Value> {
     let metered = check.review["status"] == "available"
         && !allow_metered
         && crate::hardware_drivers::network().1;
+    // Kept to the end: the check goes on after the last byte.
+    let mut shown = None;
     let predicted = if check.review["status"] == "available" && !metered {
-        predict(&check, guard.root_descriptor()?, retry.as_ref())?
+        predict(
+            &check,
+            guard.root_descriptor()?,
+            retry.as_ref(),
+            request_id,
+            &mut shown,
+        )?
     } else {
         Value::Null
     };
@@ -207,13 +215,15 @@ fn check_with(allow_metered: bool) -> Result<Value> {
 /// Refuses an invalid job identity or a failed update check.
 pub fn check_reviewed(request_id: &str, allow_metered: bool) -> Result<Value> {
     let _job = crate::boot_backend_references::OwnUpdate::enter_check(request_id)?;
-    check_with(allow_metered)
+    check_with(allow_metered, request_id)
 }
 
 fn predict(
     check: &rolling_update::Check,
     root: &std::fs::File,
     retry: Option<&Value>,
+    request_id: &str,
+    shown: &mut Option<crate::update_progress::Publisher>,
 ) -> Result<Value> {
     let packages = json::array(&check.review["packages"])?;
     let names = packages
@@ -230,6 +240,7 @@ fn predict(
         }
         let mut binding = tempfile::NamedTempFile::new_in(&check.db)?;
         binding.write_all(&json::canonical(&check.review)?)?;
+        *shown = crate::update_progress::follow(Path::new(CACHE), &check.review, request_id);
         let output = check.transaction("download", Path::new(CACHE), binding.path())?;
         require(
             output.status.success(),
@@ -445,6 +456,11 @@ pub fn apply(expected: &str) -> Result<Value> {
     )?;
     let request_id = queued["request_id"].as_str();
     job(&state, expected, request_id, "running", Value::Null)?;
+    let _shown = crate::update_progress::publish(
+        request_id.unwrap_or(expected),
+        "install",
+        super::view::progress,
+    );
     let _inhibitor;
     // The approved review, or its automatic re-check after routine mirror churn.
     let mut effective = expected.to_owned();

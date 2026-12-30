@@ -289,6 +289,7 @@ pub mod update_cohort;
 pub mod update_cohort_root;
 pub mod update_interruption;
 pub mod update_plan;
+mod update_progress;
 mod update_resolution;
 mod update_resources;
 pub mod update_worker_launch;
