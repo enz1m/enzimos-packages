@@ -496,7 +496,7 @@ pub(crate) fn fetch(check: &Check, cache: &Path) -> Result<()> {
         return Err(Error("job-plan-changed".into()));
     }
     if !output.status.success() {
-        return Err(Error(process::refusal(check.transaction_path(), &output)));
+        return Err(crate::newer_keys::refusal(check, &output));
     }
     Ok(())
 }

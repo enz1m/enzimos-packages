@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Read-only authority review operates on private copies of the mounted ring.
-use crate::{authority_build, authority_mount, operation, transition_idle};
+use crate::{authority_build, authority_mount, operation, package_keys, transition_idle};
 use enzimos_platform::{Result, files};
-use serde_json::Value;
+use serde_json::{Value, json as value};
 use std::path::Path;
 /// Check the package authority against the installed keyring while `_lock` is held.
 ///
@@ -11,6 +11,10 @@ use std::path::Path;
 /// Fails when a build or comparison step fails.
 pub fn check_locked(_lock: &files::Lock) -> Result<Value> {
     operation::root_only()?;
+    if !package_keys::managed() {
+        let current = package_keys::recorded();
+        return Ok(value!({"status":if current { "keys-current" } else { "refresh-due" }}));
+    }
     let snapshot = transition_idle::Snapshot::online()?;
     let mounted = authority_mount::Authority::observe(&snapshot.guard)?;
     let parent = Path::new("/run/enzimos/authority-builds");

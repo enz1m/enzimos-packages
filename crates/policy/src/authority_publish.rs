@@ -2,7 +2,7 @@
 //! Publish one reviewed legacy ring under both policy and package-manager locks.
 use crate::{
     authority, authority_build, authority_mount, authority_record, control_record,
-    control_registry, operation, pacman_lock::PacmanLock, recovery_journal::Records,
+    control_registry, operation, package_keys, pacman_lock::PacmanLock, recovery_journal::Records,
     storage_runtime, subvolume, transition_idle,
 };
 use enzimos_platform::{Result, files, json, mount_identity, require};
@@ -20,19 +20,33 @@ const BUILDS: &str = "/run/enzimos/authority-builds";
 ///
 /// Fails when the authority changes during publication or a build step fails.
 pub fn refresh_locked(lock: &files::Lock) -> Result<Value> {
-    if crate::boot_management::depthcharge()? {
-        crate::board_keys::packaged(lock)?;
-        return Ok(value!({"status":"authority-refreshed"}));
+    let refreshed = PacmanLock::reconcile(lock).and_then(|mut package_lock| {
+        package_keys::packaged(lock)?;
+        package_lock.close()
+    });
+    match refreshed {
+        Ok(()) => Ok(value!({"status":"authority-refreshed"})),
+        // The managed store stays in use, and the next refresh tries again.
+        Err(error) if package_keys::managed() && !package_keys::unfinished() => {
+            eprintln!("package keys stay in the managed store for now: {error}");
+            Ok(value!({"status":"authority-unchanged"}))
+        }
+        Err(error) => Err(error),
     }
-    publish(lock, Path::new(authority_build::KEYRINGS), true)
 }
 
 /// Trust the keys in `keyrings`. Returns whether they differ from those trusted before.
 pub(crate) fn take_newer(lock: &files::Lock, keyrings: &Path) -> Result<bool> {
-    Ok(publish(lock, keyrings, false)?["status"] == "authority-refreshed")
+    if package_keys::managed() {
+        return Ok(publish(lock, keyrings)?["status"] == "authority-refreshed");
+    }
+    let mut package_lock = PacmanLock::reconcile(lock)?;
+    let changed = package_keys::newer(lock, keyrings)?;
+    package_lock.close()?;
+    Ok(changed)
 }
 
-fn publish(lock: &files::Lock, keyrings: &Path, unchanged_too: bool) -> Result<Value> {
+fn publish(lock: &files::Lock, keyrings: &Path) -> Result<Value> {
     operation::root_only()?;
     let mut package_lock = PacmanLock::reconcile(lock)?;
     let id = format!("authority-{}", files::random_hex(16)?);
@@ -61,7 +75,7 @@ fn publish(lock: &files::Lock, keyrings: &Path, unchanged_too: bool) -> Result<V
     )?;
     let final_files = prepared.files();
     let after = prepared.hashes();
-    if !unchanged_too
+    if prepared.trusted_before
         && ["pubring.gpg", "approved.trust"]
             .iter()
             .all(|name| before[name] == after[name])
@@ -262,7 +276,7 @@ fn replace(
     let mounted = authority_mount::Authority::observe(guard)?;
     let keys = keys.or_else(|error| {
         eprintln!("the saved package keys cannot be used: {error}");
-        crate::live_update::runtime_repair::keyrings()?;
+        crate::live_update::runtime_repair::keyrings(&[])?;
         let work = Path::new(BUILDS);
         files::ensure_directory(work, 0o700, 0)?;
         let work = work.join(format!("repair-{}", files::random_hex(16)?));

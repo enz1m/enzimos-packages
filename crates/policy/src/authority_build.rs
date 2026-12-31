@@ -84,6 +84,8 @@ pub struct Prepared {
     pub local: Vec<String>,
     /// JSON summary of the build.
     pub summary: Value,
+    /// Whether every key of this authority was trusted before.
+    pub(crate) trusted_before: bool,
     inputs: Vec<(Input, u32)>,
     prepared: BTreeMap<String, Input>,
     owner: u32,
@@ -436,6 +438,7 @@ pub fn build(current: &Path, keyring: &Path, work: &Path, owner: u32) -> Result<
         approved,
         local,
         summary,
+        trusted_before: selected.iter().all(|key| before.contains(key)),
         inputs,
         prepared,
         owner,

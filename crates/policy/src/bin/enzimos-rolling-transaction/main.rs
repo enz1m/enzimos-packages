@@ -55,6 +55,12 @@ fn c_string(s: &str) -> Result<CString> {
 }
 
 unsafe extern "C" fn answer(context: *mut c_void, question: *mut Question) {
+    // SAFETY: The kind names the variant, whose fields stay valid during the callback.
+    if unsafe { (*question).kind } == IMPORT_KEY
+        && let Ok(key) = alpm_text(unsafe { (*question.cast::<KeyQuestion>()).fingerprint })
+    {
+        let _ = writeln!(io::stderr(), "missing key: {key}");
+    }
     // SAFETY: All alpm question variants begin with a question kind and integer answer.
     let question = unsafe { &mut *question };
     let reviewed = matches!(question.kind, REPLACE_PKG | CONFLICT_PKG | CORRUPTED_PKG);
@@ -457,9 +463,9 @@ fn package_rows(mut list: *mut List, additions: bool) -> Result<Vec<Value>> {
     Ok(rows.into_values().collect())
 }
 
-/// The system's own packages work only as one version.
+/// The system's own packages work only as one version, and later updates need newer keys.
 fn always_updates(name: &str) -> bool {
-    name.starts_with("enzimos-")
+    name.starts_with("enzimos-") || name == "archlinux-keyring"
 }
 
 /// Ignored packages that a plan updates or replaces.

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Refresh and resolve the full rolling transaction against a disposable package database.
-use crate::{generation_stage, migration, newer_keys, operation};
+use crate::{generation_stage, migration, newer_keys, operation, package_keys};
 use enzimos_platform::{Error, Result, alpm_sections, files, json, process, require};
 use serde_json::{Value, json as value};
 use std::{
@@ -503,7 +503,7 @@ impl Check {
         if !crate::boot_management::depthcharge()? {
             return Self::observe();
         }
-        crate::board_keys::refresh(Some(lock))?;
+        package_keys::refresh(Some(lock))?;
         let mut check = Self::observe()?;
         let prepare = |check: &mut Self| -> Result<()> {
             if check.review["status"] != "available" {
@@ -1069,8 +1069,8 @@ pub fn check() -> Result<Value> {
         return Ok(old);
     }
     let staged = crate::boot_management::depthcharge()?;
+    package_keys::refresh(None)?;
     let mut review = if staged {
-        crate::board_keys::refresh(None)?;
         Check::live(Value::Null, None)?
     } else {
         Check::observe()?

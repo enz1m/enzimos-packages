@@ -17,6 +17,16 @@ const NAME: &str = "archlinux-keyring";
 const KEYRINGS: &str = "usr/share/pacman/keyrings";
 /// Reverses Pacman's answer to importing an unknown key, which `--noconfirm` accepts.
 pub(crate) const NO_KEY_SERVER: &str = "64";
+/// Repositories whose keys come with the system.
+const PACKAGED: [&str; 6] = [
+    "core",
+    "extra",
+    "multilib",
+    "enzimos",
+    "enzimos-os",
+    "enzimos-lapis",
+];
+const UNTRUSTED: &str = "the key of the package repository ";
 const MIB: u64 = 1024 * 1024;
 
 fn utf8(path: &Path) -> Result<&str> {
@@ -34,6 +44,28 @@ pub(crate) fn unknown_signer(log: &[u8]) -> bool {
                 || error.ends_with("\" is unknown trust")
         })
     })
+}
+
+/// Why the transaction with `log` was refused, if that was for the key of a repository
+/// that a person added. Only that person can decide to trust it.
+fn untrusted_repository(log: &[u8], review: &Value) -> Option<String> {
+    let rows = review["packages"].as_array()?;
+    String::from_utf8_lossy(log).lines().find_map(|line| {
+        let (name, reason) = line.strip_prefix("error: ")?.split_once(": ")?;
+        let repository = rows.iter().find(|row| row["name"] == name)?["repo"].as_str()?;
+        (unknown_signer(line.as_bytes()) && !PACKAGED.contains(&repository)).then(|| {
+            format!("{UNTRUSTED}{repository} is not trusted on this computer: {name}: {reason}")
+        })
+    })
+}
+
+/// The error for a refused transaction.
+pub(crate) fn refusal(check: &Check, output: &process::Output) -> Error {
+    Error(
+        untrusted_repository(&output.stderr, &check.review)
+            .map(|reason| enzimos_platform::diagnostic::bounded(&reason))
+            .unwrap_or_else(|| process::refusal(check.transaction_path(), output)),
+    )
 }
 
 /// Digest of the newer keyring package in `review`.
@@ -123,9 +155,6 @@ pub(crate) fn take(check: &Check, lock: &files::Lock, refused: &Error) -> bool {
         let private = work.path().join("private");
         files::create_directory(&private, 0o700, 0)?;
         let keyrings = unpack(check, sha, work.path(), &private)?;
-        if crate::boot_management::depthcharge()? {
-            return crate::board_keys::newer(lock, &keyrings);
-        }
         authority_publish::take_newer(lock, &keyrings)
     })();
     match taken {
@@ -145,6 +174,9 @@ pub(crate) fn take(check: &Check, lock: &files::Lock, refused: &Error) -> bool {
 pub(crate) fn again<T>(refused: &Error, result: Result<T>) -> Result<T> {
     result.map_err(|error| {
         eprintln!("update failed again with newer Arch package keys: {error}");
+        if error.0.starts_with(UNTRUSTED) {
+            return error;
+        }
         Error(format!("unknown package signature key: {refused}"))
     })
 }
@@ -169,4 +201,10 @@ fn only_an_unknown_signer_asks_for_newer_keys() {
     ] {
         assert_eq!(unknown_signer(log.as_bytes()), expected, "{log}");
     }
+    let review = serde_json::json!({"packages":[{"name":"linux","repo":"core"},{"name":"tool","repo":"own"}]});
+    let log = "error: linux: key \"1\" is unknown\nerror: tool: key \"2\" is unknown\n";
+    assert_eq!(
+        untrusted_repository(log.as_bytes(), &review).unwrap(),
+        "the key of the package repository own is not trusted on this computer: tool: key \"2\" is unknown"
+    );
 }
