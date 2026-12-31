@@ -767,6 +767,59 @@ fn field(s: &str) -> bool {
             .all(|b| b.is_ascii_graphic() && !matches!(b, b'/' | b'\\'))
 }
 
+/// Whether a fresh review only brings newer versions of the packages approved
+/// before: nothing else is installed or removed, and trust, repairs and the
+/// predicted restart or sign-out stay the same. Anything unclear is a no.
+pub(crate) fn only_newer(approved: &Value, fresh: &Value) -> bool {
+    let rows = |review: &Value, list: &str| -> Option<BTreeMap<String, String>> {
+        let rows = review[list].as_array()?;
+        let found = rows
+            .iter()
+            .map(|row| {
+                Some((
+                    row["name"].as_str()?.to_owned(),
+                    row["version"].as_str()?.to_owned(),
+                ))
+            })
+            .collect::<Option<BTreeMap<_, _>>>()?;
+        (found.len() == rows.len()).then_some(found)
+    };
+    let (Some(old), Some(new), Some(leaving), Some(left)) = (
+        rows(approved, "packages"),
+        rows(fresh, "packages"),
+        rows(approved, "removals"),
+        rows(fresh, "removals"),
+    ) else {
+        return false;
+    };
+    approved["status"] == "available"
+        && fresh["status"] == "available"
+        && ["source", "config_sha256", "keyring_sha256"]
+            .iter()
+            .all(|key| approved[*key].is_string() && approved[*key] == fresh[*key])
+        && ["runtime_repair", "runtime_action", "predicted", "retry"]
+            .iter()
+            .all(|key| approved[*key] == fresh[*key])
+        && leaving == left
+        && old.keys().eq(new.keys())
+        && old
+            .iter()
+            .zip(new.values())
+            .all(|((_, old), new)| old == new || newer(old, new))
+}
+
+/// Whether Pacman sees `new` as the later version.
+fn newer(old: &str, new: &str) -> bool {
+    process::run(
+        "/usr/bin/vercmp",
+        &[new, old],
+        &[],
+        Duration::from_secs(10),
+        64,
+    )
+    .is_ok_and(|output| output.status.success() && output.stdout.trim_ascii() == b"1")
+}
+
 /// Say in one line how a fresh review differs from the approved one.
 pub(crate) fn review_difference(approved: &Value, fresh: &Value) -> String {
     let versions = |review: &Value| -> std::collections::BTreeMap<String, String> {
@@ -964,6 +1017,37 @@ pub fn status() -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_newer_versions_of_the_approved_packages_go_on() {
+        let approved = value!({"status":"available","source":"rolling","config_sha256":"c",
+            "keyring_sha256":"k","databases":{"enzimos":"a"},"download_bytes":0,
+            "predicted":{"action":"restart","reason":"kernel"},
+            "packages":[{"name":"linux","version":"6.9-1"},{"name":"shell","version":"1:1-1"}],
+            "removals":[{"name":"old","version":"1-1"}]});
+        let mut fresh = approved.clone();
+        fresh["databases"]["enzimos"] = value!("b");
+        fresh["packages"][0]["version"] = value!("6.10-1");
+        assert!(only_newer(&approved, &fresh));
+        for (path, changed) in [
+            ("/status", value!("metered")),
+            ("/config_sha256", value!("d")),
+            ("/keyring_sha256", value!(null)),
+            ("/predicted", value!({"action":"sign-out"})),
+            ("/packages/0/version", value!("6.8-1")),
+            ("/packages/0/version", value!(null)),
+            ("/packages/1/name", value!("other")),
+            ("/packages/1/name", value!("linux")),
+            ("/removals", value!([])),
+            ("/removals/0/name", value!("other")),
+        ] {
+            let mut next = fresh.clone();
+            *next.pointer_mut(path).unwrap() = changed;
+            assert!(!only_newer(&approved, &next), "{path}");
+        }
+        fresh["runtime_repair"] = value!(["enzimos-native-runtime"]);
+        assert!(!only_newer(&approved, &fresh));
+    }
 
     #[test]
     fn names_what_changed_since_the_review() {
