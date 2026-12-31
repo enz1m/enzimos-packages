@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Refresh and resolve the full rolling transaction against a disposable package database.
-use crate::{generation_stage, migration, newer_keys, operation};
+use crate::{generation_stage, migration, newer_keys, operation, package_keys};
 use enzimos_platform::{Error, Result, alpm_sections, files, json, process, require};
 use serde_json::{Value, json as value};
 use std::{
@@ -981,6 +981,7 @@ pub fn check() -> Result<Value> {
     if ready(&old)? {
         return Ok(old);
     }
+    package_keys::refresh(None)?;
     let review = Check::observe()?.review;
     let _lock = operation::lock_for_live_update()?;
     require(snapshot()? == previous, operation::BUSY)?;

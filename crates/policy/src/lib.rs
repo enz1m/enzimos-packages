@@ -163,6 +163,7 @@ mod newer_keys;
 pub mod operation;
 pub mod package_archive;
 pub mod package_database;
+mod package_keys;
 pub mod package_signature;
 mod pacman_lock;
 mod pe;

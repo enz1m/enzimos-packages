@@ -84,6 +84,8 @@ pub struct Prepared {
     pub local: Vec<String>,
     /// JSON summary of the build.
     pub summary: Value,
+    /// Whether every key of this authority was trusted before.
+    pub(crate) trusted_before: bool,
     inputs: Vec<(Input, u32)>,
     prepared: BTreeMap<String, Input>,
     owner: u32,
@@ -138,6 +140,14 @@ impl Prepared {
 ///
 /// Fails when the home path is not UTF-8 or GnuPG fails.
 pub fn gpg(home: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
+    let result = gpg_output(home, args, input)?;
+    require(
+        result.status.success(),
+        "isolated authority GnuPG operation failed",
+    )?;
+    Ok(result.stdout)
+}
+pub(crate) fn gpg_output(home: &Path, args: &[&str], input: &[u8]) -> Result<process::Output> {
     let mut all = vec![
         "--homedir",
         home.to_str()
@@ -151,12 +161,7 @@ pub fn gpg(home: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
         "clear",
     ];
     all.extend_from_slice(args);
-    let result = process::run("/usr/bin/gpg", &all, input, Duration::from_secs(120), MAX)?;
-    require(
-        result.status.success(),
-        "isolated authority GnuPG operation failed",
-    )?;
-    Ok(result.stdout)
+    process::run("/usr/bin/gpg", &all, input, Duration::from_secs(120), MAX)
 }
 fn import(home: &Path, body: &[u8]) -> Result<()> {
     let ring = memfile::sealed("enzimos-authority-ring", body)?;
@@ -422,6 +427,7 @@ pub fn build(current: &Path, keyring: &Path, work: &Path, owner: u32) -> Result<
         approved,
         local,
         summary,
+        trusted_before: selected.iter().all(|key| before.contains(key)),
         inputs,
         prepared,
         owner,

@@ -173,22 +173,26 @@ fn package(root: &File, name: &str, version: &str, named: &[PathBuf]) -> Result<
     damaged(root, &manifest, named)
 }
 
-/// Require the installed key files to be exactly those of their packages.
-pub(crate) fn keyrings() -> Result<()> {
+/// Require the installed key files, and the further ones in `lists`, to be exactly those
+/// of their packages.
+pub(crate) fn keyrings(lists: &[String]) -> Result<()> {
     let root = files::directory(Path::new("/"), Some(0))?;
     let installed = inventory(&root)?;
     for (name, members) in [
-        (
-            "archlinux-keyring",
-            ["archlinux.gpg", "archlinux-revoked"].as_slice(),
-        ),
-        ("enzimos-keyring", &["enzimos.gpg", "enzimos-trusted"]),
+        ("archlinux-keyring", ["archlinux.gpg", "archlinux-revoked"]),
+        ("enzimos-keyring", ["enzimos.gpg", "enzimos-trusted"]),
     ] {
         let version = installed
             .get(name)
             .ok_or_else(|| Error(format!("{name} is not installed")))?;
+        let arch = name == "archlinux-keyring";
+        let further = lists.iter().map(String::as_str);
+        let members = further
+            .filter(|member| member.starts_with("archlinux") == arch)
+            .chain(members)
+            .collect::<std::collections::BTreeSet<_>>();
         let members = members
-            .iter()
+            .into_iter()
             .map(|member| Path::new("usr/share/pacman/keyrings").join(member))
             .collect::<Vec<_>>();
         require(

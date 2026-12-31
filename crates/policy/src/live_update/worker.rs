@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Root-owned review and supervised live apply entry points.
 use super::{LIMIT, State, boot, clock, enabled, field, impact, trust};
-use crate::{generation_stage, newer_keys, operation, rolling_update};
+use crate::{generation_stage, newer_keys, operation, package_keys, rolling_update};
 use enzimos_platform::{Error, Result, files, json, process, require};
 use serde_json::{Value, json as value};
 use std::time::Duration;
@@ -160,6 +160,7 @@ pub(crate) fn discover() -> Result<Value> {
     {
         return Ok(old.clone());
     }
+    package_keys::refresh(None)?;
     let mut review = rolling_update::Check::live(Value::Null, None)?.review;
     if review["status"] == "available" {
         review["status"] = value!("download-required");
@@ -206,6 +207,7 @@ fn check_with(allow_metered: bool, request_id: &str, limit: Option<u64>) -> Resu
         rolling_update::source()? == rolling_update::Source::Rolling,
         "managed live qualification requires the rolling check source",
     )?;
+    package_keys::refresh(Some(&lock))?;
     let repairs = super::runtime_repair::observe()?;
     let mut check = rolling_update::Check::live(repairs.clone(), retry.as_ref())?;
     let over_limit = |check: &rolling_update::Check, limit| {
@@ -226,8 +228,13 @@ fn check_with(allow_metered: bool, request_id: &str, limit: Option<u64>) -> Resu
                 &mut shown,
             )
         };
+        let admitted = |check: &rolling_update::Check| {
+            recorded_databases(&check.review)
+                .and_then(|databases| trust::epoch(&state, &databases))
+                .is_ok()
+        };
         match predict(&check) {
-            Err(error) if newer_keys::take(&check, &lock, &error) => {
+            Err(error) if admitted(&check) && newer_keys::take(&check, &lock, &error) => {
                 check = newer_keys::again(
                     &error,
                     rolling_update::Check::live(repairs, retry.as_ref()),
@@ -331,10 +338,9 @@ fn predict(
         binding.write_all(&json::canonical(&check.review)?)?;
         *shown = crate::update_progress::follow(Path::new(CACHE), &check.review, request_id);
         let output = check.transaction("download", Path::new(CACHE), binding.path())?;
-        require(
-            output.status.success(),
-            &process::refusal(check.transaction_path(), &output),
-        )?;
+        if !output.status.success() {
+            return Err(newer_keys::refusal(check, &output));
+        }
         let mut found = std::collections::BTreeSet::new();
         for entry in std::fs::read_dir(CACHE)? {
             let entry = entry?;
