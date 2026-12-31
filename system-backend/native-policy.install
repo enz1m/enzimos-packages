@@ -12,7 +12,7 @@ post_upgrade() {
   if systemctl is-active --quiet enzimos-live-update.service; then
     # Keep the transaction worker running until it records the update result.
     _enzimos_step systemd-run --quiet --no-block --collect --unit=enzimos-system-backend-refresh \
-      --property=Type=oneshot --property=TimeoutStartSec=20min \
+      --property=Type=oneshot --property=TimeoutStartSec=4h \
       /usr/bin/bash -c '
         while systemctl is-active --quiet enzimos-live-update.service; do
           sleep 1
