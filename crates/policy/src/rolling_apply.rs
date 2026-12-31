@@ -941,7 +941,8 @@ pub(crate) fn stage_boot(
 pub const BOOT_GENERATIONS_FULL: &str = "boot-generations-full";
 
 /// Arch repositories move many times a day. A newer Arch package set keeps the
-/// approval; changed trust, enzimOS repositories, repairs or new removals do not.
+/// approval, and so does an enzimOS release that only has newer versions; changed
+/// trust, repairs or new removals do not.
 fn same_consent(approved: &Value, fresh: &Value) -> bool {
     let removals = |review: &Value| -> BTreeSet<String> {
         review["removals"]
@@ -961,12 +962,13 @@ fn same_consent(approved: &Value, fresh: &Value) -> bool {
         ]
         .iter()
         .all(|key| fresh[*key] == approved[*key])
-        && ["enzimos-os", "enzimos", "enzimos-lapis"]
+        && (["enzimos-os", "enzimos", "enzimos-lapis"]
             .iter()
             .all(|repo| {
                 fresh["databases"][*repo] == approved["databases"][*repo]
                     && fresh["signatures"][*repo] == approved["signatures"][*repo]
             })
+            || rolling_update::only_newer(approved, fresh))
         && removals(fresh).is_subset(&removals(approved))
 }
 
@@ -1641,9 +1643,7 @@ pub fn apply(
         {
             return Ok(review_changed(id, &approved, &check.review));
         }
-        eprintln!(
-            "rolling update {id}: Arch repositories changed since review; applying the re-check"
-        );
+        eprintln!("rolling update {id}: repositories changed since review; applying the re-check");
     }
     if check.review["status"] == "postponed" {
         return Ok(unchanged(id, "postponed"));

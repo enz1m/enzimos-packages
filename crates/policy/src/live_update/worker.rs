@@ -516,19 +516,20 @@ pub fn apply(expected: &str) -> Result<Value> {
         Ok(fd) => {
             _inhibitor = fd;
             match apply_reviewed(expected) {
-                Err(error) if error.0 == DATABASES_CHANGED => {
-                    recheck(expected).and_then(|digest| {
+                Err(error) if error.0 == DATABASES_CHANGED => recheck(expected)
+                    .and_then(|digest| {
                         effective = digest;
                         apply_reviewed(&effective)
                     })
                     .map_err(|error| {
                         if error.0 == DATABASES_CHANGED {
-                            eprintln!("managed live update: repositories changed again, nothing installed");
+                            eprintln!(
+                                "managed live update: repositories changed again, nothing installed"
+                            );
                             return Error(REVIEW_CHANGED.into());
                         }
                         error
-                    })
-                }
+                    }),
                 other => other,
             }
         }
@@ -572,6 +573,7 @@ const REVIEW_CHANGED: &str = "review-changed";
 
 /// Whether a fresh review only adds routine Arch mirror churn to an approved one:
 /// the enzimOS repositories, the predicted restart or sign-out, and the removals stay.
+/// A newer enzimOS release stays approved while it only has newer versions.
 fn same_consent(approved: &Value, fresh: &Value) -> bool {
     let removals = |review: &Value| -> std::collections::BTreeSet<String> {
         review["removals"]
@@ -585,17 +587,22 @@ fn same_consent(approved: &Value, fresh: &Value) -> bool {
         && fresh["predicted"] == approved["predicted"]
         && fresh["runtime_repair"] == approved["runtime_repair"]
         && fresh["runtime_action"] == approved["runtime_action"]
-        && trust::COVERED.iter().all(|repo| {
+        && ["config_sha256", "keyring_sha256"].iter().all(|key| {
+            fresh[*key] == approved[*key] || fresh[*key].is_null() || approved[*key].is_null()
+        })
+        && (trust::COVERED.iter().all(|repo| {
             fresh["databases"][*repo] == approved["databases"][*repo]
                 && fresh["signatures"][*repo] == approved["signatures"][*repo]
-        })
+        }) || rolling_update::only_newer(approved, fresh))
         && removals(fresh).is_subset(&removals(approved))
 }
 
 /// Review again once after the mirror moved; continue only when consent still holds.
+/// A metered connection downloads no more than the approved review said.
 fn recheck(expected: &str) -> Result<String> {
     let approved = approved(expected)?;
-    let fresh = check()?;
+    let limit = approved["download_bytes"].as_u64().unwrap_or(0);
+    let fresh = check_with(true, "local", Some(limit))?;
     let digest = json::string(&fresh["review_sha256"])?.to_owned();
     if !same_consent(&approved, &fresh) {
         eprintln!(
@@ -604,7 +611,7 @@ fn recheck(expected: &str) -> Result<String> {
         );
         return Err(Error(REVIEW_CHANGED.into()));
     }
-    eprintln!("managed live update: Arch repositories changed since review; applying the re-check");
+    eprintln!("managed live update: repositories changed since review; applying the re-check");
     Ok(digest)
 }
 
@@ -761,6 +768,11 @@ mod tests {
         fresh["databases"]["extra"] = value!("d");
         fresh["removals"] = value!([]);
         assert!(same_consent(&approved, &fresh));
+        let mut trusted = approved.clone();
+        trusted["keyring_sha256"] = value!("k");
+        assert!(same_consent(&trusted, &fresh));
+        fresh["keyring_sha256"] = value!("other");
+        assert!(!same_consent(&trusted, &fresh));
         let mut repair = fresh.clone();
         repair["runtime_repair"] = value!(["enzimos-native-runtime"]);
         assert!(!same_consent(&approved, &repair));
