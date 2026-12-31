@@ -934,7 +934,7 @@ pub(crate) fn only_newer(approved: &Value, fresh: &Value) -> bool {
 }
 
 /// Whether Pacman sees `new` as the later version.
-fn newer(old: &str, new: &str) -> bool {
+pub(crate) fn newer(old: &str, new: &str) -> bool {
     process::run(
         "/usr/bin/vercmp",
         &[new, old],
