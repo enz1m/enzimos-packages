@@ -192,31 +192,12 @@ fn now() -> Result<u64> {
         .map_err(|_| Error("package authority clock before epoch".into()))?
         .as_secs())
 }
-fn public_only(path: &Path, owner: u32) -> Result<()> {
+fn protected(path: &Path, owner: u32) -> Result<()> {
     let directory = files::directory(path, Some(owner))?;
     require(
         directory.metadata()?.uid() == owner && directory.metadata()?.mode() & 0o7777 == 0o700,
         "private package authority directory required",
-    )?;
-    for name in ["secring.gpg", "private-keys-v1.d"] {
-        let p = path.join(name);
-        match std::fs::symlink_metadata(&p) {
-            Ok(m) if m.is_dir() => {
-                files::directory(&p, Some(owner))?;
-                require(
-                    std::fs::read_dir(p)?.next().is_none(),
-                    "private material in package authority",
-                )?;
-            }
-            Ok(m) => require(
-                m.is_file() && !m.file_type().is_symlink() && m.len() == 0,
-                "private material in package authority",
-            )?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(())
+    )
 }
 /// Release keys that the installed enzimOS keyring package trusts.
 fn release_keys() -> Result<Vec<String>> {
@@ -232,6 +213,9 @@ fn release_keys() -> Result<Vec<String>> {
 }
 /// Build a new authority from `current` and the Arch `keyring` in `work`.
 ///
+/// `current` can hold the signing key that `pacman-key` made on this computer. Only the
+/// public files are read, so that key stays where it is.
+///
 /// # Errors
 ///
 /// Fails when the owner differs, the keyring is empty, a master key is revoked, the enzimOS
@@ -241,7 +225,7 @@ pub fn build(current: &Path, keyring: &Path, work: &Path, owner: u32) -> Result<
         enzimos_platform::process_identity::effective_uid() == owner,
         "authority build owner mismatch",
     )?;
-    public_only(current, owner)?;
+    protected(current, owner)?;
     // No trust state is queried in the live authority: GPG sees a private copy.
     let mut inputs = Vec::new();
     let ring = Input::open(&keyring.join("archlinux.gpg"), 0)?;
@@ -269,10 +253,15 @@ pub fn build(current: &Path, keyring: &Path, work: &Path, owner: u32) -> Result<
         )?;
         inputs.push((input, owner));
     }
-    let before = authority::trusted_local(
+    let mut before = authority::trusted_local(
         text(&gpg(&saved, &["--export-ownertrust"], &[])?)?,
         &BTreeSet::new(),
     )?;
+    // Including those trusted because that signing key signed them.
+    let listed = gpg(&saved, &["--with-colons", "--list-keys"], &[])?;
+    before.extend(authority::trusted(text(&listed)?)?);
+    before.sort();
+    before.dedup();
     let mut listings = BTreeMap::new();
     let mut arch = BTreeSet::new();
     for (index, master) in authority::MASTERS.iter().enumerate() {
@@ -600,9 +589,15 @@ mod tests {
         let trust = gpg(&public, &["--export-ownertrust"], &[]).unwrap();
         assert_eq!(
             authority::trusted_local(text(&trust).unwrap(), &BTreeSet::new()).unwrap(),
-            [fp]
+            [fp.as_str()]
         );
-        public_only(&public, owner).unwrap();
-        assert!(public_only(&private, owner).is_err());
+        let disabled = format!("{fp}:128:\n");
+        assert!(
+            authority::trusted_local(&disabled, &BTreeSet::new())
+                .unwrap()
+                .is_empty()
+        );
+        protected(&public, owner).unwrap();
+        protected(&private, owner).unwrap();
     }
 }

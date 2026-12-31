@@ -203,6 +203,10 @@ pub fn quorum(
         .into_iter()
         .collect())
 }
+/// GnuPG adds this to the ownertrust of a disabled key. `pacman-key` disables revoked ones.
+const DISABLED: u8 = 128;
+/// Fingerprints with full or ultimate ownertrust that `arch` lacks. Disabled keys are not
+/// among them.
 pub(crate) fn trusted_local(body: &str, arch: &BTreeSet<String>) -> Result<Vec<String>> {
     require(body.len() <= 2 * 1024 * 1024, "local ownertrust bound")?;
     let mut result = BTreeSet::new();
@@ -216,7 +220,9 @@ pub(crate) fn trusted_local(body: &str, arch: &BTreeSet<String>) -> Result<Vec<S
             fields.len() == 3
                 && fields[2].is_empty()
                 && seen.insert(fingerprint(fields[0])?.to_owned())
-                && matches!(fields[1], "1" | "2" | "3" | "4" | "5" | "6"),
+                && fields[1]
+                    .parse::<u8>()
+                    .is_ok_and(|level| matches!(level, 1..=6 | DISABLED..=134)),
             "invalid or duplicate local ownertrust",
         )?;
         if matches!(fields[1], "5" | "6") && !arch.contains(fields[0]) {
@@ -236,6 +242,23 @@ pub fn fingerprints(body: &str) -> Result<BTreeSet<String>> {
         if row[0] == "fpr" {
             require(row.len() > 9, "key fingerprint missing")?;
             result.insert(fingerprint(row[9])?.into());
+        }
+    }
+    Ok(result)
+}
+/// Primary fingerprints of the trusted keys in a GnuPG colon listing.
+pub(crate) fn trusted(body: &str) -> Result<Vec<String>> {
+    let mut result = Vec::new();
+    let mut primary = false;
+    for row in rows(body)? {
+        match row[0] {
+            "pub" => primary = usable(&row) && matches!(row[1], "f" | "u"),
+            "fpr" if primary => {
+                require(row.len() > 9, "key fingerprint missing")?;
+                result.push(fingerprint(row[9])?.into());
+                primary = false;
+            }
+            _ => (),
         }
     }
     Ok(result)
