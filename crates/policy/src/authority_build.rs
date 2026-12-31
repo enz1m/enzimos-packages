@@ -138,6 +138,14 @@ impl Prepared {
 ///
 /// Fails when the home path is not UTF-8 or GnuPG fails.
 pub fn gpg(home: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
+    let result = gpg_output(home, args, input)?;
+    require(
+        result.status.success(),
+        "isolated authority GnuPG operation failed",
+    )?;
+    Ok(result.stdout)
+}
+pub(crate) fn gpg_output(home: &Path, args: &[&str], input: &[u8]) -> Result<process::Output> {
     let mut all = vec![
         "--homedir",
         home.to_str()
@@ -151,12 +159,7 @@ pub fn gpg(home: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
         "clear",
     ];
     all.extend_from_slice(args);
-    let result = process::run("/usr/bin/gpg", &all, input, Duration::from_secs(120), MAX)?;
-    require(
-        result.status.success(),
-        "isolated authority GnuPG operation failed",
-    )?;
-    Ok(result.stdout)
+    process::run("/usr/bin/gpg", &all, input, Duration::from_secs(120), MAX)
 }
 fn import(home: &Path, body: &[u8]) -> Result<()> {
     let ring = memfile::sealed("enzimos-authority-ring", body)?;
@@ -218,11 +221,24 @@ fn public_only(path: &Path, owner: u32) -> Result<()> {
     }
     Ok(())
 }
+/// Release keys that the installed enzimOS keyring package trusts.
+fn release_keys() -> Result<Vec<String>> {
+    match files::read_optional(
+        &Path::new(KEYRINGS).join("enzimos-trusted"),
+        4096,
+        Some(0),
+        true,
+    )? {
+        Some(trust) => authority::trusted_local(text(&trust)?, &BTreeSet::new()),
+        None => Ok(Vec::new()),
+    }
+}
 /// Build a new authority from `current` and the Arch `keyring` in `work`.
 ///
 /// # Errors
 ///
-/// Fails when the owner differs, the keyring is empty, a master key is revoked, or GnuPG fails.
+/// Fails when the owner differs, the keyring is empty, a master key is revoked, the enzimOS
+/// release key would lose its trust, or GnuPG fails.
 pub fn build(current: &Path, keyring: &Path, work: &Path, owner: u32) -> Result<Prepared> {
     require(
         enzimos_platform::process_identity::effective_uid() == owner,
@@ -313,10 +329,36 @@ pub fn build(current: &Path, keyring: &Path, work: &Path, owner: u32) -> Result<
         approved.len() >= authority::MINIMUM_APPROVED,
         "implausibly few approved Arch packagers; review required",
     )?;
+    let previous = authority::revoked(
+        text(
+            &inputs
+                .iter()
+                .find(|(i, _)| i.path.file_name().is_some_and(|n| n == "approved.trust"))
+                .ok_or_else(|| enzimos_platform::Error("missing element".into()))?
+                .0
+                .bytes,
+        )?
+        .lines()
+        .map(|s| {
+            s.strip_suffix(":5:")
+                .ok_or_else(|| Error("previous approved trust record refused".into()))
+        })
+        .collect::<Result<Vec<_>>>()?
+        .join("\n")
+        .as_str(),
+    )?;
+    // A packager that Arch no longer lists is not a key that someone added here.
     let local = before
-        .into_iter()
-        .filter(|key| !arch.contains(key))
+        .iter()
+        .filter(|key| !arch.contains(*key) && !previous.contains(*key) && !revoked.contains(*key))
+        .cloned()
         .collect::<Vec<_>>();
+    require(
+        release_keys()?
+            .iter()
+            .all(|key| !before.contains(key) || local.contains(key)),
+        "the enzimOS release key would no longer be trusted",
+    )?;
     let selected = approved
         .iter()
         .chain(local.iter())
@@ -386,24 +428,6 @@ pub fn build(current: &Path, keyring: &Path, work: &Path, owner: u32) -> Result<
     for name in authority::FILES {
         prepared.insert(name.to_owned(), Input::open(&final_path.join(name), owner)?);
     }
-    let previous = authority::revoked(
-        text(
-            &inputs
-                .iter()
-                .find(|(i, _)| i.path.file_name().is_some_and(|n| n == "approved.trust"))
-                .ok_or_else(|| enzimos_platform::Error("missing element".into()))?
-                .0
-                .bytes,
-        )?
-        .lines()
-        .map(|s| {
-            s.strip_suffix(":5:")
-                .ok_or_else(|| Error("previous approved trust record refused".into()))
-        })
-        .collect::<Result<Vec<_>>>()?
-        .join("\n")
-        .as_str(),
-    )?;
     let summary = value!({"status":"authority-refresh-dry-run","approved_packagers":approved.len(),"added":approved.iter().filter(|k|!previous.contains(*k)).count(),"removed":previous.iter().filter(|k|!approved.contains(*k)).count(),"local_keys_kept":local});
     inputs.push((ring, 0));
     inputs.push((revocations, 0));

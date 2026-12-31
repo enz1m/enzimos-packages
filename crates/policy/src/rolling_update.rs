@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Refresh and resolve the full rolling transaction against a disposable package database.
-use crate::{generation_stage, migration, operation};
+use crate::{generation_stage, migration, newer_keys, operation};
 use enzimos_platform::{Error, Result, alpm_sections, files, json, process, require};
 use serde_json::{Value, json as value};
 use std::{
@@ -415,6 +415,8 @@ pub(crate) struct Check {
     pub(crate) gpg: PathBuf,
     pub(crate) migration: Option<migration::Config>,
     pub(crate) review: Value,
+    /// Whether the last transaction refused a package whose signer is unknown.
+    pub(crate) unknown_signer: std::cell::Cell<bool>,
     /// Unpacked size of the resolved packages.
     pub(crate) installed_bytes: u64,
 }
@@ -437,6 +439,8 @@ impl Check {
             "--logfile",
             "/dev/null",
             "--noconfirm",
+            "--ask",
+            newer_keys::NO_KEY_SERVER,
             "--noprogressbar",
             "--color",
             "never",
@@ -473,13 +477,16 @@ impl Check {
         if self.migration.is_some() {
             args.push("migration");
         }
-        network_command(
+        let output = network_command(
             self.transaction_path(),
             &args,
             Duration::from_secs(6 * 3600),
             Duration::from_secs(30 * 60),
             MAX,
-        )
+        )?;
+        self.unknown_signer
+            .set(!output.status.success() && newer_keys::unknown_signer(&output.stderr));
+        Ok(output)
     }
 
     pub(crate) fn observe() -> Result<Self> {
@@ -492,12 +499,20 @@ impl Check {
 
     /// Resolve the update and, on boards that apply offline, fetch its archives.
     pub(crate) fn prepared(
+        lock: &files::Lock,
         allow_metered: bool,
         limit: Option<u64>,
         request: Option<&str>,
     ) -> Result<Self> {
+        if !crate::boot_management::depthcharge()? {
+            return Self::observe();
+        }
+        crate::board_keys::refresh(Some(lock))?;
         let mut check = Self::observe()?;
-        if crate::boot_management::depthcharge()? && check.review["status"] == "available" {
+        let prepare = |check: &mut Self| -> Result<()> {
+            if check.review["status"] != "available" {
+                return Ok(());
+            }
             let allow_metered = allow_metered && within_limit(&check.review, limit);
             let previous = if allow_metered { Some(status()?) } else { None };
             check.prepare_archives(
@@ -505,7 +520,14 @@ impl Check {
                 allow_metered,
                 previous.as_ref(),
                 crate::hardware_drivers::network().1,
-            )?;
+            )
+        };
+        if let Err(error) = prepare(&mut check) {
+            if !newer_keys::take(&check, lock, &error) {
+                return Err(error);
+            }
+            check = newer_keys::again(&error, Self::observe())?;
+            newer_keys::again(&error, prepare(&mut check))?;
         }
         Ok(check)
     }
@@ -583,6 +605,7 @@ impl Check {
             gpg,
             migration,
             installed_bytes: 0,
+            unknown_signer: std::cell::Cell::new(false),
             review: value!({"schema":1,"source":source.name(),"inventory_sha256":json::sha256(installed.as_bytes()),
                 "config_sha256":json::sha256(&configuration),"keyring_sha256":keyring_sha256}),
         };
@@ -663,6 +686,7 @@ impl Check {
         let bytes = self.review["download_bytes"]
             .as_u64()
             .ok_or_else(|| Error("missing download size".into()))?;
+        let mut shown = None;
         if bytes != 0 {
             if defer_transfer(&self.review, previous, metered, allow_metered)? {
                 self.review["status"] = value!("metered");
@@ -673,10 +697,14 @@ impl Check {
             if crate::update_resources::available(&cache)? < bytes {
                 crate::live_update::reclaim_outdated(json::array(&self.review["packages"])?)?;
             }
-            let _shown = request
+            shown = request
                 .and_then(|id| crate::update_progress::follow(Path::new(CACHE), &self.review, id));
+        }
+        // This also checks the signatures of archives from an earlier attempt.
+        if !json::array(&self.review["packages"])?.is_empty() {
             crate::rolling_apply::fetch(self, Path::new(CACHE))?;
         }
+        drop(shown);
         crate::rolling_apply::cached_archives(&self.review, Path::new(CACHE), None)?;
         self.review["download_bytes"] = value!(0);
         Ok(())
@@ -1029,6 +1057,7 @@ pub fn check() -> Result<Value> {
     }
     let staged = crate::boot_management::depthcharge()?;
     let mut review = if staged {
+        crate::board_keys::refresh(None)?;
         Check::live(Value::Null, None)?
     } else {
         Check::observe()?
@@ -1072,17 +1101,17 @@ pub fn check_with_metered(
     limit: Option<u64>,
     request: Option<&str>,
 ) -> Result<Value> {
-    let _lock = operation::lock()?;
-    write_status(&Check::prepared(allow_metered, limit, request)?.review)
+    let lock = operation::lock()?;
+    write_status(&Check::prepared(&lock, allow_metered, limit, request)?.review)
 }
 
-pub(crate) fn check_locked(allow_metered: bool) -> Result<Value> {
-    check_request(allow_metered, None)
+pub(crate) fn check_locked(lock: &files::Lock, allow_metered: bool) -> Result<Value> {
+    check_request(lock, allow_metered, None)
 }
 
-fn check_request(allow_metered: bool, request: Option<&str>) -> Result<Value> {
+fn check_request(lock: &files::Lock, allow_metered: bool, request: Option<&str>) -> Result<Value> {
     let source = source()?;
-    match Check::prepared(allow_metered, None, request) {
+    match Check::prepared(lock, allow_metered, None, request) {
         Ok(check) => write_status(&check.review),
         Err(error) => {
             write_status(

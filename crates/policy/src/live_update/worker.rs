@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Root-owned review and supervised live apply entry points.
 use super::{LIMIT, State, boot, clock, enabled, field, impact, trust};
-use crate::{generation_stage, operation, rolling_update};
+use crate::{generation_stage, newer_keys, operation, rolling_update};
 use enzimos_platform::{Error, Result, files, json, process, require};
 use serde_json::{Value, json as value};
 use std::time::Duration;
@@ -206,20 +206,40 @@ fn check_with(allow_metered: bool, request_id: &str, limit: Option<u64>) -> Resu
         "managed live qualification requires the rolling check source",
     )?;
     let repairs = super::runtime_repair::observe()?;
-    let check = rolling_update::Check::live(repairs, retry.as_ref())?;
-    let metered = check.review["status"] == "available"
-        && (!allow_metered || !rolling_update::within_limit(&check.review, limit))
-        && crate::hardware_drivers::network().1;
+    let mut check = rolling_update::Check::live(repairs.clone(), retry.as_ref())?;
+    let over_limit = |check: &rolling_update::Check| {
+        check.review["status"] == "available"
+            && (!allow_metered || !rolling_update::within_limit(&check.review, limit))
+            && crate::hardware_drivers::network().1
+    };
+    let mut metered = over_limit(&check);
     // Kept to the end: the check goes on after the last byte.
     let mut shown = None;
     let predicted = if check.review["status"] == "available" && !metered {
-        predict(
-            &check,
-            guard.root_descriptor()?,
-            retry.as_ref(),
-            request_id,
-            &mut shown,
-        )?
+        let mut predict = |check: &rolling_update::Check| {
+            predict(
+                check,
+                guard.root_descriptor()?,
+                retry.as_ref(),
+                request_id,
+                &mut shown,
+            )
+        };
+        match predict(&check) {
+            Err(error) if newer_keys::take(&check, &lock, &error) => {
+                check = newer_keys::again(
+                    &error,
+                    rolling_update::Check::live(repairs, retry.as_ref()),
+                )?;
+                metered = over_limit(&check);
+                if check.review["status"] == "available" && !metered {
+                    newer_keys::again(&error, predict(&check))?
+                } else {
+                    Value::Null
+                }
+            }
+            result => result?,
+        }
     } else {
         Value::Null
     };
@@ -654,6 +674,8 @@ fn apply_reviewed(expected: &str) -> Result<Value> {
             "--config",
             path,
             "--noconfirm",
+            "--ask",
+            newer_keys::NO_KEY_SERVER,
             "-Sy",
         ],
         Duration::from_secs(2 * 3600),

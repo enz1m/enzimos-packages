@@ -1535,12 +1535,12 @@ fn review_changed(id: &str, approved: &Value, fresh: &Value) -> Value {
     unchanged(id, "review-changed")
 }
 
-fn stage_failed(id: &str, error: Error) -> Result<Value> {
+fn stage_failed(lock: &files::Lock, id: &str, error: Error) -> Result<Value> {
     if error.0 == "job-plan-changed" {
         eprintln!(
             "rolling update {id}: updates changed while they were prepared, nothing installed"
         );
-        let _ = rolling_update::check_locked(false);
+        let _ = rolling_update::check_locked(lock, false);
         return Ok(unchanged(id, "review-changed"));
     }
     failed_before_publication(id, &error)
@@ -1624,9 +1624,11 @@ pub fn apply(
         }
     }
     let approved = status()?;
-    let check = match Check::prepared(false, None, None) {
+    let check = match Check::prepared(lock, false, None, None) {
         Ok(check) => check,
-        Err(error) if management == Management::Depthcharge => return stage_failed(id, error),
+        Err(error) if management == Management::Depthcharge => {
+            return stage_failed(lock, id, error);
+        }
         Err(error) => {
             rolling_update::write_status(
                 &value!({"schema":1,"source":expected["source"],"status":"failed",
@@ -1699,7 +1701,17 @@ pub fn apply(
     let cache = open_cache()?;
     let kernels = match download(&check, cache.path(), management) {
         Ok(kernels) => kernels,
-        Err(error) => return stage_failed(id, error),
+        Err(error)
+            if management == Management::Existing
+                && crate::newer_keys::take(&check, lock, &error) =>
+        {
+            return match crate::newer_keys::again(&error, rolling_update::check_locked(lock, false))
+            {
+                Ok(fresh) => Ok(review_changed(id, &check.review, &fresh)),
+                Err(error) => failed_before_publication(id, &error),
+            };
+        }
+        Err(error) => return stage_failed(lock, id, error),
     };
     authorize()?;
     lock.recheck()?;
@@ -1722,7 +1734,7 @@ pub fn apply(
         progress,
     ) {
         Ok(stage) => stage,
-        Err(error) => return stage_failed(id, error),
+        Err(error) => return stage_failed(lock, id, error),
     };
     progress("finishing")?;
     authorize()?;

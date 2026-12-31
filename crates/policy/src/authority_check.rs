@@ -15,12 +15,14 @@ pub fn check_locked(_lock: &files::Lock) -> Result<Value> {
     let mounted = authority_mount::Authority::observe(&snapshot.guard)?;
     let parent = Path::new("/run/enzimos/authority-builds");
     files::ensure_directory(parent, 0o700, 0)?;
-    let name = format!("check-{}", files::random_hex(16)?);
+    let work = tempfile::Builder::new()
+        .prefix("check-")
+        .tempdir_in(parent)?;
     snapshot.recheck()?;
     let prepared = authority_build::build(
         Path::new(authority_mount::PATH),
         Path::new("/usr/share/pacman/keyrings"),
-        &parent.join(name),
+        &work.path().join("build"),
         0,
     )?;
     mounted.recheck(&snapshot.guard)?;
