@@ -159,6 +159,7 @@ pub mod namespaces;
 pub mod native_boot_dispatch;
 pub mod native_policy_files;
 pub mod network_trust;
+mod newer_keys;
 pub mod operation;
 pub mod package_archive;
 pub mod package_database;

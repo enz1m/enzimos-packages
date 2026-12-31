@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Refresh and resolve the full rolling transaction against a disposable package database.
-use crate::{generation_stage, migration, operation};
+use crate::{generation_stage, migration, newer_keys, operation};
 use enzimos_platform::{Error, Result, alpm_sections, files, json, process, require};
 use serde_json::{Value, json as value};
 use std::{
@@ -386,6 +386,8 @@ pub(crate) struct Check {
     pub(crate) gpg: PathBuf,
     pub(crate) migration: Option<migration::Config>,
     pub(crate) review: Value,
+    /// Whether the last transaction refused a package whose signer is unknown.
+    pub(crate) unknown_signer: std::cell::Cell<bool>,
     /// Unpacked size of the resolved packages.
     pub(crate) installed_bytes: u64,
 }
@@ -408,6 +410,8 @@ impl Check {
             "--logfile",
             "/dev/null",
             "--noconfirm",
+            "--ask",
+            newer_keys::NO_KEY_SERVER,
             "--noprogressbar",
             "--color",
             "never",
@@ -444,13 +448,16 @@ impl Check {
         if self.migration.is_some() {
             args.push("migration");
         }
-        network_command(
+        let output = network_command(
             self.transaction_path(),
             &args,
             Duration::from_secs(6 * 3600),
             Duration::from_secs(30 * 60),
             MAX,
-        )
+        )?;
+        self.unknown_signer
+            .set(!output.status.success() && newer_keys::unknown_signer(&output.stderr));
+        Ok(output)
     }
 
     pub(crate) fn observe() -> Result<Self> {
@@ -530,6 +537,7 @@ impl Check {
             gpg,
             migration,
             installed_bytes: 0,
+            unknown_signer: std::cell::Cell::new(false),
             review: value!({"schema":1,"source":source.name(),"inventory_sha256":json::sha256(installed.as_bytes()),
                 "config_sha256":json::sha256(&configuration),"keyring_sha256":keyring_sha256}),
         };

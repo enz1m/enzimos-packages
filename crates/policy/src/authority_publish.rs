@@ -20,6 +20,15 @@ const BUILDS: &str = "/run/enzimos/authority-builds";
 ///
 /// Fails when the authority changes during publication or a build step fails.
 pub fn refresh_locked(lock: &files::Lock) -> Result<Value> {
+    publish(lock, Path::new(authority_build::KEYRINGS), true)
+}
+
+/// Trust the keys in `keyrings`. Returns whether they differ from those trusted before.
+pub(crate) fn take_newer(lock: &files::Lock, keyrings: &Path) -> Result<bool> {
+    Ok(publish(lock, keyrings, false)?["status"] == "authority-refreshed")
+}
+
+fn publish(lock: &files::Lock, keyrings: &Path, unchanged_too: bool) -> Result<Value> {
     operation::root_only()?;
     let mut package_lock = PacmanLock::reconcile(lock)?;
     let id = format!("authority-{}", files::random_hex(16)?);
@@ -29,10 +38,13 @@ pub fn refresh_locked(lock: &files::Lock) -> Result<Value> {
     let before = mounted.hashes()?;
     let workspace = Path::new(BUILDS);
     files::ensure_directory(workspace, 0o700, 0)?;
+    let work = tempfile::Builder::new()
+        .prefix("refresh-")
+        .tempdir_in(workspace)?;
     let prepared = authority_build::build(
         Path::new(authority_mount::PATH),
-        Path::new("/usr/share/pacman/keyrings"),
-        &workspace.join(&id),
+        keyrings,
+        &work.path().join("build"),
         0,
     )?;
     mounted.recheck(&snapshot.guard)?;
@@ -45,6 +57,14 @@ pub fn refresh_locked(lock: &files::Lock) -> Result<Value> {
     )?;
     let final_files = prepared.files();
     let after = prepared.hashes();
+    if !unchanged_too
+        && ["pubring.gpg", "approved.trust"]
+            .iter()
+            .all(|name| before[name] == after[name])
+    {
+        package_lock.close()?;
+        return Ok(value!({"status":"authority-unchanged"}));
+    }
     let mut record = value!({"schema":1,"id":id,"phase":"intent","boot":operation::boot_id()?,"filesystem_uuid":snapshot.guard.configuration["filesystem_uuid"],"authority":mounted.identity(),"before":before,"after":after,"approved":prepared.approved,"local":prepared.local,"summary":prepared.summary});
     authority_record::validate(&record, &id)?;
     let directory = journals();

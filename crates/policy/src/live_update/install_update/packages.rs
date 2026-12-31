@@ -6,7 +6,8 @@
 //! write to the copy but has no network. Only the signing step sees the owner key.
 use super::{Boot, FLAVORS, Image, MAX_IMAGE, Target, UPDATED_ROOT, initramfs_name, kernel_name};
 use crate::{
-    authority, authority_build, boot_entries, boot_options, deferred, operation, rolling_apply,
+    authority, authority_build, boot_entries, boot_options, deferred, newer_keys, operation,
+    rolling_apply,
     rolling_update::{self, Check},
     secure_artifacts, secure_boot, secure_modules, secure_pcr, signed_entry, subvolume,
     update_resources,
@@ -32,12 +33,10 @@ const GPG: &str = "/etc/pacman.d/gnupg";
 /// The approved keyring while installing. The script of a newer Arch keyring would
 /// add to the one at Pacman's place, and fails without a secret key.
 const INSTALL_GPG: &str = "/run/rolling-keyring";
-const KEYRINGS: &str = "usr/share/pacman/keyrings";
 const POLICY: &str = "/usr/lib/enzimos-native/enzimos-policy";
 const RECOVERY_UNIT: &str = "etc/systemd/system/enzimos-recovery-image.service";
 /// Publishing a package with this name turns the update during installation off.
 const OFF: &str = "enzimos/enzimos-install-update-off";
-const KEYRING: &str = "archlinux-keyring";
 /// Free space that stays after downloading and unpacking everything.
 const SPARE: u64 = 4096 * super::super::MIB;
 /// A download without new data for this long has failed.
@@ -129,47 +128,6 @@ fn trust(keyrings: &Path, work: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Packagers who joined after the media was built are only in the newest keyring
-/// package. Take them from there once a packager trusted today has signed it.
-fn newer_keyring(check: &Check, sha: &str, stage: &Path, private: &Path) -> Result<PathBuf> {
-    // Pacman's download user must reach this directory; the private one is closed to it.
-    let cache = stage.join("keyring");
-    fs::create_dir(&cache)?;
-    fs::set_permissions(&cache, fs::Permissions::from_mode(0o755))?;
-    let output = check.run(&["-Sw", "--cachedir", utf8(&cache)?, KEYRING])?;
-    require(
-        output.status.success(),
-        &process::refusal("Arch keyring download", &output),
-    )?;
-    let directory = files::directory(&cache, Some(0))?;
-    let mut archive = None;
-    for name in files::directory_names(&directory, 16)? {
-        let name = name.to_string_lossy().into_owned();
-        if name.contains(".pkg.tar.") && !name.ends_with(".sig") {
-            let file = files::open_relative(&directory, Path::new(&name))?;
-            if stream_copy::hash_borrowed(&file, 64 * super::super::MIB, Some(0))?.1 == sha {
-                archive = Some(cache.join(name));
-            }
-        }
-    }
-    let archive = archive.ok_or_else(|| Error("Arch keyring package differs".into()))?;
-    let unpacked = private.join("keyring-files");
-    files::create_directory(&unpacked, 0o755, 0)?;
-    let output = process::run(
-        "/usr/bin/bsdtar",
-        &["-xf", utf8(&archive)?, "-C", utf8(&unpacked)?, KEYRINGS],
-        &[],
-        Duration::from_secs(120),
-        65536,
-    )?;
-    require(
-        output.status.success(),
-        &process::refusal("Arch keyring unpacking", &output),
-    )?;
-    fs::remove_dir_all(&cache)?;
-    Ok(unpacked.join(KEYRINGS))
-}
-
 /// Resolve the full upgrade and download it. Runs in the private view that
 /// [`upgrade`] sets up, where `/` is the copy.
 ///
@@ -182,20 +140,13 @@ pub fn fetch() -> Result<Value> {
     files::directory(stage, Some(0))?;
     let private = Path::new("/run/enzimos-trust");
     files::create_directory(private, 0o700, 0)?;
-    trust(&Path::new("/").join(KEYRINGS), &private.join("media"))?;
+    trust(Path::new(authority_build::KEYRINGS), &private.join("media"))?;
     let mut check = Check::observe()?;
     if check.run(&["-Si", OFF])?.status.success() {
         return Ok(value!({"status":"off"}));
     }
-    let keyring = check.review["packages"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|row| row["name"] == KEYRING)
-        .map(|row| json::string(&row["sha256"]).map(str::to_owned))
-        .transpose()?;
-    if let Some(sha) = keyring {
-        let keyrings = newer_keyring(&check, &sha, stage, private)?;
+    if let Some(sha) = newer_keys::pending(&check.review)? {
+        let keyrings = newer_keys::unpack(&check, sha, stage, private)?;
         trust(&keyrings, &private.join("newest"))?;
         check = Check::observe()?;
     }

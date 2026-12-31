@@ -1358,6 +1358,12 @@ pub fn apply(
     let cache = open_cache()?;
     let kernels = match download(&check, cache.path()) {
         Ok(kernels) => kernels,
+        Err(error) if crate::newer_keys::take(&check, lock, &error) => {
+            return match crate::newer_keys::again(&error, rolling_update::check_locked()) {
+                Ok(fresh) => Ok(review_changed(id, &check.review, &fresh)),
+                Err(error) => failed_before_publication(id, &error),
+            };
+        }
         Err(error) => return stage_failed(id, error),
     };
     authorize()?;
