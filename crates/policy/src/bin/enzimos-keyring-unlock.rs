@@ -4,7 +4,7 @@
 use enzimos_platform::{
     Error, Result, fd_packet::Packet, process_identity::effective_uid, require,
 };
-use enzimos_policy::keyring_unlock::{Environment, KEY_SIZE, Sealed};
+use enzimos_policy::keyring_unlock::{BUSY, Environment, KEY_SIZE, Sealed};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
@@ -27,7 +27,11 @@ fn run() -> Result<()> {
     }
     if args == ["prune"] {
         require(euid == 0, "root-required")?;
-        let _transaction = cleanup.transaction()?;
+        let _transaction = match cleanup.wait_for_transaction(IO) {
+            // The timer and the next boot repeat this cleanup.
+            Err(error) if error.0 == BUSY => return Ok(()),
+            result => result?,
+        };
         return cleanup.prune();
     }
     let [action, flag, uid] = args.as_slice() else {
