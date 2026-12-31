@@ -67,6 +67,18 @@
       "target": "usr/lib/systemd/system/systemd-pcrphase.service.d/10-enzimos-keep-running.conf",
       "mode": 420
     },
+    "packaging/rust/root/usr/lib/systemd/system/systemd-pcrosseparator.service.d/10-enzimos-keep-running.conf": {
+      "target": "usr/lib/systemd/system/systemd-pcrosseparator.service.d/10-enzimos-keep-running.conf",
+      "mode": 420
+    },
+    "packaging/rust/root/usr/lib/systemd/system/systemd-pcrnvdone.service.d/10-enzimos-keep-running.conf": {
+      "target": "usr/lib/systemd/system/systemd-pcrnvdone.service.d/10-enzimos-keep-running.conf",
+      "mode": 420
+    },
+    "packaging/rust/root/usr/lib/systemd/system/systemd-pcrphase-initrd.service.d/10-enzimos-keep-running.conf": {
+      "target": "usr/lib/systemd/system/systemd-pcrphase-initrd.service.d/10-enzimos-keep-running.conf",
+      "mode": 420
+    },
     "packaging/rust/root/usr/lib/enzimos-native/recovery-image-mkinitcpio.conf": {
       "target": "usr/lib/enzimos-native/recovery-image-mkinitcpio.conf",
       "mode": 420
