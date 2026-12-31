@@ -16,6 +16,8 @@ use std::process::{Command, Stdio};
 use zeroize::Zeroizing;
 
 const STATE: &str = "/var/lib/enzimos-keyring-unlock";
+/// The error when another operation keeps the transaction lock.
+pub const BUSY: &str = "keyring operation in progress";
 const CONFIG: &str = "/etc/enzimos/keyring-unlock.conf";
 const SHADOW: &str = "/etc/shadow";
 const CREDS: &str = "/usr/bin/systemd-creds";
@@ -129,10 +131,7 @@ impl Environment {
             if let Some(lock) = files::Lock::try_acquire(&path, self.owner)? {
                 return Ok(lock);
             }
-            require(
-                std::time::Instant::now() < deadline,
-                "keyring operation in progress",
-            )?;
+            require(std::time::Instant::now() < deadline, BUSY)?;
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
     }
