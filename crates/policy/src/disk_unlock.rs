@@ -51,6 +51,15 @@ fn unmeasured_boot() -> Result<Option<&'static str>> {
     Ok((!locked).then_some("secure-boot-off"))
 }
 
+/// Whether this boot completed PCR 7. A token bound to an incomplete value fails at the next boot.
+fn separator_measured() -> bool {
+    std::fs::read("/run/log/systemd/tpm2-measure.log").is_ok_and(|log| {
+        log.split(|byte| *byte == 0x1e)
+            .filter_map(|record| serde_json::from_slice::<Value>(record).ok())
+            .any(|record| record["pcr"] == 7 && record["content"]["string"] == "os-separator")
+    })
+}
+
 fn measured_boot() -> Result<bool> {
     Ok(unmeasured_boot()?.is_none())
 }
@@ -860,7 +869,7 @@ pub fn set_mode(
         let options =
             std::str::from_utf8(&options).map_err(|_| Error("boot options encoding".into()))?;
         require(
-            !crate::secure_pcr::rotated_after_boot(options.trim())?,
+            !crate::secure_pcr::rotated_after_boot(options.trim())? && separator_measured(),
             "disk-tpm-restart-required",
         )?;
     }
