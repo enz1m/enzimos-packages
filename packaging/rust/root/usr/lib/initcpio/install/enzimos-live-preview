@@ -15,5 +15,5 @@ build() {
 }
 
 help() {
-    echo 'Start a dated restore point with an immutable lower root and temporary writes.'
+    echo 'Start a dated restore point with an immutable lower root and temporary writes. Needs the systemd hook.'
 }
