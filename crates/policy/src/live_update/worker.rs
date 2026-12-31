@@ -521,6 +521,13 @@ pub fn apply(expected: &str) -> Result<Value> {
                         effective = digest;
                         apply_reviewed(&effective)
                     })
+                    .map_err(|error| {
+                        if error.0 == DATABASES_CHANGED {
+                            eprintln!("managed live update: repositories changed again, nothing installed");
+                            return Error(REVIEW_CHANGED.into());
+                        }
+                        error
+                    })
                 }
                 other => other,
             }
@@ -591,7 +598,10 @@ fn recheck(expected: &str) -> Result<String> {
     let fresh = check()?;
     let digest = json::string(&fresh["review_sha256"])?.to_owned();
     if !same_consent(&approved, &fresh) {
-        eprintln!("managed live update: repositories changed since review; a new review is ready");
+        eprintln!(
+            "managed live update: repositories changed since review; a new review is ready; {}",
+            rolling_update::review_difference(&approved, &fresh)
+        );
         return Err(Error(REVIEW_CHANGED.into()));
     }
     eprintln!("managed live update: Arch repositories changed since review; applying the re-check");

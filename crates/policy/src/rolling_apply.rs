@@ -542,11 +542,7 @@ pub(crate) fn cached_archives(review: &Value, source: &Path, stage: Option<&Path
     Ok(())
 }
 
-pub(crate) fn download(
-    check: &Check,
-    cache: &Path,
-    management: Management,
-) -> Result<Value> {
+pub(crate) fn download(check: &Check, cache: &Path, management: Management) -> Result<Value> {
     if management == Management::Depthcharge {
         require(check.review["download_bytes"] == 0, "job-plan-changed")?;
         cached_archives(&check.review, Path::new(rolling_update::CACHE), Some(cache))?;
@@ -705,13 +701,7 @@ pub(crate) fn run_worker_with_keyring(
     {
         binds.extend(["--bind", path(&stage)?, "/run/enzimos-lapis-stage"]);
     }
-    let output = run_isolated(
-        root,
-        &binds,
-        command,
-        Duration::from_secs(1800),
-        checkpoint,
-    )?;
+    let output = run_isolated(root, &binds, command, Duration::from_secs(1800), checkpoint)?;
     if matches!(command[0], TRANSACTION | MIGRATION_TRANSACTION)
         && matches!(output.status.code(), Some(3 | 4))
     {
@@ -1535,8 +1525,19 @@ pub(crate) fn verify_installed(previous: &str, installed: &str, review: &Value) 
     )
 }
 
+fn review_changed(id: &str, approved: &Value, fresh: &Value) -> Value {
+    eprintln!(
+        "rolling update {id}: updates changed since review, nothing installed; {}",
+        rolling_update::review_difference(approved, fresh)
+    );
+    unchanged(id, "review-changed")
+}
+
 fn stage_failed(id: &str, error: Error) -> Result<Value> {
     if error.0 == "job-plan-changed" {
+        eprintln!(
+            "rolling update {id}: updates changed while they were prepared, nothing installed"
+        );
         let _ = rolling_update::check_locked(false);
         return Ok(unchanged(id, "review-changed"));
     }
@@ -1575,8 +1576,9 @@ pub fn apply(
     }
     let mut expected = expected.clone();
     expected["rolling_review"] = plan_review_binding(&expected)?;
-    if review_for_job(lock)? != expected {
-        return Ok(unchanged(id, "review-changed"));
+    let current = review_for_job(lock)?;
+    if current != expected {
+        return Ok(review_changed(id, &expected, &current));
     }
     let management = boot_management::observe()?;
     if management == Management::Depthcharge {
@@ -1637,9 +1639,11 @@ pub fn apply(
             || expected["rolling_review"] != review_binding(&approved)?
             || !same_consent(&approved, &check.review)
         {
-            return Ok(unchanged(id, "review-changed"));
+            return Ok(review_changed(id, &approved, &check.review));
         }
-        eprintln!("rolling update {id}: Arch repositories changed since review; applying the re-check");
+        eprintln!(
+            "rolling update {id}: Arch repositories changed since review; applying the re-check"
+        );
     }
     if check.review["status"] == "postponed" {
         return Ok(unchanged(id, "postponed"));

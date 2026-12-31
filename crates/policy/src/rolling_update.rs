@@ -851,6 +851,66 @@ fn field(s: &str) -> bool {
             .all(|b| b.is_ascii_graphic() && !matches!(b, b'/' | b'\\'))
 }
 
+/// Say in one line how a fresh review differs from the approved one.
+pub(crate) fn review_difference(approved: &Value, fresh: &Value) -> String {
+    let versions = |review: &Value| -> std::collections::BTreeMap<String, String> {
+        ["packages", "removals"]
+            .iter()
+            .flat_map(|list| {
+                review[*list]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(move |row| {
+                        let name = row["name"].as_str()?;
+                        Some(if *list == "removals" {
+                            (format!("removal of {name}"), String::new())
+                        } else {
+                            (name.to_owned(), format!(" {}", row["version"].as_str()?))
+                        })
+                    })
+            })
+            .collect()
+    };
+    let (old, new) = (versions(approved), versions(fresh));
+    let mut parts: Vec<String> = new
+        .iter()
+        .filter(|(name, version)| old.get(*name) != Some(version))
+        .map(|(name, version)| match old.get(name) {
+            Some(before) => format!("{name}{before} ->{version}"),
+            None => format!("+{name}{version}"),
+        })
+        .collect();
+    parts.extend(
+        old.keys()
+            .filter(|name| !new.contains_key(*name))
+            .map(|name| format!("-{name}")),
+    );
+    let total = parts.len();
+    parts.truncate(12);
+    if total > parts.len() {
+        parts.push(format!("and {} more", total - parts.len()));
+    }
+    let fields = |review: &Value| review.as_object().cloned().unwrap_or_default();
+    let (old, new) = (fields(approved), fields(fresh));
+    let other: std::collections::BTreeSet<&str> = old
+        .keys()
+        .chain(new.keys())
+        .map(String::as_str)
+        .filter(|key| !matches!(*key, "packages" | "removals" | "checked_at"))
+        .filter(|key| old.get(*key) != new.get(*key))
+        .collect();
+    format!(
+        "packages: {}; fields: {}",
+        if parts.is_empty() {
+            "same".into()
+        } else {
+            parts.join(", ")
+        },
+        other.into_iter().collect::<Vec<_>>().join(" ")
+    )
+}
+
 pub(crate) fn write_status(review: &Value) -> Result<Value> {
     let state = files::ensure_directory(&Path::new(operation::CONTROL).join("updates"), 0o700, 0)?;
     let mut review = review.clone();
@@ -1053,6 +1113,21 @@ mod tests {
             assert!(defer_transfer(&next, Some(&quote), true, true)?);
         }
         Ok(())
+    }
+
+    #[test]
+    fn names_what_changed_since_the_review() {
+        let approved = value!({"status":"available","checked_at":1,"databases":{"enzimos-os":"a"},
+            "packages":[{"name":"shell","version":"1-1"},{"name":"same","version":"1-1"}],
+            "removals":[]});
+        let fresh = value!({"status":"available","checked_at":2,"databases":{"enzimos-os":"b"},
+            "packages":[{"name":"shell","version":"1-2"},{"name":"same","version":"1-1"},
+                {"name":"new","version":"3-1"}],
+            "removals":[{"name":"old","version":"1-1"}]});
+        assert_eq!(
+            review_difference(&approved, &fresh),
+            "packages: +new 3-1, +removal of old, shell 1-1 -> 1-2; fields: databases"
+        );
     }
 
     #[test]
