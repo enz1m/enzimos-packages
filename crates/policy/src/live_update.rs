@@ -226,41 +226,127 @@ fn take_interrupted(
     let record = current()?;
     if let Some(record) = &record {
         let mut held = crate::pacman_lock::PacmanLock::reconcile(lock)?;
-        let local = files::directory(Path::new("/var/lib/pacman/local"), Some(0))?;
-        drop_half_registered(&local, record)?;
+        let (_, root) = restore::point(state, field(record, "id")?)?;
+        let saved = files::directory_relative(&root, Path::new("var/lib/pacman/local"), Some(0))?;
+        replace_half_registered(Path::new("/var/lib/pacman"), &saved, record)?;
         held.close()?;
     }
     Ok(record)
 }
 
-/// Remove the unreadable database entries of the update's packages: they block every
-/// query. The packages are installed again.
-fn drop_half_registered(local: &File, record: &Value) -> Result<()> {
-    use std::os::fd::AsRawFd;
-    for entry in files::directory_names(local, 32768)? {
-        let text = entry.to_string_lossy();
-        let name = text.rsplitn(3, '-').nth(2);
+/// A package record as its directory name, package name and version.
+fn database_entry(entry: &str) -> Option<(&str, &str)> {
+    let (version, _) = entry.rmatch_indices('-').nth(1)?;
+    Some((&entry[..version], &entry[version + 1..]))
+}
+
+fn entry_intact(local: &Path, entry: &str) -> Result<bool> {
+    let read = |member| match fs::read(local.join(entry).join(member)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        result => result.map(|bytes| String::from_utf8(bytes).ok()),
+    };
+    let desc = read("desc")?.unwrap_or_default();
+    let readable = enzimos_platform::alpm_sections::parse(desc.as_bytes()).is_ok_and(|desc| {
+        database_entry(entry).is_some_and(|(name, version)| {
+            [("%NAME%", name), ("%VERSION%", version)]
+                .iter()
+                .all(|(key, value)| desc.get(key).is_some_and(|found| found == &[*value]))
+        })
+    });
+    Ok(readable && read("files")?.is_some())
+}
+
+/// Set the unreadable database entries of the update's packages aside: they block every
+/// query. The saved version's entry takes their place, so that the package keeps its files
+/// until the update is repeated.
+fn replace_half_registered(database: &Path, saved: &File, record: &Value) -> Result<()> {
+    use std::os::{fd::AsRawFd, unix::fs::PermissionsExt};
+    let names = |directory: &File| -> Result<Vec<String>> {
+        let names = files::directory_names(directory, 32768)?;
+        Ok(names
+            .into_iter()
+            .filter_map(|name| name.into_string().ok())
+            .collect())
+    };
+    let local = database.join("local");
+    let damaged = database.join("enzimos-damaged");
+    let entries = names(&File::open(&local)?)?;
+    let saved_path = Path::new("/proc/self/fd").join(saved.as_raw_fd().to_string());
+    let saved_entries = names(saved)?;
+    let attempt = damaged.join(files::random_hex(16)?);
+    for entry in &entries {
+        let Some((name, _)) = database_entry(entry) else {
+            continue;
+        };
         if !["packages", "removals"].iter().any(|list| {
             let mut rows = record[*list].as_array().into_iter().flatten();
-            rows.any(|row| row["name"].as_str() == name)
-        }) {
+            rows.any(|row| row["name"] == name)
+        }) || entry_intact(&local, entry)?
+        {
             continue;
         }
-        let read = |member| {
-            let path = format!("/proc/self/fd/{}/{text}/{member}", local.as_raw_fd());
-            match fs::read(path) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                result => result.map(|bytes| String::from_utf8(bytes).ok()),
+        let intact = |directory: &Path, entries: &[String]| -> Result<Option<String>> {
+            for entry in entries {
+                if database_entry(entry).is_some_and(|found| found.0 == name)
+                    && entry_intact(directory, entry)?
+                {
+                    return Ok(Some(entry.clone()));
+                }
             }
+            Ok(None)
         };
-        let desc = read("desc")?.unwrap_or_default();
-        let readable = enzimos_platform::alpm_sections::parse(desc.as_bytes())
-            .is_ok_and(|desc| desc.contains_key("%VERSION%"));
-        if !readable || read("files")?.is_none() {
-            files::remove_tree(local, &entry, 16)?;
+        let old = if intact(&local, &names(&File::open(&local)?)?)?.is_none() {
+            intact(&saved_path, &saved_entries)?.map(|old| (saved_path.join(&old), old))
+        } else {
+            None
+        };
+        fs::create_dir_all(&attempt)?;
+        if let Some((source, old)) = &old {
+            let copy = attempt.join(old);
+            fs::create_dir(&copy)?;
+            fs::set_permissions(&copy, fs::Permissions::from_mode(0o755))?;
+            for member in fs::read_dir(source)? {
+                let member = member?;
+                fs::copy(member.path(), copy.join(member.file_name()))?;
+            }
+            files::sync_filesystem(&File::open(&copy)?)?;
+            if local.join(old).try_exists()? {
+                exchange(&copy, &local.join(old))?;
+            } else {
+                fs::rename(&copy, local.join(old))?;
+            }
         }
+        if old.is_none_or(|(_, old)| old != *entry) {
+            fs::rename(local.join(entry), attempt.join(entry))?;
+        }
+        files::sync_filesystem(&File::open(&damaged)?)?;
     }
     Ok(())
+}
+
+#[allow(unsafe_code, reason = "Exchange two directories with renameat2.")]
+fn exchange(one: &Path, other: &Path) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let text = |path: &Path| {
+        std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| Error("package record path encoding".into()))
+    };
+    let (one, other) = (text(one)?, text(other)?);
+    // SAFETY: Both paths are NUL-terminated and live through the call.
+    let result = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            one.as_ptr(),
+            libc::AT_FDCWD,
+            other.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error().into())
+    }
 }
 
 fn component_prewrite(record: &Value) -> bool {
@@ -2062,33 +2148,65 @@ mod tests {
     }
 
     #[test]
-    fn half_registered_packages_are_dropped_before_a_repeat() {
+    fn half_registered_packages_get_their_saved_record_back() {
         let base = tempfile::tempdir().unwrap();
-        for (name, desc) in [
-            ("linux-lts-6.1-1", Some("")),
-            (
-                "linux-lts-headers-6.1-1",
-                Some("%NAME%\nlinux-lts-headers\n\n%VERSION%\n6.1-1\n"),
-            ),
-            ("glibc-1:2-3", None),
-            ("other-1-1", None),
-        ] {
-            let entry = base.path().join(name);
-            fs::create_dir(&entry).unwrap();
-            fs::write(entry.join("files"), "%FILES%\nusr/").unwrap();
+        let write = |root: &str, entry: &str, desc: Option<&str>, files: &str| {
+            let entry = base.path().join(root).join(entry);
+            fs::create_dir_all(&entry).unwrap();
+            fs::write(entry.join("files"), files).unwrap();
             if let Some(desc) = desc {
                 fs::write(entry.join("desc"), desc).unwrap();
             }
-        }
-        let record = value!({"packages":[{"name":"linux-lts"},{"name":"linux-lts-headers"}],
+        };
+        let linux = "%NAME%\nlinux-lts\n\n%VERSION%\n6.1-1\n";
+        let glibc = "%NAME%\nglibc\n\n%VERSION%\n1:2-3\n";
+        write("saved", "linux-lts-6.1-1", Some(linux), "old");
+        write("saved", "glibc-1:2-3", Some(glibc), "whole");
+        write("local", "linux-lts-6.2-1", Some(""), "new");
+        write("local", "glibc-1:2-3", None, "half");
+        write("local", "pacman-7-1", Some("%VERSION%\n7-1\n"), "new");
+        write("local", "other-1-1", None, "");
+        let record = value!({"packages":[{"name":"linux-lts"},{"name":"pacman"}],
             "removals":[{"name":"glibc"}]});
-        drop_half_registered(&File::open(base.path()).unwrap(), &record).unwrap();
-        let mut kept = fs::read_dir(base.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect::<Vec<_>>();
-        kept.sort();
-        assert_eq!(kept, ["linux-lts-headers-6.1-1", "other-1-1"]);
+        let saved = File::open(base.path().join("saved")).unwrap();
+        for pass in 1..=2 {
+            write("local", "pacman-7-1", None, "new");
+            replace_half_registered(base.path(), &saved, &record).unwrap();
+            let attempts = fs::read_dir(base.path().join("enzimos-damaged"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect::<Vec<_>>();
+            assert_eq!(attempts.len(), pass);
+            for attempt in &attempts {
+                assert_eq!(
+                    fs::read_to_string(attempt.join("pacman-7-1/files")).unwrap(),
+                    "new"
+                );
+            }
+            let first = attempts
+                .iter()
+                .find(|dir| dir.join("glibc-1:2-3").exists())
+                .unwrap();
+            assert_eq!(
+                fs::read_to_string(first.join("glibc-1:2-3/files")).unwrap(),
+                "half"
+            );
+            assert_eq!(
+                fs::read_to_string(first.join("linux-lts-6.2-1/files")).unwrap(),
+                "new"
+            );
+            let content =
+                |path: &str| fs::read_to_string(base.path().join(path).join("files")).ok();
+            for (path, expected) in [
+                ("local/linux-lts-6.1-1", Some("old")),
+                ("local/linux-lts-6.2-1", None),
+                ("local/glibc-1:2-3", Some("whole")),
+                ("local/pacman-7-1", None),
+                ("local/other-1-1", Some("")),
+            ] {
+                assert_eq!(content(path).as_deref(), expected, "{path}");
+            }
+        }
     }
 
     #[test]
