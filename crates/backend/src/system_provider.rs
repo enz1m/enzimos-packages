@@ -8,12 +8,21 @@ use std::{
     path::{Path, PathBuf},
 };
 pub(crate) const EXECUTABLE: &str = "/usr/lib/enzimos-backend/enzimos-system-backend";
+fn check_failed(error: Error) -> Value {
+    let message = enzimos_policy::diagnostic::bounded(&error.0);
+    eprintln!("managed live update check refused: {message}");
+    value!({"status":"failed","message":message})
+}
+
 fn depthcharge_check(selection: &Value, request: &str) -> Result<Value> {
-    let review = enzimos_policy::rolling_update::check_with_metered(
+    let review = match enzimos_policy::rolling_update::check_with_metered(
         selection["allow_metered"] == true,
         selection["metered_limit"].as_u64(),
         Some(request),
-    )?;
+    ) {
+        Ok(review) => review,
+        Err(error) => return Ok(check_failed(error)),
+    };
     Ok(value!({"status":review["status"],
         "review_sha256":enzimos_policy::rolling_apply::review_digest(&review)?}))
 }
@@ -264,11 +273,7 @@ impl Native {
                         Ok(review) => {
                             value!({"status":review["status"],"review_sha256":review["review_sha256"]})
                         }
-                        Err(error) => {
-                            let message = enzimos_policy::diagnostic::bounded(&error.0);
-                            eprintln!("managed live update check refused: {message}");
-                            value!({"status":"failed","message":message})
-                        }
+                        Err(error) => check_failed(error),
                     },
                 )
             }
@@ -1331,4 +1336,12 @@ impl Provider for Native {
         self.recheck()?;
         Ok(result)
     }
+}
+
+#[test]
+fn failed_check_keeps_a_reason_settings_can_read() {
+    let result = check_failed(Error("service-busy".into()));
+    assert_eq!(result, value!({"status":"failed","message":"service-busy"}));
+    crate::operation_result::validate(&value!({"operation":"live-update-check","result":result}))
+        .unwrap();
 }
