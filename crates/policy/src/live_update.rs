@@ -961,7 +961,9 @@ fn abandon_prewrite(state: &State, r: &mut Value, lock: &files::Lock) -> Result<
     }
     r["phase"] = value!("abandoned");
     r["result"] = value!("failed-before-writes");
-    state.write(&format!("{}.json", field(r, "id")?), r)?;
+    if r["bootable"] == true {
+        state.write(&format!("{}.json", field(r, "id")?), r)?;
+    }
     state.write(CURRENT, r)?;
     // A capture or publication cut short leaves a snapshot or partial boot
     // directory that no loader entry names. The next update retries this.
