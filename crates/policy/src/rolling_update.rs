@@ -671,6 +671,12 @@ impl Check {
                 if let Some(conflicts) = conflicts {
                     self.review["status"] = value!("postponed");
                     self.review["conflicts"] = value!(conflicts);
+                } else if let Some((consumer, dependency)) =
+                    text(&diagnostic.stdout)?.lines().find_map(broken)
+                {
+                    return Err(Error(format!(
+                        "dependency would break: {consumer} needs {dependency}"
+                    )));
                 } else {
                     return Err(Error(process::refusal(self.transaction_path(), &output)));
                 }
@@ -781,6 +787,15 @@ fn conflict(line: &str) -> Option<(&str, &str, &str, &str)> {
         .iter()
         .all(|s| field(s))
         .then_some((provider, ver, dep, consumer))
+}
+
+fn broken(line: &str) -> Option<(&str, &str)> {
+    let (dependency, consumer) = line
+        .strip_prefix(":: ")?
+        .split_once(" dependency '")?
+        .1
+        .split_once("' required by ")?;
+    (field(dependency) && field(consumer)).then_some((consumer, dependency))
 }
 
 fn field(s: &str) -> bool {
@@ -1085,6 +1100,17 @@ mod tests {
             review_difference(&approved, &fresh),
             "packages: +new 3-1, +removal of old, shell 1-1 -> 1-2; fields: databases"
         );
+    }
+
+    #[test]
+    fn names_the_package_that_needs_an_old_library() {
+        for line in [
+            ":: installing icu (78.1-1) breaks dependency 'icu=77' required by old-tool",
+            ":: unable to satisfy dependency 'icu=77' required by old-tool",
+        ] {
+            assert_eq!(broken(line), Some(("old-tool", "icu=77")));
+        }
+        assert_eq!(broken(":: Starting full system upgrade..."), None);
     }
 
     #[test]

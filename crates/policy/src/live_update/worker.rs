@@ -797,6 +797,13 @@ fn apply_reviewed(expected: &str, refresh: &str) -> Result<Value> {
     if !output.status.success() {
         // Keep the gate's own reason; Pacman's last line only says a hook failed.
         let text = String::from_utf8_lossy(&output.stderr);
+        if let Some(conflict) = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("error: "))
+            .find(|line| line.starts_with("file in "))
+        {
+            return Err(Error(conflict.to_owned()));
+        }
         if let Some(reason) = text
             .lines()
             .rev()
