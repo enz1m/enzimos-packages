@@ -207,12 +207,12 @@ fn check_with(allow_metered: bool, request_id: &str, limit: Option<u64>) -> Resu
     )?;
     let repairs = super::runtime_repair::observe()?;
     let mut check = rolling_update::Check::live(repairs.clone(), retry.as_ref())?;
-    let over_limit = |check: &rolling_update::Check| {
+    let over_limit = |check: &rolling_update::Check, limit| {
         check.review["status"] == "available"
             && (!allow_metered || !rolling_update::within_limit(&check.review, limit))
             && crate::hardware_drivers::network().1
     };
-    let mut metered = over_limit(&check);
+    let mut metered = over_limit(&check, limit);
     // Kept to the end: the check goes on after the last byte.
     let mut shown = None;
     let predicted = if check.review["status"] == "available" && !metered {
@@ -231,11 +231,20 @@ fn check_with(allow_metered: bool, request_id: &str, limit: Option<u64>) -> Resu
                     &error,
                     rolling_update::Check::live(repairs, retry.as_ref()),
                 )?;
-                metered = over_limit(&check);
+                metered = over_limit(&check, limit.map(|_| 0));
                 if check.review["status"] == "available" && !metered {
                     newer_keys::again(&error, predict(&check))?
                 } else {
                     Value::Null
+                }
+            }
+            Err(error) if damaged(&error.0) => {
+                check.review["download_bytes"] = check.missing_bytes()?;
+                metered = over_limit(&check, limit.map(|_| 0));
+                if metered {
+                    Value::Null
+                } else {
+                    predict(&check)?
                 }
             }
             result => result?,
@@ -284,6 +293,10 @@ fn check_with(allow_metered: bool, request_id: &str, limit: Option<u64>) -> Resu
 pub fn check_reviewed(request_id: &str, allow_metered: bool, limit: Option<u64>) -> Result<Value> {
     let _job = crate::boot_backend_references::OwnUpdate::enter_check(request_id)?;
     check_with(allow_metered, request_id, limit)
+}
+
+fn damaged(error: &str) -> bool {
+    error.contains("invalid or corrupted package") || error.contains("cannot open package file")
 }
 
 fn predict(
@@ -536,20 +549,22 @@ pub fn apply(expected: &str) -> Result<Value> {
         Ok(fd) => {
             _inhibitor = fd;
             match apply_reviewed(expected) {
-                Err(error) if error.0 == DATABASES_CHANGED => recheck(expected)
-                    .and_then(|digest| {
-                        effective = digest;
-                        apply_reviewed(&effective)
-                    })
-                    .map_err(|error| {
-                        if error.0 == DATABASES_CHANGED {
-                            eprintln!(
-                                "managed live update: repositories changed again, nothing installed"
-                            );
-                            return Error(REVIEW_CHANGED.into());
-                        }
-                        error
-                    }),
+                Err(error) if error.0 == DATABASES_CHANGED || damaged(&error.0) => recheck(
+                    expected,
+                )
+                .and_then(|digest| {
+                    effective = digest;
+                    apply_reviewed(&effective)
+                })
+                .map_err(|error| {
+                    if error.0 == DATABASES_CHANGED {
+                        eprintln!(
+                            "managed live update: repositories changed again, nothing installed"
+                        );
+                        return Error(REVIEW_CHANGED.into());
+                    }
+                    error
+                }),
                 other => other,
             }
         }

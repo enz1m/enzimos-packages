@@ -56,7 +56,7 @@ fn c_string(s: &str) -> Result<CString> {
 unsafe extern "C" fn answer(context: *mut c_void, question: *mut Question) {
     // SAFETY: All alpm question variants begin with a question kind and integer answer.
     let question = unsafe { &mut *question };
-    let reviewed = matches!(question.kind, REPLACE_PKG | CONFLICT_PKG);
+    let reviewed = matches!(question.kind, REPLACE_PKG | CONFLICT_PKG | CORRUPTED_PKG);
     question.answer = i32::from(reviewed);
     if !reviewed && !context.is_null() {
         // SAFETY: Live transactions pass a unique bool valid for the synchronous ALPM calls.

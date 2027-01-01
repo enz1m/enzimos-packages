@@ -606,6 +606,23 @@ impl Check {
         Ok(this)
     }
 
+    /// What is left to download for the reviewed packages.
+    pub(crate) fn missing_bytes(&self) -> Result<Value> {
+        let binding = self.db.join("resolve.json");
+        fs::write(&binding, json::canonical(&self.review)?)?;
+        let output = self.transaction("resolve", Path::new("/var/cache/pacman/pkg"), &binding)?;
+        require(
+            output.status.success(),
+            &process::refusal(self.transaction_path(), &output),
+        )?;
+        let plan = json::decode(&output.stdout, MAX)?;
+        require(
+            plan["packages"] == self.review["packages"] && plan["removals"] == self.review["removals"],
+            "package plan changed while counting missing downloads",
+        )?;
+        Ok(plan["download_bytes"].clone())
+    }
+
     fn resolve_rolling(&mut self, installed: &str) -> Result<()> {
         let binding = self.db.join("resolve.json");
         let expected =
