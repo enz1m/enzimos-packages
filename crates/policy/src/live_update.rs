@@ -1211,6 +1211,9 @@ fn begin(t: &Transaction, state: &State, lock: &files::Lock) -> Result<()> {
     state.write(CURRENT, &record)?;
     package_owner(t)?;
     guard.recheck()?;
+    // Recovery mounts without log replay, so both receipts must outlive the EFI switch.
+    state.write(&format!("{point}.json"), &record)?;
+    subvolume::sync(state.dir.as_fd())?;
     boot::select_safe(&record, lock)?;
     if boot_guard {
         running::hold(&saved, lock)?;
@@ -2066,23 +2069,45 @@ pub(crate) fn recovery_point_inventory(id: &str) -> Result<String> {
     generation_stage::inventory(&snapshot)
 }
 
-pub(crate) fn recovery_default(root: &Value, entry: &Value) -> Result<bool> {
-    if !enabled()? {
-        return Ok(false);
-    }
+pub(crate) fn recovery_default(entry: &Value) -> Result<Value> {
+    require(enabled()?, "managed live update mode disabled")?;
     let state = State::open(false)?;
-    let Some(record) = state.read(CURRENT, LIMIT)?.filter(pending) else {
-        return Ok(false);
-    };
-    if record["bootable"] != true
-        || record["root"]["id"] != root["id"]
-        || record["root"]["uuid"] != root["uuid"]
-        || record["publication"]["options"] != entry["options"]
-    {
-        return Ok(false);
-    }
-    boot::verify(&record)?;
-    Ok(true)
+    let record = state
+        .read(CURRENT, LIMIT)?
+        .filter(|r| {
+            r["schema"] == 1
+                && matches!(
+                    r["phase"].as_str(),
+                    Some(
+                        "boot-ready" | "boot-selected" | "commit-entered" | "repair-required"
+                            | "packages-observed" | "live-boot-ready"
+                    )
+                )
+        })
+        .ok_or_else(|| Error("no pending update for recovery".into()))?;
+    let root = &record["root"];
+    let id = crate::identity::safe_id(field(&record, "id")?)?;
+    let saved = files::directory_relative(&state.dir, Path::new(id), Some(0))?;
+    let (snapshot, readonly) = subvolume::observe(saved.as_fd(), id)?;
+    require(
+        readonly && snapshot == record["snapshot"] && snapshot["parent_uuid"] == root["uuid"],
+        "restore point does not belong to the interrupted system",
+    )?;
+    let volume = crate::boot_volume::Volume::observe()?;
+    let selected = crate::loader_default::observed_entry(&volume)?;
+    let options = field(&record["boot"], "options")?;
+    require(
+        record["bootable"] == true
+            && record["publication"]["entries"]["linux"]["name"]
+                == format!("loader/entries/{selected}")
+            && record["publication"]["options"] == entry["options"]
+            && boot::preview_options(options, json::unsigned(&record["snapshot"]["id"])?)?
+                == field(entry, "options")?
+            && crate::boot_options::subvolume_from_options(options)? == field(root, "path")?,
+        "recovery default differs from the pending update",
+    )?;
+    boot::verify_publication(&volume, &record["boot"], &record["publication"])?;
+    Ok(root.clone())
 }
 
 pub(crate) fn restore_from_recovery(

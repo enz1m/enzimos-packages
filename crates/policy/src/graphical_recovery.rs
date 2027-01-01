@@ -197,7 +197,7 @@ impl Attached {
         require(
             boot_options::subvolume_from_options(text(&entry, "options")?)
                 .is_ok_and(|value| value == name)
-                || crate::live_update::recovery_default(&identity, &entry)?,
+                || crate::live_update::recovery_default(&entry)? == identity,
             "installed recovery root differs from the default boot entry",
         )?;
 
@@ -248,7 +248,7 @@ fn default_entry(volume: &Volume) -> Result<Value> {
 /// Root to mount read-only before loading the installed administrators.
 ///
 /// # Errors
-/// Refuses outside the graphical RAM environment or without a named root on its ESP.
+/// Refuses outside graphical recovery or if neither a named root nor a pending preview resolves.
 pub fn boot_default_root() -> Result<String> {
     operation::root_only()?;
     require_profile()?;
@@ -264,7 +264,24 @@ pub fn boot_default_root() -> Result<String> {
     let options = fields
         .get("options")
         .ok_or_else(|| Error("recovery boot default has no kernel options".into()))?;
-    let root = boot_options::subvolume_from_options(options)?;
+    let root = match boot_options::subvolume_from_options(options) {
+        Ok(name) => name,
+        Err(_) => {
+            crate::recovery_bootstrap::protect_credentials()?;
+            crate::signed_entry::verify(&fields)?;
+            let expected = crate::live_update::recovery_default(&value!(fields))?;
+            let name = text(&expected, "path")?;
+            let top = files::directory(Path::new(IndependentGuard::TOP), Some(0))?;
+            mount_view(IndependentGuard::TOP, &top, "btrfs", "/", true)?;
+            let root = files::directory_relative(&top, Path::new(name), Some(0))?;
+            let (identity, readonly) = crate::subvolume::observe(root.as_fd(), name)?;
+            require(
+                !readonly && identity == expected,
+                "installed root differs from the interrupted update",
+            )?;
+            name.to_owned()
+        }
+    };
     volume.recheck()?;
     Ok(root)
 }

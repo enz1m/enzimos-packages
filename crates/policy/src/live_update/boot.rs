@@ -57,7 +57,7 @@ fn current_options() -> Result<String> {
 }
 
 // The preview's own parameters go last before any arguments for init.
-fn preview_options(options: &str, snapshot_id: u64) -> Result<String> {
+pub(super) fn preview_options(options: &str, snapshot_id: u64) -> Result<String> {
     let mut preview = kernel_arguments::edit(options, |argument| match argument.parts() {
         Some(("rootflags", Some(flags), quoting)) => {
             let mut flags = flags
