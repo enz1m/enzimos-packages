@@ -299,6 +299,13 @@ fn damaged(error: &str) -> bool {
     error.contains("invalid or corrupted package") || error.contains("cannot open package file")
 }
 
+/// Whether an installed package list does not fit its signature: `-Sy` keeps a list that
+/// is newer than the one on the server, but always fetches the signature.
+fn mismatched_list(error: &str) -> bool {
+    error.contains("signature from") && error.contains("is invalid")
+        || error.contains("invalid or corrupted database")
+}
+
 fn predict(
     check: &rolling_update::Check,
     root: &std::fs::File,
@@ -548,23 +555,27 @@ pub fn apply(expected: &str) -> Result<Value> {
     let result = match super::sleep::inhibit() {
         Ok(fd) => {
             _inhibitor = fd;
-            match apply_reviewed(expected) {
-                Err(error) if error.0 == DATABASES_CHANGED || damaged(&error.0) => recheck(
-                    expected,
-                )
-                .and_then(|digest| {
-                    effective = digest;
-                    apply_reviewed(&effective)
-                })
-                .map_err(|error| {
-                    if error.0 == DATABASES_CHANGED {
-                        eprintln!(
-                            "managed live update: repositories changed again, nothing installed"
-                        );
-                        return Error(REVIEW_CHANGED.into());
-                    }
-                    error
-                }),
+            match apply_reviewed(expected, "-Sy") {
+                Err(error)
+                    if error.0 == DATABASES_CHANGED
+                        || mismatched_list(&error.0)
+                        || damaged(&error.0) =>
+                {
+                    recheck(expected)
+                        .and_then(|digest| {
+                            effective = digest;
+                            apply_reviewed(&effective, "-Syy")
+                        })
+                        .map_err(|error| {
+                            if error.0 == DATABASES_CHANGED {
+                                eprintln!(
+                                    "managed live update: repositories changed again, nothing installed"
+                                );
+                                return Error(REVIEW_CHANGED.into());
+                            }
+                            error
+                        })
+                }
                 other => other,
             }
         }
@@ -650,7 +661,7 @@ fn recheck(expected: &str) -> Result<String> {
     Ok(digest)
 }
 
-fn apply_reviewed(expected: &str) -> Result<Value> {
+fn apply_reviewed(expected: &str, refresh: &str) -> Result<Value> {
     let review = approved(expected)?;
     require(
         review["status"] == "available",
@@ -691,7 +702,7 @@ fn apply_reviewed(expected: &str) -> Result<Value> {
             "--noconfirm",
             "--ask",
             newer_keys::NO_KEY_SERVER,
-            "-Sy",
+            refresh,
         ],
         Duration::from_secs(2 * 3600),
         Duration::from_secs(15 * 60),
