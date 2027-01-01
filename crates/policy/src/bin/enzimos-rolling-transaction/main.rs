@@ -58,7 +58,8 @@ unsafe extern "C" fn answer(context: *mut c_void, question: *mut Question) {
     let question = unsafe { &mut *question };
     let reviewed = matches!(question.kind, REPLACE_PKG | CONFLICT_PKG | CORRUPTED_PKG);
     question.answer = i32::from(reviewed);
-    if !reviewed && !context.is_null() {
+    // Answer 0 takes the first provider, as Pacman does by default.
+    if !reviewed && question.kind != SELECT_PROVIDER && !context.is_null() {
         // SAFETY: Live transactions pass a unique bool valid for the synchronous ALPM calls.
         unsafe { *context.cast::<bool>() = true };
     }
