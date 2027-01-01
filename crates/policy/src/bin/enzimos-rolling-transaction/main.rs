@@ -476,6 +476,20 @@ fn held(plan: &Value, ignored: &BTreeSet<String>) -> Vec<String> {
     held.into_iter().collect()
 }
 
+fn conflicting_files(conflict: &FileConflict) -> Result<String> {
+    let [path, package, other] =
+        [conflict.file, conflict.target, conflict.owner].map(|text| alpm_text(text));
+    let (path, package, other) = (path?, package?, other?);
+    let path = path.trim_start_matches('/');
+    Ok(if conflict.kind == FILECONFLICT_TARGET {
+        format!("file in two packages: /{path} in {package} and {other}")
+    } else if other.is_empty() {
+        format!("file in the way: /{path} owned by no package")
+    } else {
+        format!("file in the way: /{path} owned by {other}")
+    })
+}
+
 fn same_transaction(plan: &Value, review: &Value) -> bool {
     plan["packages"] == review["packages"]
         && plan["removals"] == review["removals"]
@@ -771,7 +785,14 @@ fn run() -> Result<ExitCode> {
             if migration && mode == "commit" {
                 session.overwrite(&review)?;
             }
-            session.check(alpm_trans_commit(handle, &mut diagnostics))?;
+            if let Err(error) = session.check(alpm_trans_commit(handle, &mut diagnostics)) {
+                if error.0 == "conflicting files"
+                    && let Some(node) = diagnostics.as_ref()
+                {
+                    return Err(Error(conflicting_files(&*node.data.cast())?));
+                }
+                return Err(error);
+            }
         }
     }
     Ok(ExitCode::SUCCESS)

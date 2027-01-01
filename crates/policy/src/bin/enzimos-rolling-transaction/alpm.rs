@@ -36,6 +36,14 @@ pub(super) struct Missing {
 }
 
 #[repr(C)]
+pub(super) struct FileConflict {
+    pub(super) target: *mut c_char,
+    pub(super) kind: c_uint,
+    pub(super) file: *mut c_char,
+    pub(super) owner: *mut c_char,
+}
+
+#[repr(C)]
 pub(super) struct Question {
     pub(super) kind: c_uint,
     pub(super) answer: c_int,
@@ -45,6 +53,7 @@ pub(super) const REPLACE_PKG: c_uint = 1 << 1;
 pub(super) const CONFLICT_PKG: c_uint = 1 << 2;
 pub(super) const CORRUPTED_PKG: c_uint = 1 << 3;
 pub(super) const SELECT_PROVIDER: c_uint = 1 << 5;
+pub(super) const FILECONFLICT_TARGET: c_uint = 1;
 pub(super) const LOG_ERROR: c_uint = 1;
 pub(super) const SIG_PACKAGE: c_int = 1;
 pub(super) const SIG_DATABASE: c_int = 1 << 10;
