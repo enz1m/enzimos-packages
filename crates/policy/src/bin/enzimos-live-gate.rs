@@ -83,7 +83,9 @@ fn run() -> Result<()> {
             enzimos_policy::live_update::confirm_restore_point(id)?
         }
         [action, review] if action == "apply" => enzimos_policy::live_update::enqueue(review)?,
-        [action, review] if action == "apply-worker" => enzimos_policy::live_update::apply(review)?,
+        [action, review, token] if action == "apply-worker" => {
+            enzimos_policy::live_update::apply(review, token)?
+        }
         [action, directory] if action == "stage-boot" => {
             return enzimos_policy::live_update::stage_boot(directory);
         }

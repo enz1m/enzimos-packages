@@ -8,6 +8,7 @@ use std::time::Duration;
 use std::{io::Write, path::Path};
 
 const REVIEW: &str = "review.json";
+const UNIT: &str = "enzimos-live-update.service";
 const REVIEW_PATH: &str = "/var/lib/enzimos-control/live-update-v1/review.json";
 pub(super) const GATE: &str = "/usr/lib/enzimos-native/enzimos-live-gate";
 const DB: &str = "/var/lib/pacman";
@@ -436,26 +437,92 @@ pub(super) fn status(state: &State) -> Result<Value> {
             || job["phase"] == "running"
                 && !job["pid"]
                     .as_u64()
-                    .is_some_and(|pid| Path::new(&format!("/proc/{pid}/stat")).exists()))
+                    .is_some_and(|pid| Path::new(&format!("/proc/{pid}/stat")).exists())
+            || job["phase"] == "queued" && never_started(&job))
     {
         job["phase"] = value!("interrupted");
     }
     Ok(job)
 }
 
-fn job(
-    state: &State,
-    review: &str,
-    request_id: Option<&str>,
-    phase: &str,
-    result: Value,
-) -> Result<()> {
-    state.write(
-        "job.json",
-        &value!({"schema":1,"boot_id":operation::boot_id()?,
-        "request_id":request_id,"review_sha256":review,"phase":phase,"pid":std::process::id(),"utc_seconds":clock()?,
-        "result":result}),
-    )
+fn uptime() -> Option<u64> {
+    let bytes = files::read_kernel(Path::new("/proc/uptime"), 128).ok()?;
+    std::str::from_utf8(&bytes)
+        .ok()?
+        .split_once('.')?
+        .0
+        .parse()
+        .ok()
+}
+
+fn never_started(job: &Value) -> bool {
+    if let Some((now, queued)) = uptime().zip(job["uptime"].as_u64())
+        && now.saturating_sub(queued) < 60
+    {
+        return false;
+    }
+    let state = process::run(
+        "/usr/bin/systemctl",
+        &["show", "--property=ActiveState,Job", UNIT],
+        &[],
+        Duration::from_secs(5),
+        4096,
+    );
+    !state.is_ok_and(|output| {
+        output.status.success()
+            && output.stdout.split(|byte| *byte == b'\n').any(|line| {
+                matches!(
+                    line,
+                    b"ActiveState=active" | b"ActiveState=activating" | b"ActiveState=reloading"
+                ) || line
+                    .strip_prefix(b"Job=")
+                    .is_some_and(|job| !job.is_empty() && job != b"0")
+            })
+    })
+}
+
+fn job_lock() -> Result<std::fs::File> {
+    let directory = files::directory(Path::new(super::STATE), Some(0))?;
+    directory.lock()?;
+    Ok(directory)
+}
+
+/// One submission of an update. `token` tells it from a later one of the same review.
+struct Job<'a> {
+    review: &'a str,
+    request_id: Option<&'a str>,
+    token: &'a str,
+}
+
+impl Job<'_> {
+    fn write(&self, state: &State, phase: &str, result: Value) -> Result<()> {
+        state.write(
+            "job.json",
+            &value!({"schema":1,"boot_id":operation::boot_id()?,"token":self.token,
+            "request_id":self.request_id,"review_sha256":self.review,"phase":phase,
+            "pid":std::process::id(),"utc_seconds":clock()?,"uptime":uptime(),"result":result}),
+        )
+    }
+
+    /// Record a later phase, unless a newer submission has replaced this one.
+    fn advance(&self, state: &State, phase: &str, result: Value) -> Result<()> {
+        let _lock = job_lock()?;
+        let current = state.read("job.json", 65536)?.unwrap_or_default();
+        require(
+            current["token"] == self.token,
+            "a newer update request has replaced this one",
+        )?;
+        if phase == "refused" && current["phase"] != "queued" {
+            return Ok(());
+        }
+        let from = if matches!(phase, "running" | "refused") {
+            "queued"
+        } else {
+            "running"
+        };
+        require(current["phase"] == from, "unexpected live update phase")?;
+        self.write(state, phase, result)
+    }
 }
 
 /// Start one transient apply service using a root-approved review digest.
@@ -491,22 +558,29 @@ pub fn enqueue_reviewed(expected: &str, request_id: Option<&str>) -> Result<Valu
     }
     let state = State::open(false)?;
     require(!super::restart_first()?, super::RESTART_FIRST)?;
+    let token = files::random_hex(16)?;
+    let job = Job {
+        review: expected,
+        request_id,
+        token: &token,
+    };
     {
         let _lock = operation::lock()?;
         super::space::recheck_review(&review)?;
+        let _job_lock = job_lock()?;
         let current = status(&state)?;
         require(
             !matches!(current["phase"].as_str(), Some("queued" | "running")),
             "a live update job is already active",
         )?;
-        job(&state, expected, request_id, "queued", Value::Null)?;
+        job.write(&state, "queued", Value::Null)?;
     }
     let started = operation::update_query(
         "/usr/bin/systemd-run",
         &[
             "--quiet",
             "--collect",
-            "--unit=enzimos-live-update",
+            &format!("--unit={UNIT}"),
             "--property=Type=exec",
             "--property=UMask=0077",
             // Every package of the update keeps its archive open.
@@ -514,18 +588,18 @@ pub fn enqueue_reviewed(expected: &str, request_id: Option<&str>) -> Result<Valu
             GATE,
             "apply-worker",
             expected,
+            &token,
         ],
         65536,
     );
     if let Err(error) = started {
-        job(
-            &state,
-            expected,
-            request_id,
-            "refused",
-            value!(enzimos_platform::diagnostic::bounded(&error.0)),
-        )?;
-        return Err(error);
+        let reason = value!(enzimos_platform::diagnostic::bounded(&error.0));
+        job.advance(&state, "refused", reason)?;
+        let current = state.read("job.json", 65536)?.unwrap_or_default();
+        if current["token"] != token || current["phase"] == "refused" {
+            return Err(error);
+        }
+        return Ok(current);
     }
     Ok(value!({"schema":1,"phase":"queued","review_sha256":expected}))
 }
@@ -535,17 +609,24 @@ pub fn enqueue_reviewed(expected: &str, request_id: Option<&str>) -> Result<Valu
 /// # Errors
 ///
 /// Refuses a stale or incomplete review, an unpatched package manager, or failed admission.
-pub fn apply(expected: &str) -> Result<Value> {
+pub fn apply(expected: &str, token: &str) -> Result<Value> {
     operation::root_only()?;
     crate::identity::sha(expected)?;
     let state = State::open(false)?;
     let queued = status(&state)?;
     require(
-        queued["phase"] == "queued" && queued["review_sha256"] == expected,
+        queued["phase"] == "queued"
+            && queued["review_sha256"] == expected
+            && queued["token"] == token,
         "no queued live update matches approval",
     )?;
     let request_id = queued["request_id"].as_str();
-    job(&state, expected, request_id, "running", Value::Null)?;
+    let job = Job {
+        review: expected,
+        request_id,
+        token,
+    };
+    job.advance(&state, "running", Value::Null)?;
     let _shown = crate::update_progress::publish(
         request_id.unwrap_or(expected),
         "install",
@@ -588,13 +669,7 @@ pub fn apply(expected: &str) -> Result<Value> {
             // Pacman removes its lock after the transaction exits. Commit that
             // and the package database before reporting the update complete.
             files::sync_filesystem(&std::fs::File::open(DB)?)?;
-            job(
-                &state,
-                expected,
-                request_id,
-                "complete",
-                result["result"].clone(),
-            )?;
+            job.advance(&state, "complete", result["result"].clone())?;
             super::status()
         }
         Err(error) => {
@@ -604,10 +679,8 @@ pub fn apply(expected: &str) -> Result<Value> {
             {
                 eprintln!("managed live update: failed admission still needs review: {recovery}");
             }
-            job(
+            job.advance(
                 &state,
-                expected,
-                request_id,
                 "failed",
                 value!(enzimos_platform::diagnostic::bounded(&error.0)),
             )?;
