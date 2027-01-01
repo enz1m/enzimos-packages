@@ -62,10 +62,13 @@ fn review(state: &State, records: &[Value]) -> Result<Value> {
     }
     let packages = review["packages"].as_array().cloned().unwrap_or_default();
     let removals = review["removals"].as_array().cloned().unwrap_or_default();
+    let held = review["held"].as_array();
+    let held_removals: Vec<_> = removals.iter().map(|row| &row["name"])
+        .filter(|name| held.is_some_and(|names| names.contains(name))).collect();
     Ok(
         value!({"status":review["status"],"runtime_action":review["runtime_action"],"runtime_repair":review["runtime_repair"],"checked_seconds":review["checked_at"],
         "review_sha256":digest,
-        "count":packages.len(),"removal_count":removals.len(),
+        "count":packages.len(),"removal_count":removals.len(),"held":review["held"],"held_removals":held_removals,
         "download_bytes":review["download_bytes"],
         "packages":rows(&review["packages"]),"removals":rows(&review["removals"]),
         "predicted":if review["status"] == "available" { review["predicted"].clone() } else { Value::Null }}),

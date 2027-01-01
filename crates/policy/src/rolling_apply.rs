@@ -128,6 +128,14 @@ pub(crate) fn depthcharge_settings() -> Result<Value> {
     } else {
         "boot-files"
     };
+    let held = update["held"].as_array();
+    let held_removals: Vec<_> = update["removals"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|row| &row["name"])
+        .filter(|name| held.is_some_and(|names| names.contains(name)))
+        .collect();
     let review = if pending {
         value!({"status":"installed"})
     } else {
@@ -136,6 +144,7 @@ pub(crate) fn depthcharge_settings() -> Result<Value> {
             "review_sha256":review_digest(&update)?,
             "count":update["packages"].as_array().map_or(0, Vec::len),
             "removal_count":update["removals"].as_array().map_or(0, Vec::len),
+            "held":update["held"],"held_removals":held_removals,
             "download_bytes":update["download_bytes"],"packages":rows("packages"),
             "removals":rows("removals"),"predicted":{"action":"restart","reasons":[reason]}})
     };
@@ -942,14 +951,11 @@ pub const BOOT_GENERATIONS_FULL: &str = "boot-generations-full";
 
 /// Arch repositories move many times a day. A newer Arch package set keeps the
 /// approval, and so does an enzimOS release that only has newer versions; changed
-/// trust, repairs or new removals do not.
+/// trust, repairs, new removals or further held packages do not.
 fn same_consent(approved: &Value, fresh: &Value) -> bool {
-    let removals = |review: &Value| -> BTreeSet<String> {
-        review["removals"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|row| row["name"].as_str().map(str::to_owned))
+    let names = |rows: &Value| -> BTreeSet<String> {
+        let rows = rows.as_array().into_iter().flatten();
+        rows.filter_map(|row| row["name"].as_str().or(row.as_str()).map(str::to_owned))
             .collect()
     };
     approved["status"] == "available"
@@ -969,7 +975,9 @@ fn same_consent(approved: &Value, fresh: &Value) -> bool {
                     && fresh["signatures"][*repo] == approved["signatures"][*repo]
             })
             || rolling_update::only_newer(approved, fresh))
-        && removals(fresh).is_subset(&removals(approved))
+        && ["removals", "held"]
+            .iter()
+            .all(|list| names(&fresh[*list]).is_subset(&names(&approved[*list])))
 }
 
 fn unchanged(id: &str, status: &str) -> Value {
@@ -1857,7 +1865,7 @@ mod tests {
         let approved = value!({"status":"available","download_bytes":0,"keyring_sha256":"k",
             "databases":{"core":"a","enzimos-lapis":"b"},"signatures":{"enzimos-lapis":"c"},
             "packages":[{"name":"linux","version":"1-1"}],
-            "removals":[{"name":"old","version":"1-1"}]});
+            "removals":[{"name":"old","version":"1-1"}],"held":[]});
         let mut fresh = approved.clone();
         fresh["databases"]["core"] = value!("newer");
         fresh["packages"][0]["version"] = value!("1-2");
@@ -1869,6 +1877,7 @@ mod tests {
             ("/status", value!("metered")),
             ("/keyring_sha256", value!("newer")),
             ("/removals", value!([{"name":"other","version":"1-1"}])),
+            ("/held", value!(["linux"])),
         ] {
             let mut next = fresh.clone();
             *next.pointer_mut(path).unwrap() = changed;

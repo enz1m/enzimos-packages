@@ -214,10 +214,8 @@ fn repositories(configuration: &str) -> Result<Vec<String>> {
             }
         } else if let Some((option, argument)) = line.split_once(" = ") {
             match (repo, option) {
-                ("options", "IgnorePkg" | "IgnoreGroup" | "XferCommand") => {
-                    return Err(Error(format!(
-                        "rolling updates require Pacman without {option}"
-                    )));
+                ("options", "XferCommand") => {
+                    return Err(Error(format!("Pacman option not supported: {option}")));
                 }
                 ("options", "RootDir") => {
                     require(argument == "/", "rolling Pacman RootDir differs")?
@@ -236,9 +234,7 @@ fn repositories(configuration: &str) -> Result<Vec<String>> {
                         .ok_or_else(|| Error("Pacman options missing".into()))?;
                     policy.extend(argument.split_ascii_whitespace());
                 }
-                (_, "Usage") => {
-                    require(argument == "All", "rolling repository has restricted usage")?
-                }
+                (_, "Usage") => require(argument == "All", "Pacman option not supported: Usage")?,
                 _ => {}
             }
         }
@@ -732,8 +728,10 @@ impl Check {
                     "available"
                 });
                 self.review["packages"] = plan["packages"].clone();
-                if let Some(kind) = plan.get("runtime_action") {
-                    self.review["runtime_action"] = kind.clone();
+                for key in ["held", "released", "runtime_action"] {
+                    if let Some(value) = plan.get(key) {
+                        self.review[key] = value.clone();
+                    }
                 }
                 self.review["removals"] = plan["removals"].clone();
                 if plan["download_bytes"].is_u64() {
@@ -1262,6 +1260,6 @@ mod tests {
         );
         assert!(repositories(&good.replace("DatabaseRequired", "DatabaseOptional")).is_err());
         assert!(repositories(&good.replace("PackageRequired", "PackageOptional")).is_err());
-        assert!(repositories(&good.replace("[options]", "[options]\nIgnorePkg = glibc")).is_err());
+        assert!(repositories(&good.replace("[options]", "[options]\nXferCommand = curl")).is_err());
     }
 }
