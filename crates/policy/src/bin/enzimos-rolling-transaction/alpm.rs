@@ -32,6 +32,7 @@ pub(super) struct Question {
 pub(super) const REPLACE_PKG: c_uint = 1 << 1;
 pub(super) const CONFLICT_PKG: c_uint = 1 << 2;
 pub(super) const CORRUPTED_PKG: c_uint = 1 << 3;
+pub(super) const SELECT_PROVIDER: c_uint = 1 << 5;
 pub(super) const LOG_ERROR: c_uint = 1;
 pub(super) const SIG_PACKAGE: c_int = 1;
 pub(super) const SIG_DATABASE: c_int = 1 << 10;
