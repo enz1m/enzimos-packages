@@ -133,8 +133,17 @@ fn handshake(
         metadata.file_type().is_socket() && metadata.uid() == owner && metadata.nlink() == 1,
         "ephemeral signer agent socket authority",
     )?;
-    let pid = crate::development_agent::sender(&socket, owner)?;
-    original.bind(pid)
+    loop {
+        if let Some(pid) = crate::development_agent::sender(&socket, owner)? {
+            return original.bind(pid);
+        }
+        original.recheck()?;
+        require(
+            Instant::now() < deadline,
+            "development agent socket not ready",
+        )?;
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 impl Signer {

@@ -37,7 +37,7 @@ fn wait(fd: i32, events: i16, end: Instant) -> Result<()> {
     unsafe_code,
     reason = "Linux syscall ABI (CMSG_DATA, CMSG_FIRSTHDR, CMSG_LEN, CMSG_NXTHDR and others)."
 )]
-pub(crate) fn sender(path: &Path, owner: u32) -> Result<u32> {
+pub(crate) fn sender(path: &Path, owner: u32) -> Result<Option<u32>> {
     let bytes = path.as_os_str().as_encoded_bytes();
     require(
         bytes.len() < 108 && !bytes.contains(&0),
@@ -84,14 +84,14 @@ pub(crate) fn sender(path: &Path, owner: u32) -> Result<u32> {
             (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as _,
         )
     };
-    require(
-        result == 0
-            || matches!(
-                std::io::Error::last_os_error().raw_os_error(),
-                Some(libc::EINPROGRESS | libc::EAGAIN)
-            ),
-        "development agent socket connect failed",
-    )?;
+    if result != 0 {
+        match std::io::Error::last_os_error().raw_os_error() {
+            // The socket name can appear before listen(). Retry with a fresh descriptor.
+            Some(libc::ECONNREFUSED | libc::EAGAIN) => return Ok(None),
+            Some(libc::EINPROGRESS) => {}
+            _ => return Err(Error("development agent socket connect failed".into())),
+        }
+    }
     let end = Instant::now() + Duration::from_secs(5);
     wait(raw, libc::POLLOUT, end)?;
     let mut error: libc::c_int = 0;
@@ -202,7 +202,7 @@ pub(crate) fn sender(path: &Path, owner: u32) -> Result<u32> {
                 body.starts_with(b"OK "),
                 "development agent Assuan greeting refused",
             )?;
-            return Ok(pid);
+            return Ok(Some(pid));
         }
     }
 }
