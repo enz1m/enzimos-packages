@@ -61,6 +61,10 @@ system-bus activation, package upgrades, backup and restore, and recovery boot.
 The test that requires privileged KCMP access is marked ignored for ordinary
 development runs.
 
+## Community
+
+Questions, ideas or something to show? Join the [enzimOS forum](https://forum.enzim.dev).
+
 ## License
 
 MIT; see [LICENSE](LICENSE). Upstream dependencies keep their own licenses.
