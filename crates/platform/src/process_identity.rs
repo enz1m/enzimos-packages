@@ -511,9 +511,9 @@ impl Retained {
             "process credentials or executable changed",
         )?;
         let last = parse_stat(&read("stat", 8192)?, pid)?;
+        // The parent may change when a daemon outlives its launcher.
         require(
-            (first.pid, first.parent, first.start_ticks)
-                == (last.pid, last.parent, last.start_ticks),
+            (first.pid, first.start_ticks) == (last.pid, last.start_ticks),
             "process changed during observation",
         )?;
         Ok(last)
