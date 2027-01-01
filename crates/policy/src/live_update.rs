@@ -587,6 +587,8 @@ fn running_view_retained(rows: &[enzimos_platform::mountinfo::Row]) -> bool {
         .any(|row| row.target == "/usr/lib/modules" || row.target == "/usr/lib/firmware")
 }
 
+const METADATA_ROOM: u64 = 512 * MIB;
+
 fn require_layout(guard: &storage_runtime::Guard, installed_bytes: u64) -> Result<()> {
     let root = guard.root_descriptor()?;
     let root_id = subvolume::containing_identity(root.as_fd())?;
@@ -662,18 +664,15 @@ fn require_layout(guard: &storage_runtime::Guard, installed_bytes: u64) -> Resul
         update_resources::available(root)? >= needed,
         "insufficient Btrfs space for live update",
     )?;
-    let mut unallocated = unallocated_bytes()?;
-    if unallocated.is_some_and(|n| n < 512 * MIB) {
+    let mut room = metadata_room()?;
+    if !room {
         // Free space can sit in partly used data chunks; compact a few once.
         if let Err(error) = crate::maintenance::quick_balance(root.as_fd()) {
             eprintln!("managed live update: Btrfs space reclaim failed: {error}");
         }
-        unallocated = unallocated_bytes()?;
+        room = metadata_room()?;
     }
-    require(
-        unallocated.is_some_and(|n| n >= 512 * MIB),
-        "insufficient unallocated Btrfs metadata reserve",
-    )?;
+    require(room, "insufficient Btrfs space for metadata")?;
 
     require(
         rows.iter()
@@ -683,14 +682,37 @@ fn require_layout(guard: &storage_runtime::Guard, installed_bytes: u64) -> Resul
     Ok(())
 }
 
-fn unallocated_bytes() -> Result<Option<u64>> {
+fn metadata_room() -> Result<bool> {
     let report =
         operation::update_query("/usr/bin/btrfs", &["filesystem", "usage", "-b", "/"], 65536)?;
     let usage = std::str::from_utf8(&report).map_err(|_| Error("Btrfs usage encoding".into()))?;
-    Ok(usage
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("Device unallocated:"))
-        .and_then(|v| v.trim().parse::<u64>().ok()))
+    Ok(has_metadata_room(usage))
+}
+
+/// Whether Btrfs can store the metadata of an update: in space that no chunk uses yet,
+/// or in its metadata chunks. What Btrfs reserves there for itself does not count.
+fn has_metadata_room(usage: &str) -> bool {
+    let number = |text: &str| {
+        let mut digits = text.trim_start().split(|c: char| !c.is_ascii_digit());
+        digits.next()?.parse::<u64>().ok()
+    };
+    let after = |line: &str, key| line.split_once(key).and_then(|(_, rest)| number(rest));
+    let mut free = 0u64;
+    let mut reserve = None;
+    for line in usage.lines().map(str::trim) {
+        if let Some(unallocated) = after(line, "Device unallocated:") {
+            if unallocated >= METADATA_ROOM {
+                return true;
+            }
+        } else if line.starts_with("Global reserve:") {
+            reserve = after(line, "Global reserve:");
+        } else if line.starts_with("Metadata,")
+            && let (Some(size), Some(used)) = (after(line, "Size:"), after(line, "Used:"))
+        {
+            free = free.saturating_add(size.saturating_sub(used));
+        }
+    }
+    reserve.is_some_and(|reserve| free.saturating_sub(reserve) >= METADATA_ROOM)
 }
 
 /// The `%FILES%` section of a local Pacman database entry.
@@ -2022,6 +2044,22 @@ pub fn status() -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_space_in_metadata_chunks_counts() {
+        let usage = |unallocated: u64, used: u64| {
+            format!(
+                "Overall:\n    Device unallocated:\t\t{unallocated}\n    \
+                 Global reserve:\t\t{}\t(used: 0)\n\n\
+                 Metadata,DUP: Size:{}, Used:{used} (50.00%)\n   /dev/vda2\t 1\n",
+                512 * MIB,
+                4096 * MIB
+            )
+        };
+        assert!(has_metadata_room(&usage(MIB, 3072 * MIB)));
+        assert!(!has_metadata_room(&usage(MIB, 3073 * MIB)));
+        assert!(has_metadata_room(&usage(512 * MIB, 4096 * MIB)));
+    }
 
     #[test]
     fn half_registered_packages_are_dropped_before_a_repeat() {
