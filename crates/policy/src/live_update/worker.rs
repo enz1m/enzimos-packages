@@ -694,14 +694,12 @@ const REVIEW_CHANGED: &str = "review-changed";
 
 /// Whether a fresh review only adds routine Arch mirror churn to an approved one:
 /// the enzimOS repositories, the predicted restart or sign-out, and the removals stay.
-/// A newer enzimOS release stays approved while it only has newer versions.
+/// A newer enzimOS release stays approved while it only has newer versions. No further
+/// held package may update.
 fn same_consent(approved: &Value, fresh: &Value) -> bool {
-    let removals = |review: &Value| -> std::collections::BTreeSet<String> {
-        review["removals"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|row| row["name"].as_str().map(str::to_owned))
+    let names = |rows: &Value| -> std::collections::BTreeSet<String> {
+        let rows = rows.as_array().into_iter().flatten();
+        rows.filter_map(|row| row["name"].as_str().or(row.as_str()).map(str::to_owned))
             .collect()
     };
     fresh["status"] == "available"
@@ -715,7 +713,9 @@ fn same_consent(approved: &Value, fresh: &Value) -> bool {
             fresh["databases"][*repo] == approved["databases"][*repo]
                 && fresh["signatures"][*repo] == approved["signatures"][*repo]
         }) || rolling_update::only_newer(approved, fresh))
-        && removals(fresh).is_subset(&removals(approved))
+        && ["removals", "held"]
+            .iter()
+            .all(|list| names(&fresh[*list]).is_subset(&names(&approved[*list])))
 }
 
 /// Review again once after the mirror moved; continue only when consent still holds.
@@ -915,6 +915,10 @@ mod tests {
         let mut removal = fresh.clone();
         removal["removals"] = value!([{"name":"other"}]);
         assert!(!same_consent(&approved, &removal));
+        let mut held = fresh.clone();
+        held["held"] = value!(["app"]);
+        assert!(!same_consent(&approved, &held));
+        assert!(same_consent(&held, &fresh));
         fresh["status"] = value!("up-to-date");
         assert!(!same_consent(&approved, &fresh));
     }

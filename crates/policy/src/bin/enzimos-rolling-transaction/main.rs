@@ -13,6 +13,7 @@ use alpm::*;
 use enzimos_platform::{Error, Result, json, require};
 use serde_json::{Value, json as value};
 use std::{
+    collections::BTreeSet,
     ffi::{CStr, CString, c_char, c_uint, c_void},
     fs,
     io::{self, Write},
@@ -132,6 +133,135 @@ impl Session {
         }
     }
 
+    /// Let the packages that `released` accepts update although the configuration ignores
+    /// them, and return the names of all packages that it ignores. Dependencies never ask
+    /// about an ignored package, so the ignore settings themselves are replaced.
+    fn release(
+        &self,
+        configuration: &str,
+        released: &dyn Fn(&str) -> bool,
+    ) -> Result<BTreeSet<String>> {
+        let handle = self.0.as_ptr();
+        let mut ignored = BTreeSet::new();
+        let options = |key| {
+            let lines = configuration
+                .lines()
+                .filter_map(|line| line.split_once(" = "));
+            lines.filter_map(move |(option, value)| (option == key).then_some(value))
+        };
+        if options("IgnorePkg")
+            .chain(options("IgnoreGroup"))
+            .next()
+            .is_none()
+        {
+            return Ok(ignored);
+        }
+        // SAFETY: All package and database pointers belong to this session.
+        unsafe {
+            let mut databases = vec![alpm_get_localdb(handle)];
+            let mut cursor = alpm_get_syncdbs(handle);
+            while let Some(node) = cursor.as_ref() {
+                databases.push(node.data.cast());
+                cursor = node.next;
+            }
+            for database in databases {
+                let mut cursor = alpm_db_get_pkgcache(database);
+                while let Some(node) = cursor.as_ref() {
+                    if alpm_pkg_should_ignore(handle, node.data) != 0 {
+                        ignored.insert(alpm_text(alpm_pkg_get_name(node.data))?);
+                    }
+                    cursor = node.next;
+                }
+            }
+            for name in options("IgnorePkg") {
+                alpm_option_remove_ignorepkg(handle, c_string(name)?.as_ptr());
+            }
+            for group in options("IgnoreGroup") {
+                alpm_option_remove_ignoregroup(handle, c_string(group)?.as_ptr());
+            }
+            for name in &ignored {
+                if !always_updates(name) && !released(name) {
+                    self.check(alpm_option_add_ignorepkg(handle, c_string(name)?.as_ptr()))?;
+                }
+            }
+        }
+        Ok(ignored)
+    }
+
+    fn replacements(&self, names: &mut BTreeSet<String>) -> Result<()> {
+        // SAFETY: The transaction owns each target and its list of alpm_depend_t replacements.
+        unsafe {
+            let mut cursor = alpm_trans_get_add(self.0.as_ptr());
+            while let Some(node) = cursor.as_ref() {
+                let mut replaces = alpm_pkg_get_replaces(node.data);
+                while let Some(item) = replaces.as_ref() {
+                    names.insert(alpm_text((*item.data.cast::<Dependency>()).name)?);
+                    replaces = item.next;
+                }
+                cursor = node.next;
+            }
+        }
+        Ok(())
+    }
+
+    /// Describe the prepared transaction.
+    fn plan(
+        &self,
+        configuration: &str,
+        repairs: &[runtime_repair::Candidate],
+        ignored: &BTreeSet<String>,
+        released: &dyn Fn(&str) -> bool,
+    ) -> Result<Value> {
+        let mut download_bytes = 0u64;
+        let mut installed_bytes = 0u64;
+        // SAFETY: The prepared transaction owns these lists and their packages.
+        let mut plan = unsafe {
+            let add = alpm_trans_get_add(self.0.as_ptr());
+            let mut cursor = add;
+            while let Some(node) = cursor.as_ref() {
+                if let Ok(bytes) = u64::try_from(alpm_pkg_download_size(node.data)) {
+                    download_bytes = download_bytes.saturating_add(bytes);
+                }
+                if let Ok(bytes) = u64::try_from(alpm_pkg_get_isize(node.data)) {
+                    installed_bytes = installed_bytes.saturating_add(bytes);
+                }
+                cursor = node.next;
+            }
+            value!({
+                "packages": package_rows(add, true)?,
+                "removals": package_rows(alpm_trans_get_remove(self.0.as_ptr()), false)?,
+                "download_bytes": download_bytes,
+                "installed_bytes": installed_bytes,
+            })
+        };
+        let held = held(&plan, ignored);
+        let exceptions: Vec<_> = held
+            .iter()
+            .filter(|name| always_updates(name) || released(name))
+            .collect();
+        if exceptions.len() != held.len() {
+            plan["released"] = value!(exceptions);
+        }
+        if !held.is_empty() {
+            plan["held"] = value!(held);
+        }
+        if !repairs.is_empty() {
+            plan["runtime_action"] = value!(runtime_repair::action(repairs, &plan)?);
+        }
+        for name in configuration
+            .lines()
+            .filter_map(|line| line.strip_prefix("HoldPkg = "))
+        {
+            require(
+                !json::array(&plan["removals"])?
+                    .iter()
+                    .any(|r| r["name"] == name),
+                &format!("Rolling transaction would remove held package {name}"),
+            )?;
+        }
+        Ok(plan)
+    }
+
     fn adopt_desktop(&self) -> Result<()> {
         // SAFETY: The registered repository and package belong to this live handle.
         unsafe {
@@ -209,6 +339,9 @@ impl Session {
                             },
                             "HookDir" => alpm_option_add_hookdir(handle, arg.as_ptr()),
                             "DownloadUser" => alpm_option_set_sandboxuser(handle, arg.as_ptr()),
+                            "IgnorePkg" => alpm_option_add_ignorepkg(handle, arg.as_ptr()),
+                            "IgnoreGroup" => alpm_option_add_ignoregroup(handle, arg.as_ptr()),
+                            "UseSyslog" => alpm_option_set_usesyslog(handle, i32::from(commit)),
                             "NoExtract" => alpm_option_add_noextract(handle, arg.as_ptr()),
                             "NoUpgrade" => alpm_option_add_noupgrade(handle, arg.as_ptr()),
                             "CheckSpace" => alpm_option_set_checkspace(handle, 1),
@@ -236,14 +369,9 @@ impl Session {
                             | "HoldPkg" | "LocalFileSigLevel" | "RemoteFileSigLevel" | "Color"
                             | "ILoveCandy" | "NoProgressBar" | "VerbosePkgLists"
                             | "CleanMethod" => 0,
-                            "UseSyslog" => {
-                                return Err(Error(
-                                    "Rolling updates require Pacman without UseSyslog".into(),
-                                ));
-                            }
                             _ => {
                                 return Err(Error(format!(
-                                    "Unsupported rolling Pacman option {option}"
+                                    "Pacman option not supported: {option}"
                                 )));
                             }
                         }
@@ -251,9 +379,7 @@ impl Session {
                 }
                 "Usage" if argument == "All" => {}
                 _ => {
-                    return Err(Error(format!(
-                        "Unsupported rolling repository option {option}"
-                    )));
+                    return Err(Error(format!("Pacman option not supported: {option}")));
                 }
             }
         }
@@ -329,8 +455,156 @@ fn package_rows(mut list: *mut List, additions: bool) -> Result<Vec<Value>> {
     Ok(rows.into_values().collect())
 }
 
+/// The system's own packages work only as one version.
+fn always_updates(name: &str) -> bool {
+    name.starts_with("enzimos-")
+}
+
+/// Ignored packages that a plan updates or replaces.
+fn held(plan: &Value, ignored: &BTreeSet<String>) -> Vec<String> {
+    let names = |list: &str| {
+        let rows = plan[list].as_array().into_iter().flatten();
+        rows.filter_map(|row| row["name"].as_str())
+            .filter(|name| ignored.contains(*name))
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>()
+    };
+    let mut held = names("packages");
+    held.extend(names("removals"));
+    held.into_iter().collect()
+}
+
 fn same_transaction(plan: &Value, review: &Value) -> bool {
     plan["packages"] == review["packages"] && plan["removals"] == review["removals"]
+}
+
+struct Request<'a> {
+    mode: &'a str,
+    configuration: &'a str,
+    db: &'a str,
+    gpg: &'a str,
+    cache: &'a str,
+    expected: &'a str,
+    live_review: Option<&'a str>,
+    migration: bool,
+    manual: *mut bool,
+}
+
+/// A transaction prepared on its own session, since a failed one cannot be prepared again.
+struct Attempt {
+    session: Session,
+    ignored: BTreeSet<String>,
+    plan: Result<Value>,
+    blocked: BTreeSet<String>,
+}
+
+impl Attempt {
+    fn prepare(request: &Request, released: &dyn Fn(&str) -> bool) -> Result<Self> {
+        let &Request {
+            mode,
+            configuration,
+            expected,
+            live_review,
+            migration,
+            ..
+        } = request;
+        let session = Session::setup(
+            configuration,
+            request.db,
+            request.gpg,
+            request.cache,
+            mode,
+            live_review.is_some(),
+            true,
+        )?;
+        let ignored = session.release(configuration, released)?;
+        let handle = session.0.as_ptr();
+        let flags = if mode == "download" { DOWNLOAD_ONLY } else { 0 };
+        // SAFETY: The session owns the handle, and the caller's flag outlives the session.
+        unsafe {
+            session.check(alpm_trans_init(handle, flags))?;
+            if let Some(digest) = live_review {
+                session.check(alpm_option_set_questioncb(
+                    handle,
+                    answer,
+                    request.manual.cast(),
+                ))?;
+                let symbol = libc::dlsym(libc::RTLD_DEFAULT, c"alpm_enzimos_live_review".as_ptr());
+                require(
+                    !symbol.is_null(),
+                    "managed libalpm admission adapter unavailable",
+                )?;
+                let bind: unsafe extern "C" fn(*mut Handle, *const c_char) -> i32 =
+                    std::mem::transmute(symbol);
+                let digest_c = c_string(digest)?;
+                require(
+                    bind(handle, digest_c.as_ptr()) == 0,
+                    "managed libalpm review not accepted",
+                )?;
+                let review = json::decode(&fs::read(expected)?, MAX)?;
+                enzimos_policy::live_update::verify_review(
+                    &review,
+                    digest,
+                    configuration.as_bytes(),
+                )?;
+            }
+            session.check(alpm_sync_sysupgrade(handle, 0))?;
+            let repairs = if !migration
+                && (mode == "resolve" && expected != "/dev/null"
+                    || mode == "download"
+                    || live_review.is_some())
+            {
+                let review = json::decode(&fs::read(expected)?, MAX)?;
+                let repairs = runtime_repair::prepare(&session, &review)?;
+                let cache = live_review.map(|_| std::path::Path::new(request.cache));
+                runtime_repair::repeat(&session, &review, cache)?;
+                repairs
+            } else {
+                Vec::new()
+            };
+            if migration {
+                session.adopt_desktop()?;
+            }
+            let mut diagnostics = ptr::null_mut();
+            let mut blocked = BTreeSet::new();
+            let plan = match session.check(alpm_trans_prepare(handle, &mut diagnostics)) {
+                Ok(()) => Ok(session.plan(configuration, &repairs, &ignored, released)?),
+                Err(error) => {
+                    if error.0 == "could not satisfy dependencies" && !ignored.is_empty() {
+                        // ALPM_ERR_UNSATISFIED_DEPS returns a list of alpm_depmissing_t.
+                        while let Some(item) = diagnostics.as_ref() {
+                            let missing = &*item.data.cast::<Missing>();
+                            for name in
+                                [(*missing.dependency).name, missing.target, missing.causing]
+                            {
+                                if !name.is_null() {
+                                    blocked.insert(alpm_text(name)?);
+                                }
+                            }
+                            diagnostics = item.next;
+                        }
+                    }
+                    Err(error)
+                }
+            };
+            Ok(Self {
+                blocked,
+                session,
+                ignored,
+                plan,
+            })
+        }
+    }
+
+    fn ignored_blocks(&self) -> bool {
+        !self.ignored.is_empty()
+            && self.plan.as_ref().is_err_and(|error| {
+                matches!(
+                    error.0.as_str(),
+                    "could not satisfy dependencies" | "conflicting dependencies"
+                )
+            })
+    }
 }
 
 fn run() -> Result<ExitCode> {
@@ -390,102 +664,89 @@ fn run() -> Result<ExitCode> {
     if live_review.is_some() {
         enzimos_policy::live_update::detach_running_view()?;
     }
-    let session = Session::setup(
-        &configuration,
-        db,
-        gpg,
-        cache,
-        mode,
-        live_review.is_some(),
-        true,
-    )?;
-    let handle = session.0.as_ptr();
-    let flags = if mode == "download" { DOWNLOAD_ONLY } else { 0 };
-    // SAFETY: The transaction is prepared, compared and committed on the same open handle.
-    unsafe {
-        session.check(alpm_trans_init(handle, flags))?;
-        let mut manual_intervention = false;
-        if let Some(digest) = live_review {
-            session.check(alpm_option_set_questioncb(
-                handle,
-                answer,
-                (&raw mut manual_intervention).cast(),
-            ))?;
-            let symbol = libc::dlsym(libc::RTLD_DEFAULT, c"alpm_enzimos_live_review".as_ptr());
-            require(
-                !symbol.is_null(),
-                "managed libalpm admission adapter unavailable",
-            )?;
-            let bind: unsafe extern "C" fn(*mut Handle, *const c_char) -> i32 =
-                std::mem::transmute(symbol);
-            let digest_c = c_string(digest)?;
-            require(
-                bind(handle, digest_c.as_ptr()) == 0,
-                "managed libalpm review not accepted",
-            )?;
-            let review = json::decode(&fs::read(expected)?, MAX)?;
-            enzimos_policy::live_update::verify_review(&review, digest, configuration.as_bytes())?;
-        }
-        session.check(alpm_sync_sysupgrade(handle, 0))?;
-        let repairs = if !migration
-            && (mode == "resolve" && expected != "/dev/null"
-                || mode == "download"
-                || live_review.is_some())
-        {
-            let review = json::decode(&fs::read(expected)?, MAX)?;
-            let repairs = runtime_repair::prepare(&session, &review)?;
-            let cache = live_review.map(|_| std::path::Path::new(cache));
-            runtime_repair::repeat(&session, &review, cache)?;
-            repairs
-        } else {
-            Vec::new()
+    let mut manual_intervention = false;
+    let manual = &raw mut manual_intervention;
+    let attempt = |released: &dyn Fn(&str) -> bool| {
+        Attempt::prepare(
+            &Request {
+                mode,
+                configuration: &configuration,
+                db,
+                gpg,
+                cache,
+                expected,
+                live_review: live_review.map(String::as_str),
+                migration,
+                manual,
+            },
+            released,
+        )
+    };
+    let approved = if mode == "resolve" {
+        Vec::new()
+    } else {
+        let review = json::decode(&fs::read(expected)?, MAX)?;
+        let rows = review
+            .get("released")
+            .unwrap_or(&review["held"])
+            .as_array()
+            .into_iter()
+            .flatten();
+        rows.map(|name| json::string(name).map(str::to_owned))
+            .collect::<Result<Vec<_>>>()?
+    };
+    let mut prepared = attempt(&|name| approved.iter().any(|held| held == name))?;
+    // An ignored package must not keep everything else from updating.
+    if mode == "resolve" && prepared.ignored_blocks() {
+        let mut blocked = std::mem::take(&mut prepared.blocked);
+        drop(prepared);
+        let all = attempt(&|_| true)?;
+        let mut affected = match &all.plan {
+            Ok(plan) => held(plan, &all.ignored),
+            Err(_) => {
+                all.session.replacements(&mut blocked)?;
+                blocked.extend(all.blocked.iter().cloned());
+                blocked
+                    .intersection(&all.ignored)
+                    .chain(all.ignored.difference(&blocked))
+                    .cloned()
+                    .collect()
+            }
         };
-        if migration {
-            session.adopt_desktop()?;
-        }
-        let mut diagnostics = ptr::null_mut();
-        if let Err(error) = session.check(alpm_trans_prepare(handle, &mut diagnostics)) {
+        affected.retain(|name| !always_updates(name));
+        prepared = if affected.is_empty() {
+            all
+        } else {
+            // Each session holds the lock of the database.
+            drop(all);
+            let mut single = None;
+            for name in affected.iter().take(16) {
+                if let Ok(one) = attempt(&|held| held == name)
+                    && one.plan.is_ok()
+                {
+                    single = Some(one);
+                    break;
+                }
+            }
+            match single {
+                Some(one) => one,
+                None => attempt(&|_| true)?,
+            }
+        };
+    }
+    let Attempt { session, plan, .. } = prepared;
+    let plan = match plan {
+        Ok(plan) => plan,
+        Err(error) => {
             eprintln!("Cannot prepare rolling transaction: {}", error.0);
             return Ok(ExitCode::from(3));
         }
-        require(
-            !manual_intervention,
-            "package resolution requires manual intervention",
-        )?;
-        let add = alpm_trans_get_add(handle);
-        let mut download_bytes = 0u64;
-        let mut installed_bytes = 0u64;
-        let mut cursor = add;
-        while let Some(node) = NonNull::new(cursor) {
-            let size = alpm_pkg_download_size(node.as_ref().data);
-            if let Ok(bytes) = u64::try_from(size) {
-                download_bytes = download_bytes.saturating_add(bytes);
-            }
-            if let Ok(bytes) = u64::try_from(alpm_pkg_get_isize(node.as_ref().data)) {
-                installed_bytes = installed_bytes.saturating_add(bytes);
-            }
-            cursor = node.as_ref().next;
-        }
-        let mut plan = value!({
-            "packages": package_rows(add, true)?,
-            "removals": package_rows(alpm_trans_get_remove(handle), false)?,
-            "download_bytes": download_bytes,
-            "installed_bytes": installed_bytes,
-        });
-        if !repairs.is_empty() {
-            plan["runtime_action"] = value!(runtime_repair::action(&repairs, &plan)?);
-        }
-        for name in configuration
-            .lines()
-            .filter_map(|line| line.strip_prefix("HoldPkg = "))
-        {
-            require(
-                !json::array(&plan["removals"])?
-                    .iter()
-                    .any(|r| r["name"] == name),
-                &format!("Rolling transaction would remove held package {name}"),
-            )?;
-        }
+    };
+    let handle = session.0.as_ptr();
+    let mut diagnostics = ptr::null_mut();
+    // SAFETY: The transaction is prepared, compared and committed on the same open handle.
+    unsafe {
+        require(!*manual, "package resolution requires manual intervention")?;
         if mode == "resolve" {
             io::stdout().write_all(&json::canonical(&plan)?)?;
         } else {
