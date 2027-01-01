@@ -509,6 +509,8 @@ pub fn enqueue_reviewed(expected: &str, request_id: Option<&str>) -> Result<Valu
             "--unit=enzimos-live-update",
             "--property=Type=exec",
             "--property=UMask=0077",
+            // Every package of the update keeps its archive open.
+            "--property=LimitNOFILE=32768",
             GATE,
             "apply-worker",
             expected,
