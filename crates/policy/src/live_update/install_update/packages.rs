@@ -808,9 +808,14 @@ fn transaction(
         "--bind",
         utf8(&gnupg)?,
         GPG,
-        "--remount-ro",
-        "/",
     ]);
+    // The installed board policy records a fresh runtime integrity check on
+    // every new root. Its report is local to this read-only package check.
+    match publication {
+        Publication::Pc(_) => {}
+        Publication::Googlebook => binds.extend(["--tmpfs", "/var/lib/enzimos-runtime-check"]),
+    }
+    binds.extend(["--remount-ro", "/"]);
     let mut pace = Pace {
         cache: stage.work.join("cache"),
         review: stage.work.join("inputs/review.json"),
