@@ -25,8 +25,8 @@ fn select(record: Option<&Value>, vendor: &str, board: &str, efi: bool) -> Resul
         "unsupported boot management capability",
     )?;
     require(
-        vendor.trim() == "Google" && board.trim() == "Lapis" && !efi,
-        "depthcharge boot management requires a lapis installation in depthcharge mode",
+        vendor.trim() == "Google" && matches!(board.trim(), "Lapis" | "Ruby" | "Moonstone") && !efi,
+        "depthcharge boot management requires a supported Googlebook installation in depthcharge mode",
     )?;
     Ok(Management::Depthcharge)
 }
@@ -102,15 +102,18 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn only_a_recorded_lapis_install_changes_the_existing_path() {
+    fn only_a_recorded_googlebook_install_changes_the_existing_path() {
         let marker = json!({"schema":1,"provider":"depthcharge-android-v4"});
         assert!(select(None, "Google", "Lapis", false).is_ok_and(|v| v == Management::Existing));
         assert!(select(None, "", "", true).is_ok_and(|v| v == Management::Existing));
-        assert!(
-            select(Some(&marker), "Google\n", "Lapis\n", false)
-                .is_ok_and(|v| v == Management::Depthcharge)
-        );
-        assert!(select(Some(&marker), "Google", "Lapis", true).is_err());
+        for model in ["Lapis\n", "Ruby", "Moonstone"] {
+            assert!(
+                select(Some(&marker), "Google\n", model, false)
+                    .is_ok_and(|v| v == Management::Depthcharge)
+            );
+            assert!(select(Some(&marker), "Google", model, true).is_err());
+            assert!(select(Some(&marker), "Other", model, false).is_err());
+        }
         assert!(select(Some(&marker), "Google", "Other", false).is_err());
         assert!(
             select(
