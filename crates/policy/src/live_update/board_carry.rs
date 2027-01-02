@@ -311,6 +311,12 @@ fn last_record() -> Option<Value> {
     json::decode(&bytes, 65536).ok()
 }
 
+// The installer built both slots before anyone could change the old system.
+fn fresh_without_changes(pending: &Value, record: &Path) -> bool {
+    pending["fresh"] == true
+        && matches!(record.symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound)
+}
+
 /// Take over account and machine changes at the first start of an updated copy.
 ///
 /// # Errors
@@ -329,7 +335,10 @@ pub fn carry_board_changes() -> Result<Value> {
     };
     let pending = json::decode(&read(PENDING)?, 8192)?;
     let running = json::string(&guard.configuration["root_subvol"])?;
-    if pending["root"] != running || read(PHASE)?.trim_ascii() == b"confirmed" {
+    if pending["root"] != running
+        || read(PHASE)?.trim_ascii() == b"confirmed"
+        || fresh_without_changes(&pending, Path::new(RECORD))
+    {
         return Ok(value!({"status":"nothing-to-do"}));
     }
     let generation = &pending["generation"];
@@ -410,6 +419,20 @@ pub(crate) fn changes_missing() -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_fresh_install_without_a_record_skips_carry() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("carried-changes.json");
+        let fresh = value!({"fresh":true});
+        assert!(fresh_without_changes(&fresh, &path));
+        assert!(!fresh_without_changes(&value!({}), &path));
+        assert!(!fresh_without_changes(&value!({"fresh":false}), &path));
+        fs::write(&path, b"{").unwrap();
+        assert!(!fresh_without_changes(&fresh, &path));
+        fs::write(&path, br#"{"status":"running"}"#).unwrap();
+        assert!(!fresh_without_changes(&value!({"fresh":false}), &path));
+    }
 
     #[test]
     fn only_changes_people_made_reach_the_updated_copy() {
