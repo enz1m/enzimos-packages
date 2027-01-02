@@ -705,6 +705,35 @@ fn remove_files(target: &Target<'_>, record: &Value, version: &str) -> Result<()
     target.volume.sync()
 }
 
+/// Retire the installer's private copy, including the new Snapper history.
+/// The installer must never call this after attempting slot publication.
+///
+/// # Errors
+/// Refuses a replaced snapshot, an unrelated child or a changed lock.
+pub fn discard_unpublished_googlebook(
+    top: &Path,
+    snapshot: &Value,
+    lock: &files::Lock,
+) -> Result<()> {
+    let name = text(snapshot, "path")?;
+    let id = name.strip_prefix("enzimos-lapis-").unwrap_or_default();
+    require(
+        id.len() == 32
+            && id.bytes().all(|c| c.is_ascii_hexdigit())
+            && !snapshot["parent_uuid"].is_null(),
+        "invalid unpublished installation snapshot",
+    )?;
+    let actual = files::directory(&top.join(name), Some(0))?;
+    require(
+        subvolume::observe(actual.as_fd(), name)?.0 == *snapshot,
+        "unpublished installation snapshot changed",
+    )?;
+    drop(actual);
+    let nested = cleanup::nested_subvolumes(top, name)?
+        .ok_or_else(|| Error("unexpected nested installation subvolume".into()))?;
+    cleanup::destroy_root(top, name, snapshot, &nested, lock)
+}
+
 /// Delete one version's root by its recorded identity, never by its name alone.
 fn remove_root(target: &Target<'_>, record: &Value, version: &str) -> Result<()> {
     let recorded = &record[version]["root"];
