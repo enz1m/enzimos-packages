@@ -517,7 +517,7 @@ pub(crate) fn run_worker(
     command: &[&str],
     checkpoint: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Vec<u8>> {
-    run_worker_with_keyring(root, cache, work, GPG, command, checkpoint)
+    run_worker_with_keyring(root, cache, work, GPG, &[], command, checkpoint)
 }
 
 /// Like [`run_worker`], with the approved keyring at `gpg` inside the stage.
@@ -527,30 +527,27 @@ pub(crate) fn run_worker_with_keyring(
     cache: &Path,
     work: &Path,
     gpg: &str,
+    extra: &[&str],
     command: &[&str],
     checkpoint: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Vec<u8>> {
     let keyring = work.with_file_name("gnupg");
-    let output = run_isolated(
-        root,
-        &[
-            "--unshare-net",
-            "--ro-bind",
-            path(cache)?,
-            "/run/rolling-cache",
-            "--ro-bind",
-            path(work)?,
-            "/run/rolling-inputs",
-            "--tmpfs",
-            GPG,
-            "--bind",
-            path(&keyring)?,
-            gpg,
-        ],
-        command,
-        Duration::from_secs(1800),
-        checkpoint,
-    )?;
+    let mut binds = vec![
+        "--unshare-net",
+        "--ro-bind",
+        path(cache)?,
+        "/run/rolling-cache",
+        "--ro-bind",
+        path(work)?,
+        "/run/rolling-inputs",
+        "--tmpfs",
+        GPG,
+        "--bind",
+        path(&keyring)?,
+        gpg,
+    ];
+    binds.extend_from_slice(extra);
+    let output = run_isolated(root, &binds, command, Duration::from_secs(1800), checkpoint)?;
     if matches!(command[0], TRANSACTION | MIGRATION_TRANSACTION)
         && matches!(output.status.code(), Some(3 | 4))
     {

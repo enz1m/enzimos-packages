@@ -95,13 +95,13 @@ pub enum Progress {
 pub type Watch<'a> = &'a mut dyn FnMut(Progress) -> Result<()>;
 
 /// How the packages of the copy compare with the repositories.
-pub enum Upgrade {
+pub enum Upgrade<T = Boot> {
     /// Everything is up to date already.
     Current,
     /// Updates during installation are turned off by the repository.
     Off,
     /// The copy is upgraded and these files start it.
-    Ready(Boot),
+    Ready(T),
 }
 
 fn utf8(path: &Path) -> Result<&str> {
@@ -239,7 +239,13 @@ impl Pace<'_> {
 }
 
 /// The copy and its working files.
+#[derive(Clone, Copy)]
+enum Publication<'a> {
+    Pc(&'a Target<'a>),
+    Googlebook,
+}
 struct Stage<'a> {
+    publication: Publication<'a>,
     root: PathBuf,
     work: PathBuf,
     media: &'a Path,
@@ -247,11 +253,17 @@ struct Stage<'a> {
 
 impl Stage<'_> {
     fn run(&self, command: &[&str], watch: &mut dyn FnMut() -> Result<()>) -> Result<Vec<u8>> {
+        let boot = self.work.join("boot");
+        let extra: &[&str] = match self.publication {
+            Publication::Pc(_) => &[],
+            Publication::Googlebook => &["--bind", utf8(&boot)?, "/run/enzimos-lapis-stage"],
+        };
         rolling_apply::run_worker_with_keyring(
             &self.root,
             &self.work.join("cache"),
             &self.work.join("inputs"),
             INSTALL_GPG,
+            extra,
             command,
             watch,
         )
@@ -560,12 +572,11 @@ fn answer(output: &process::Output) -> String {
 }
 
 fn install(
-    target: &Target<'_>,
     stage: &Stage<'_>,
     expected: &Value,
     control: &Path,
     watch: Watch<'_>,
-) -> Result<Boot> {
+) -> Result<Option<Boot>> {
     let mut installing = || watch(Progress::Installing);
     let inputs = stage.work.join("inputs");
     let review = json::decode(&fs::read(inputs.join("review.json"))?, MAX)?;
@@ -613,9 +624,11 @@ fn install(
     // Its package hook reports errors but lets the transaction pass.
     stage.run(&[POLICY, "desktop", "setup", "--root", "/"], &mut finishing)?;
     verify_modules(stage, &old, &kernels)?;
-    rename_recovery_kernel(&stage.root, &old, &kernels)?;
-    // Building the recovery environment on the first start needs all of these.
-    stage.run(
+    match stage.publication {
+        Publication::Pc(_) => {
+            rename_recovery_kernel(&stage.root, &old, &kernels)?;
+            // Building the recovery environment on the first start needs all of these.
+            stage.run(
         &[
             "/usr/bin/python",
             "-c",
@@ -623,6 +636,14 @@ fn install(
         ],
         &mut finishing,
     )?;
+        }
+        Publication::Googlebook => {
+            stage.run(
+                &["/usr/lib/enzimos-lapis/republisher/stage.py", "post"],
+                &mut finishing,
+            )?;
+        }
+    }
     if let Some(new) = stage
         .complaints(&changed, &mut finishing)?
         .difference(&known)
@@ -642,6 +663,10 @@ fn install(
         "the update changed an account",
     )?;
 
+    let target = match stage.publication {
+        Publication::Googlebook => return Ok(None),
+        Publication::Pc(target) => target,
+    };
     let owner = secure_boot::mode_at(target.control, 0)?
         .map(|mode| {
             secure_boot::Material::load(&control.join("secure-boot"), 0).map(|owner| (mode, owner))
@@ -683,7 +708,7 @@ fn install(
             file: files::open_beneath(&directory, Path::new(name))?,
         });
     }
-    Ok(Boot { images, signed })
+    Ok(Some(Boot { images, signed }))
 }
 
 /// Upgrade the copy that [`super::prepare`] made of the root `media`, and build its boot files.
@@ -693,7 +718,59 @@ fn install(
 /// Fails when the packages cannot be resolved, downloaded, verified or installed, when a
 /// check of the result fails, or when `watch` stops it. The caller then calls [`super::discard`].
 pub fn upgrade(target: &Target<'_>, media: &str, watch: Watch<'_>) -> Result<Upgrade> {
-    let root = target.top.join(UPDATED_ROOT);
+    match transaction(
+        Publication::Pc(target),
+        target.top,
+        media,
+        UPDATED_ROOT,
+        watch,
+    )? {
+        Upgrade::Current => Ok(Upgrade::Current),
+        Upgrade::Off => Ok(Upgrade::Off),
+        Upgrade::Ready(boot) => Ok(Upgrade::Ready(
+            boot.ok_or_else(|| Error("missing PC boot images".into()))?,
+        )),
+    }
+}
+
+/// Upgrade a fresh Googlebook snapshot. The caller publishes its staged boot set only on success.
+///
+/// # Errors
+/// Rejects an unbound snapshot or any failure of the shared installation checks.
+pub fn upgrade_googlebook(
+    top: &Path,
+    media: &str,
+    name: &str,
+    watch: Watch<'_>,
+) -> Result<Upgrade<()>> {
+    let id = name.strip_prefix("enzimos-lapis-").unwrap_or_default();
+    require(
+        id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()) && media == "enzimos-root",
+        "invalid installation generation",
+    )?;
+    let root = top.join(name);
+    let copy = files::directory(&root, Some(0))?;
+    let config = json::decode(
+        &files::read(&root.join("etc/enzimos/storage.json"), MAX, Some(0), true)?,
+        MAX,
+    )?;
+    require(config["root_subvol"] == media, "unexpected installed root")?;
+    crate::fallback::normalize(&root, name, &config, &copy)?;
+    match transaction(Publication::Googlebook, top, media, name, watch)? {
+        Upgrade::Current => Ok(Upgrade::Current),
+        Upgrade::Off => Ok(Upgrade::Off),
+        Upgrade::Ready(_) => Ok(Upgrade::Ready(())),
+    }
+}
+
+fn transaction(
+    publication: Publication<'_>,
+    top: &Path,
+    media: &str,
+    name: &str,
+    watch: Watch<'_>,
+) -> Result<Upgrade<Option<Boot>>> {
+    let root = top.join(name);
     let work = root.join(WORK);
     files::create_directory(&work, 0o755, 0)?;
     for (name, mode) in [
@@ -704,8 +781,9 @@ pub fn upgrade(target: &Target<'_>, media: &str, watch: Watch<'_>) -> Result<Upg
     ] {
         files::create_directory(&work.join(name), mode, 0)?;
     }
-    let media = target.top.join(media);
+    let media = top.join(media);
     let stage = Stage {
+        publication,
         root,
         work,
         media: &media,
@@ -719,9 +797,7 @@ pub fn upgrade(target: &Target<'_>, media: &str, watch: Watch<'_>) -> Result<Upg
         )?,
         MAX,
     )?;
-    let control = target
-        .top
-        .join(json::string(&configuration["control_subvol"])?);
+    let control = top.join(json::string(&configuration["control_subvol"])?);
     let resolver = rolling_apply::resolver()?;
     let mut binds = resolver.each_ref().map(String::as_str).to_vec();
     let gnupg = stage.work.join("gnupg");
@@ -762,7 +838,22 @@ pub fn upgrade(target: &Target<'_>, media: &str, watch: Watch<'_>) -> Result<Upg
         Some("off") => return Ok(Upgrade::Off),
         _ => return Err(Error("unknown answer from the package check".into())),
     }
-    let boot = install(target, &stage, &answer["kernels"], &control, watch)?;
+    if let Publication::Googlebook = publication {
+        use std::os::unix::fs::MetadataExt;
+        let boot = stage.work.join("boot");
+        fs::set_permissions(&boot, fs::Permissions::from_mode(0o700))?;
+        let source = media.metadata()?.dev();
+        let device = stage.root.metadata()?.dev();
+        require(source != device, "expected detached installation")?;
+        files::atomic(
+            &boot.join("request.json"),
+            &json::canonical(&value!({"root":name,"root_device":device,"live_device":source,"install":true}))?,
+            0o600,
+            Some(0),
+            false,
+        )?;
+    }
+    let boot = install(&stage, &answer["kernels"], &control, watch)?;
     let directory = files::directory(&stage.work, Some(0))?;
     for name in ["cache", "gnupg", "inputs"] {
         files::remove_tree(&directory, name.as_ref(), 65536)?;
@@ -771,21 +862,23 @@ pub fn upgrade(target: &Target<'_>, media: &str, watch: Watch<'_>) -> Result<Upg
     for name in files::directory_names(&mounted, 4096)? {
         files::remove_tree(&mounted, &name, 65536)?;
     }
-    owe_keyring_refresh(target)?;
-    subvolume::sync(files::directory(target.top, Some(0))?.as_fd())?;
+    match publication {
+        Publication::Pc(target) => owe_keyring_refresh(target.control)?,
+        Publication::Googlebook => owe_keyring_refresh(&files::directory(&control, Some(0))?)?,
+    }
+    subvolume::sync(files::directory(top, Some(0))?.as_fd())?;
     Ok(Upgrade::Ready(boot))
 }
 
 /// Refresh the running trust list on the next start, as after every keyring package.
-fn owe_keyring_refresh(target: &Target<'_>) -> Result<()> {
+fn owe_keyring_refresh(control: &File) -> Result<()> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Error("the clock of this computer is wrong".into()))?;
     let owed = deferred::next(None, "authority", &operation::boot_id()?, now.as_secs())?;
     let mut body = json::canonical(&owed)?;
     body.push(b'\n');
-    let directory =
-        files::ensure_directory_relative(target.control, Path::new("deferred"), 0o700, 0)?;
+    let directory = files::ensure_directory_relative(control, Path::new("deferred"), 0o700, 0)?;
     files::atomic_relative(
         &directory,
         Path::new("authority.json"),

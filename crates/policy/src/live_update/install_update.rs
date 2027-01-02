@@ -25,8 +25,8 @@ use std::{
 mod apps;
 mod desktop;
 mod packages;
-pub use apps::update_apps;
-pub use packages::{Progress, Upgrade, Watch, fetch, upgrade};
+pub use apps::{update_apps, update_apps_at};
+pub use packages::{Progress, Upgrade, Watch, fetch, upgrade, upgrade_googlebook};
 
 /// Record on control storage until one version is kept. Units that publish boot
 /// files or restore points wait for it to go.

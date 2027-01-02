@@ -20,6 +20,18 @@ pub fn update_apps(
     root: &str,
     watch: &mut dyn FnMut() -> Result<()>,
 ) -> Result<()> {
+    update_apps_at(&target.top.join(root), None, watch)
+}
+
+/// Update apps in a detached installation with its own Flatpak directory.
+///
+/// # Errors
+/// Returns the same failures as [`update_apps`].
+pub fn update_apps_at(
+    root: &std::path::Path,
+    staged_apps: Option<&str>,
+    watch: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
     let resolver = rolling_apply::resolver()?;
     let mut binds = resolver.each_ref().map(String::as_str).to_vec();
     binds.extend([
@@ -35,13 +47,10 @@ pub fn update_apps(
         "XDG_RUNTIME_DIR",
         "/run/apps",
     ]);
-    let output = rolling_apply::run_isolated(
-        &target.top.join(root),
-        &binds,
-        &[UPDATER, "system"],
-        LIMIT,
-        watch,
-    )?;
+    if let Some(copy) = staged_apps {
+        binds.extend(["--bind", copy, "/var/lib/flatpak"]);
+    }
+    let output = rolling_apply::run_isolated(root, &binds, &[UPDATER, "system"], LIMIT, watch)?;
     let said = String::from_utf8_lossy(&output.stdout);
     eprint!("{said}");
     require(
