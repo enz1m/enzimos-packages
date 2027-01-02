@@ -579,7 +579,24 @@ fn install(
 ) -> Result<Option<Boot>> {
     let mut installing = || watch(Progress::Installing);
     let inputs = stage.work.join("inputs");
-    let review = json::decode(&fs::read(inputs.join("review.json"))?, MAX)?;
+    let mut review = json::decode(&fs::read(inputs.join("review.json"))?, MAX)?;
+    if let Publication::Googlebook = stage.publication {
+        // Fetch verified every cached archive against this review. The board
+        // transaction also checks remaining transfer size, which must now be
+        // zero. Never authorize another download during the offline commit.
+        require(
+            review["download_bytes"].is_u64(),
+            "missing installation download size",
+        )?;
+        review["download_bytes"] = value!(0);
+        files::atomic(
+            &inputs.join("review.json"),
+            &json::canonical(&review)?,
+            0o644,
+            Some(0),
+            true,
+        )?;
+    }
     let before = stage.inventory(&mut installing)?;
     require(
         json::sha256(before.trim().as_bytes()) == review["inventory_sha256"],
@@ -852,7 +869,9 @@ fn transaction(
         require(source != device, "expected detached installation")?;
         files::atomic(
             &boot.join("request.json"),
-            &json::canonical(&value!({"root":name,"root_device":device,"live_device":source,"install":true}))?,
+            &json::canonical(
+                &value!({"root":name,"root_device":device,"live_device":source,"install":true}),
+            )?,
             0o600,
             Some(0),
             false,
